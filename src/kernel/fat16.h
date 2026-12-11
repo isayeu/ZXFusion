@@ -1,0 +1,20 @@
+#ifndef ZX_FUSION_FAT16_H
+#define ZX_FUSION_FAT16_H
+
+#include "../boot/bootinfo.h"
+
+int fat16_init(void);
+int fat16_vdisk_available(void);
+int fat16_read_app(const char *path, void *buffer, zx_u32 capacity, zx_u32 *size);
+int fat16_read_fixed_file(const char *path, void *buffer, zx_u32 capacity, zx_u32 *size);
+int fat16_write_fixed_file(const char *path, const void *buffer, zx_u32 size);
+int fat16_read_file(const char *path, void *buffer, zx_u32 capacity, zx_u32 *size);
+int fat16_list_directory(const char *path, char *names, unsigned char *is_directory,
+                         zx_u32 max_entries);
+int fat16_directory_exists(const char *path);
+int fat16_copy_file(const char *source, const char *destination);
+int fat16_move_file(const char *source, const char *destination);
+int fat16_create_directory(const char *path);
+int fat16_delete_path(const char *path);
+
+#endif

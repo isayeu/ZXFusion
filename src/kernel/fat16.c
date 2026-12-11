@@ -1,0 +1,797 @@
+#include "fat16.h"
+#include "ahci.h"
+
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+
+static u8 sector[512] __attribute__((aligned(16)));
+static zx_u64 partition_lba;
+static u16 reserved_sectors, root_entries, sectors_per_fat;
+static u8 sectors_per_cluster, fat_count;
+static zx_u32 root_lba, root_sectors, data_lba;
+static zx_u32 data_clusters;
+static int ready;
+static unsigned int active_disk;
+typedef struct {
+    zx_u64 partition_lba;
+    u16 reserved_sectors, root_entries, sectors_per_fat;
+    u8 sectors_per_cluster, fat_count;
+    zx_u32 root_lba, root_sectors, data_lba;
+    zx_u32 data_clusters;
+    int ready;
+} volume_state;
+static volume_state volumes[2];
+static unsigned int mounted_mask;
+static void debug_write(const char *text) {
+    while (*text) { u8 c = (u8)*text++; __asm__ __volatile__("outb %0, $0xe9" : : "a"(c)); }
+}
+
+static u16 get16(const u8 *p) { return (u16)(p[0] | ((u16)p[1] << 8)); }
+static u32 get32(const u8 *p) { return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24); }
+static int read_relative(zx_u64 sector_number, void *buffer) {
+    return ahci_read_sector_on(active_disk, partition_lba + sector_number, buffer);
+}
+static int read_gpt_partition(unsigned int disk) {
+    static const u8 efi_guid[16] = {0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,
+                                    0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b};
+    if (!ahci_read_sector_on(disk, 1, sector)) { debug_write("FAT: GPT header read failed\r\n"); return 0; }
+    if (get32(sector) != 0x20494645u || get32(sector + 4) != 0x54524150u) {
+        debug_write("FAT: GPT header signature invalid\r\n"); return 0;
+    }
+    zx_u64 entries_lba = get32(sector + 72) | ((zx_u64)get32(sector + 76) << 32);
+    u32 count = get32(sector + 80);
+    u32 entry_size = get32(sector + 84);
+    if (entry_size < 128 || entry_size > 512 || count > 128) return 0;
+    u8 entries[512];
+    u32 entries_per_sector = 512 / entry_size;
+    for (u32 first = 0; first < count; first += entries_per_sector) {
+        if (!ahci_read_sector_on(disk, entries_lba + first / entries_per_sector, entries)) return 0;
+        for (u32 i = 0; i < entries_per_sector && first + i < count; ++i) {
+            u8 *entry = entries + i * entry_size;
+            u32 nonzero = 0;
+            for (u32 b = 0; b < 16; ++b) nonzero |= entry[b];
+            if (nonzero == 0) continue;
+            u32 match = 1;
+            for (u32 b = 0; b < 16; ++b) if (entry[b] != efi_guid[b]) match = 0;
+            if (match) {
+                partition_lba = get32(entry + 32) | ((zx_u64)get32(entry + 36) << 32);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int parse_bpb(void) {
+    if (!read_relative(0, sector)) { debug_write("FAT: EFI boot sector read failed\r\n"); return 0; }
+    if (get16(sector + 11) != 512) return 0;
+    sectors_per_cluster = sector[13];
+    reserved_sectors = get16(sector + 14);
+    fat_count = sector[16];
+    root_entries = get16(sector + 17);
+    sectors_per_fat = get16(sector + 22);
+    if (sector[510] != 0x55 || sector[511] != 0xaa || sectors_per_cluster == 0 ||
+        (sectors_per_cluster & (sectors_per_cluster - 1)) != 0 || reserved_sectors == 0 ||
+        fat_count == 0 || sectors_per_fat == 0 || root_entries == 0) return 0;
+    root_lba = reserved_sectors + (zx_u32)fat_count * sectors_per_fat;
+    root_sectors = ((zx_u32)root_entries * 32 + 511) / 512;
+    data_lba = root_lba + root_sectors;
+    zx_u32 total_sectors = get16(sector + 19);
+    if (total_sectors == 0) total_sectors = get32(sector + 32);
+    if (total_sectors <= data_lba) return 0;
+    zx_u32 cluster_count = (total_sectors - data_lba) / sectors_per_cluster;
+    if (cluster_count < 4085 || cluster_count >= 65525) return 0;
+    ready = 1;
+    data_clusters = cluster_count;
+    return 1;
+}
+
+static void save_volume(unsigned int disk) {
+    volumes[disk] = (volume_state){partition_lba, reserved_sectors, root_entries,
+        sectors_per_fat, sectors_per_cluster, fat_count, root_lba, root_sectors,
+        data_lba, data_clusters, ready};
+    mounted_mask |= 1u << disk;
+}
+
+static void restore_volume(unsigned int disk) {
+    volume_state v = volumes[disk];
+    partition_lba = v.partition_lba; reserved_sectors = v.reserved_sectors;
+    root_entries = v.root_entries; sectors_per_fat = v.sectors_per_fat;
+    sectors_per_cluster = v.sectors_per_cluster; fat_count = v.fat_count;
+    root_lba = v.root_lba; root_sectors = v.root_sectors; data_lba = v.data_lba;
+    data_clusters = v.data_clusters;
+    ready = v.ready; active_disk = disk;
+}
+
+static int mount_volume(unsigned int disk) {
+    if (disk >= 2 || disk >= ahci_disk_count()) return 0;
+    if (mounted_mask & (1u << disk)) { restore_volume(disk); return ready; }
+    active_disk = disk; ready = 0; partition_lba = 0;
+    if (disk == 0) {
+        if (!read_gpt_partition(disk)) { debug_write("FAT: EFI GPT partition not found\r\n"); return 0; }
+    } else {
+        if (!ahci_read_sector_on(disk, 0, sector)) return 0;
+        /* Accept a superfloppy BPB, or locate a FAT partition in an MBR. */
+        if (get16(sector + 11) != 512) {
+            if (sector[510] != 0x55 || sector[511] != 0xaa) return 0;
+            int found = 0;
+            for (u32 i = 0; i < 4; ++i) {
+                const u8 *entry = sector + 446 + i * 16;
+                u8 type = entry[4];
+                if (type == 0x01 || type == 0x04 || type == 0x06 || type == 0x0b ||
+                    type == 0x0c || type == 0x0e) {
+                    partition_lba = get32(entry + 8); found = partition_lba != 0; break;
+                }
+            }
+            if (!found) return 0;
+        }
+    }
+    if (!parse_bpb()) return 0;
+    save_volume(disk);
+    return 1;
+}
+
+static int select_path_volume(const char *path, const char **relative) {
+    if (!path || !relative) return 0;
+    if (path[0] == '/' && (path[1] == 'V' || path[1] == 'v') &&
+        (path[2] == 'D' || path[2] == 'd') && (path[3] == 'I' || path[3] == 'i') &&
+        (path[4] == 'S' || path[4] == 's') && (path[5] == 'K' || path[5] == 'k') &&
+        (path[6] == 0 || path[6] == '/')) {
+        if (!mount_volume(1)) return 0;
+        *relative = path[6] ? path + 6 : "/";
+        return 1;
+    }
+    if (!mount_volume(0)) return 0;
+    *relative = path;
+    return 1;
+}
+
+int fat16_init(void) {
+    mounted_mask = 0; ready = 0;
+    return mount_volume(0);
+}
+
+int fat16_vdisk_available(void) { return mount_volume(1); }
+
+static int next_cluster(u16 cluster, u16 *next) {
+    zx_u32 fat_offset = (zx_u32)cluster * 2;
+    zx_u32 fat_sector = reserved_sectors + fat_offset / 512;
+    if (fat_sector >= reserved_sectors + sectors_per_fat || !read_relative(fat_sector, sector)) return 0;
+    *next = get16(sector + fat_offset % 512);
+    return 1;
+}
+
+typedef struct { int root; u16 cluster; } directory_ref;
+
+static int make_short_name(const char *component, u8 wanted[11]) {
+    for (u32 i = 0; i < 11; ++i) wanted[i] = ' ';
+    u32 base = 0, ext = 0;
+    int in_extension = 0;
+    for (u32 i = 0; component[i]; ++i) {
+        char ch = component[i];
+        if (ch == '.') {
+            if (in_extension || base == 0) return 0;
+            in_extension = 1;
+            continue;
+        }
+        if (ch == '/' || ch == ' ' || ch < '!' || ch > '~') return 0;
+        if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+        if (in_extension) {
+            if (ext == 3) return 0;
+            wanted[8 + ext++] = (u8)ch;
+        } else {
+            if (base == 8) return 0;
+            wanted[base++] = (u8)ch;
+        }
+    }
+    return base != 0;
+}
+
+static int find_in_directory(directory_ref dir, const u8 wanted[11],
+                              u16 *cluster, int *is_dir, zx_u32 *file_size) {
+    zx_u32 sectors = dir.root ? root_sectors : sectors_per_cluster;
+    u16 current = dir.cluster;
+    for (zx_u32 chain = 0; chain < (dir.root ? 1u : 65518u); ++chain) {
+        zx_u32 first = dir.root ? root_lba :
+            data_lba + (zx_u32)(current - 2) * sectors_per_cluster;
+        for (zx_u32 s = 0; s < sectors; ++s) {
+            if (!read_relative((zx_u64)first + s, sector)) return -1;
+            for (u32 offset = 0; offset < 512; offset += 32) {
+                u8 *entry = sector + offset;
+                if (entry[0] == 0) return 0;
+                if (entry[0] == 0xe5 || entry[11] == 0x0f || (entry[11] & 0x08)) continue;
+                u32 equal = 1;
+                for (u32 b = 0; b < 11; ++b) if (entry[b] != wanted[b]) equal = 0;
+                if (!equal) continue;
+                *cluster = get16(entry + 26);
+                *is_dir = (entry[11] & 0x10) != 0;
+                if (file_size) *file_size = get32(entry + 28);
+                return 1;
+            }
+        }
+        if (dir.root) return 0;
+        u16 next;
+        if (!next_cluster(current, &next)) return -1;
+        if (next >= 0xfff8) return 0;
+        if (next < 2 || next >= 0xfff0) return -1;
+        current = next;
+    }
+    return -1;
+}
+
+static int resolve_directory(const char *path, directory_ref *result) {
+    if (!ready || !path || !result) return 0;
+    result->root = 1;
+    result->cluster = 0;
+    u32 i = path[0] == '/' ? 1 : 0;
+    while (path[i]) {
+        char component[13];
+        u32 length = 0;
+        while (path[i] && path[i] != '/') {
+            if (length >= sizeof(component) - 1) return 0;
+            component[length++] = path[i++];
+        }
+        while (path[i] == '/') ++i;
+        if (length == 0) continue;
+        component[length] = '\0';
+        if ((length == 1 && component[0] == '.') ||
+            (length == 2 && component[0] == '.' && component[1] == '.')) return 0;
+        u8 wanted[11];
+        if (!make_short_name(component, wanted)) return 0;
+        u16 cluster = 0;
+        int is_dir = 0;
+        int found = find_in_directory(*result, wanted, &cluster, &is_dir, 0);
+        if (found != 1 || !is_dir || cluster < 2) return 0;
+        result->root = 0;
+        result->cluster = cluster;
+    }
+    return 1;
+}
+
+int fat16_directory_exists(const char *path) {
+    const char *relative;
+    directory_ref dir;
+    return select_path_volume(path, &relative) && resolve_directory(relative, &dir);
+}
+
+int fat16_list_directory(const char *path, char *names, unsigned char *is_directory,
+                         zx_u32 max_entries) {
+    const char *relative;
+    directory_ref dir;
+    if (!names || !is_directory || max_entries == 0 ||
+        !select_path_volume(path, &relative) || !resolve_directory(relative, &dir)) return -1;
+    int show_vdisk = active_disk == 0 && relative[0] == '/' && relative[1] == 0 &&
+                     ahci_disk_count() > 1;
+    if (show_vdisk) {
+        int mounted = mount_volume(1);
+        restore_volume(0);
+        if (!mounted) show_vdisk = 0;
+    }
+    zx_u32 count = 0;
+    u16 current = dir.cluster;
+    for (zx_u32 chain = 0; chain < (dir.root ? 1u : 65518u); ++chain) {
+        zx_u32 sectors = dir.root ? root_sectors : sectors_per_cluster;
+        zx_u32 first = dir.root ? root_lba :
+            data_lba + (zx_u32)(current - 2) * sectors_per_cluster;
+        for (zx_u32 s = 0; s < sectors; ++s) {
+            if (!read_relative((zx_u64)first + s, sector)) return -1;
+            for (u32 offset = 0; offset < 512; offset += 32) {
+                u8 *entry = sector + offset;
+                if (entry[0] == 0) goto listed;
+                if (entry[0] == 0xe5 || entry[11] == 0x0f || (entry[11] & 0x08) ||
+                    (entry[0] == '.' && (entry[1] == ' ' || entry[1] == '.'))) continue;
+                if (count == max_entries) goto listed;
+                char *out = names + count * 16;
+                u32 length = 0;
+                for (u32 i = 0; i < 8 && entry[i] != ' '; ++i) out[length++] = (char)entry[i];
+                if (entry[8] != ' ') {
+                    out[length++] = '.';
+                    for (u32 i = 8; i < 11 && entry[i] != ' '; ++i) out[length++] = (char)entry[i];
+                }
+                int is_dir = (entry[11] & 0x10) != 0;
+                if (is_dir) out[length++] = '/';
+                out[length] = '\0';
+                is_directory[count++] = (unsigned char)is_dir;
+            }
+        }
+        if (dir.root) goto listed;
+        u16 next;
+        if (!next_cluster(current, &next)) return -1;
+        if (next >= 0xfff8) goto listed;
+        if (next < 2 || next >= 0xfff0) return -1;
+        current = next;
+    }
+    return -1;
+listed:
+    if (show_vdisk && count < max_entries) {
+        char *out = names + count * 16;
+        const char label[] = "VDISK/";
+        for (u32 i = 0; i < sizeof(label); ++i) out[i] = label[i];
+        is_directory[count++] = 1;
+    }
+    return (int)count;
+}
+
+int fat16_read_app(const char *path, void *buffer, zx_u32 capacity, zx_u32 *size) {
+    const char *relative;
+    if (!path || !select_path_volume(path, &relative) || !ready || relative[0] != '/' || !buffer || !size) return 0;
+    path = relative;
+    char parent_path[64], component[13];
+    u32 path_length = 0, last_slash = 0;
+    while (path[path_length] && path_length < sizeof(parent_path) - 1) {
+        if (path[path_length] == '/') last_slash = path_length;
+        ++path_length;
+    }
+    if (path[path_length] || path_length == 0 || last_slash + 1 >= path_length) return 0;
+    u32 parent_length = last_slash == 0 ? 1 : last_slash;
+    for (u32 i = 0; i < parent_length; ++i) parent_path[i] = path[i];
+    parent_path[parent_length] = '\0';
+    u32 component_length = path_length - last_slash - 1;
+    if (component_length >= sizeof(component)) return 0;
+    for (u32 i = 0; i < component_length; ++i) component[i] = path[last_slash + 1 + i];
+    component[component_length] = '\0';
+
+    u8 wanted[11];
+    int has_extension = 0;
+    for (u32 i = 0; i < component_length; ++i)
+        if (component[i] == '.') has_extension = 1;
+    if (!has_extension) {
+        /* A bare app name is shorthand for NAME.ELF. */
+        if (component_length == 0 || component_length > 8) return 0;
+        for (u32 i = 0; i < 11; ++i) wanted[i] = ' ';
+        for (u32 i = 0; i < component_length; ++i) {
+            char ch = component[i];
+            if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+            wanted[i] = (u8)ch;
+        }
+        wanted[8] = 'E'; wanted[9] = 'L'; wanted[10] = 'F';
+    } else {
+        if (!make_short_name(component, wanted) || wanted[8] != 'E' ||
+            wanted[9] != 'L' || wanted[10] != 'F') return 0;
+    }
+
+    directory_ref parent;
+    if (!resolve_directory(parent_path, &parent)) return 0;
+    u16 file_cluster = 0;
+    int is_dir = 0;
+    zx_u32 file_size = 0;
+    if (find_in_directory(parent, wanted, &file_cluster, &is_dir, &file_size) != 1 ||
+        is_dir || file_cluster < 2 || file_size == 0 || file_size > capacity) return 0;
+
+    u8 *out = (u8 *)buffer;
+    zx_u32 copied = 0;
+    zx_u32 max_clusters = (file_size + (zx_u32)sectors_per_cluster * 512 - 1) /
+                          ((zx_u32)sectors_per_cluster * 512) + 1;
+    for (zx_u32 c = 0; c < max_clusters && copied < file_size; ++c) {
+        if (file_cluster < 2 || file_cluster >= 0xfff0) return 0;
+        zx_u32 first_sector = data_lba + (zx_u32)(file_cluster - 2) * sectors_per_cluster;
+        for (u32 s = 0; s < sectors_per_cluster && copied < file_size; ++s) {
+            if (!read_relative(first_sector + s, sector)) return 0;
+            u32 amount = file_size - copied;
+            if (amount > 512) amount = 512;
+            for (u32 b = 0; b < amount; ++b) out[copied + b] = sector[b];
+            copied += amount;
+        }
+        if (copied < file_size) {
+            u16 next;
+            if (!next_cluster(file_cluster, &next) || next >= 0xfff8) return 0;
+            file_cluster = next;
+        }
+    }
+    if (copied != file_size) return 0;
+    *size = file_size;
+    return 1;
+}
+
+static int transfer_fixed_file(u16 first_cluster, zx_u32 file_size, void *buffer, int write) {
+    u8 *bytes = (u8 *)buffer;
+    zx_u32 copied = 0;
+    zx_u32 cluster_bytes = (zx_u32)sectors_per_cluster * 512;
+    zx_u32 max_clusters = (file_size + cluster_bytes - 1) / cluster_bytes;
+    u16 current = first_cluster;
+    for (zx_u32 c = 0; c < max_clusters && copied < file_size; ++c) {
+        if (current < 2 || current >= 0xfff0) return 0;
+        zx_u32 first_sector = data_lba + (zx_u32)(current - 2) * sectors_per_cluster;
+        for (u32 s = 0; s < sectors_per_cluster && copied < file_size; ++s) {
+            zx_u32 amount = file_size - copied;
+            if (amount > 512) amount = 512;
+            zx_u64 relative_sector = first_sector + s;
+            if (write) {
+                const u8 *source = bytes + copied;
+                if (amount < 512) {
+                    if (!read_relative(relative_sector, sector)) return 0;
+                    for (u32 b = 0; b < amount; ++b) sector[b] = source[b];
+                    if (!ahci_write_sector_on(active_disk, partition_lba + relative_sector, sector)) return 0;
+                } else if (!ahci_write_sector_on(active_disk, partition_lba + relative_sector, source)) {
+                    return 0;
+                }
+            } else {
+                if (!read_relative(relative_sector, sector)) return 0;
+                for (u32 b = 0; b < amount; ++b) bytes[copied + b] = sector[b];
+            }
+            copied += amount;
+        }
+        if (copied < file_size) {
+            u16 next;
+            if (!next_cluster(current, &next) || next < 2 || next >= 0xfff8) return 0;
+            current = next;
+        }
+    }
+    return copied == file_size;
+}
+
+static int find_file_path(const char *path, u16 *cluster, zx_u32 *file_size) {
+    const char *relative;
+    if (!path || !select_path_volume(path, &relative) || !ready || relative[0] != '/' || !cluster || !file_size) return 0;
+    path = relative;
+    u32 path_length = 0, last_slash = 0;
+    while (path_length < 64 && path[path_length]) {
+        if (path[path_length] == '/') last_slash = path_length;
+        ++path_length;
+    }
+    if (path[path_length] || path_length == 0 || last_slash + 1 >= path_length) return 0;
+    char parent_path[64], component[13];
+    u32 parent_length = last_slash == 0 ? 1 : last_slash;
+    for (u32 i = 0; i < parent_length; ++i) parent_path[i] = path[i];
+    parent_path[parent_length] = '\0';
+    u32 component_length = path_length - last_slash - 1;
+    if (component_length >= sizeof(component)) return 0;
+    for (u32 i = 0; i < component_length; ++i) component[i] = path[last_slash + 1 + i];
+    component[component_length] = '\0';
+    u8 wanted[11];
+    if (!make_short_name(component, wanted)) return 0;
+    directory_ref parent;
+    if (!resolve_directory(parent_path, &parent)) return 0;
+    int is_dir = 0;
+    int found = find_in_directory(parent, wanted, cluster, &is_dir, file_size);
+    return found == 1 && !is_dir && *cluster >= 2 && *file_size != 0;
+}
+
+int fat16_read_file(const char *path, void *buffer, zx_u32 capacity, zx_u32 *size) {
+    if (!buffer || !size) return 0;
+    u16 cluster;
+    zx_u32 file_size;
+    if (!find_file_path(path, &cluster, &file_size) || file_size > capacity) return 0;
+    if (!transfer_fixed_file(cluster, file_size, buffer, 0)) return 0;
+    *size = file_size;
+    return 1;
+}
+
+int fat16_read_fixed_file(const char *path, void *buffer, zx_u32 capacity, zx_u32 *size) {
+    return fat16_read_file(path, buffer, capacity, size);
+}
+
+int fat16_write_fixed_file(const char *path, const void *buffer, zx_u32 size) {
+    if (!buffer || size == 0) return 0;
+    u16 cluster;
+    zx_u32 file_size;
+    const char *relative;
+    if (!select_path_volume(path, &relative) || active_disk != 0) return 0;
+    path = relative;
+    if (!find_file_path(path, &cluster, &file_size) || size != file_size) return 0;
+    return transfer_fixed_file(cluster, file_size, (void *)buffer, 1) && ahci_flush_cache();
+}
+
+typedef struct { zx_u32 lba; u16 offset; } fat16_slot;
+static u8 copy_buffer[4096] __attribute__((aligned(16)));
+
+static int split_file_path(const char *path, char parent_path[64], u8 name[11]) {
+    u32 length = 0, slash = 0;
+    while (path[length] && length < 64) {
+        if (path[length] == '/') slash = length;
+        ++length;
+    }
+    if (path[length] || length == 0 || slash + 1 >= length) return 0;
+    u32 parent_length = slash == 0 ? 1 : slash;
+    for (u32 i = 0; i < parent_length; ++i) parent_path[i] = path[i];
+    parent_path[parent_length] = '\0';
+    char component[13];
+    u32 component_length = length - slash - 1;
+    if (component_length >= sizeof(component)) return 0;
+    for (u32 i = 0; i < component_length; ++i) component[i] = path[slash + 1 + i];
+    component[component_length] = '\0';
+    return make_short_name(component, name);
+}
+
+static int find_entry_slot(directory_ref dir, const u8 wanted[11],
+                           fat16_slot *slot, u8 entry_copy[32]) {
+    zx_u32 sectors = dir.root ? root_sectors : sectors_per_cluster;
+    u16 current = dir.cluster;
+    for (zx_u32 chain = 0; chain < (dir.root ? 1u : 65518u); ++chain) {
+        zx_u32 first = dir.root ? root_lba :
+            data_lba + (zx_u32)(current - 2) * sectors_per_cluster;
+        for (zx_u32 s = 0; s < sectors; ++s) {
+            if (!read_relative(first + s, sector)) return -1;
+            for (u16 offset = 0; offset < 512; offset += 32) {
+                u8 *entry = sector + offset;
+                if (entry[0] == 0) return 0;
+                if (entry[0] == 0xe5 || entry[11] == 0x0f || (entry[11] & 0x08)) continue;
+                u32 equal = 1;
+                for (u32 b = 0; b < 11; ++b) if (entry[b] != wanted[b]) equal = 0;
+                if (!equal) continue;
+                if (slot) { slot->lba = first + s; slot->offset = offset; }
+                if (entry_copy) for (u32 b = 0; b < 32; ++b) entry_copy[b] = entry[b];
+                return 1;
+            }
+        }
+        if (dir.root) return 0;
+        u16 next;
+        if (!next_cluster(current, &next)) return -1;
+        if (next >= 0xfff8) return 0;
+        if (next < 2 || next >= 0xfff0) return -1;
+        current = next;
+    }
+    return -1;
+}
+
+static int find_free_slot(directory_ref dir, fat16_slot *slot) {
+    zx_u32 sectors = dir.root ? root_sectors : sectors_per_cluster;
+    u16 current = dir.cluster;
+    for (zx_u32 chain = 0; chain < (dir.root ? 1u : 65518u); ++chain) {
+        zx_u32 first = dir.root ? root_lba :
+            data_lba + (zx_u32)(current - 2) * sectors_per_cluster;
+        for (zx_u32 s = 0; s < sectors; ++s) {
+            if (!read_relative(first + s, sector)) return 0;
+            for (u16 offset = 0; offset < 512; offset += 32) {
+                if (sector[offset] == 0 || sector[offset] == 0xe5) {
+                    slot->lba = first + s;
+                    slot->offset = offset;
+                    return 1;
+                }
+            }
+        }
+        if (dir.root) return 0;
+        u16 next;
+        if (!next_cluster(current, &next) || next >= 0xfff8 || next < 2 || next >= 0xfff0)
+            return 0;
+        current = next;
+    }
+    return 0;
+}
+
+static int write_entry(fat16_slot slot, const u8 entry[32]) {
+    if (!read_relative(slot.lba, sector)) return 0;
+    for (u32 i = 0; i < 32; ++i) sector[slot.offset + i] = entry[i];
+    return ahci_write_sector_on(active_disk, partition_lba + slot.lba, sector);
+}
+
+static int write_fat_entry(u16 cluster, u16 value) {
+    zx_u32 offset = (zx_u32)cluster * 2;
+    zx_u32 fat_sector = reserved_sectors + offset / 512;
+    if (fat_sector >= reserved_sectors + sectors_per_fat) return 0;
+    for (u32 copy = 0; copy < fat_count; ++copy) {
+        zx_u32 lba = fat_sector + copy * sectors_per_fat;
+        if (!read_relative(lba, sector)) return 0;
+        sector[offset % 512] = (u8)value;
+        sector[offset % 512 + 1] = (u8)(value >> 8);
+        if (!ahci_write_sector_on(active_disk, partition_lba + lba, sector)) return 0;
+    }
+    return 1;
+}
+
+static int directory_is_empty(u16 first_cluster) {
+    if (first_cluster < 2 || first_cluster >= data_clusters + 2) return 0;
+    u16 current = first_cluster;
+    for (zx_u32 chain = 0; chain < data_clusters; ++chain) {
+        zx_u32 first = data_lba + (zx_u32)(current - 2) * sectors_per_cluster;
+        for (u32 s = 0; s < sectors_per_cluster; ++s) {
+            if (!read_relative((zx_u64)first + s, sector)) return 0;
+            for (u32 offset = 0; offset < 512; offset += 32) {
+                u8 *entry = sector + offset;
+                if (entry[0] == 0) return 1;
+                if (entry[0] == 0xe5 || entry[11] == 0x0f || (entry[11] & 0x08)) continue;
+                if (entry[0] == '.' && (entry[1] == ' ' || entry[1] == '.')) continue;
+                return 0;
+            }
+        }
+        u16 next;
+        if (!next_cluster(current, &next)) return 0;
+        if (next >= 0xfff8) return 1;
+        if (next < 2 || next >= 0xfff0 || next >= data_clusters + 2) return 0;
+        current = next;
+    }
+    return 0;
+}
+
+static int free_cluster_chain(u16 cluster) {
+    for (zx_u32 count = 0; cluster >= 2 && cluster < data_clusters + 2 &&
+         count < data_clusters; ++count) {
+        u16 next;
+        if (!next_cluster(cluster, &next)) return 0;
+        if (!write_fat_entry(cluster, 0)) return 0;
+        if (next >= 0xfff8) return 1;
+        if (next < 2 || next >= 0xfff0 || next >= data_clusters + 2) return 0;
+        cluster = next;
+    }
+    return cluster == 0;
+}
+
+int fat16_delete_path(const char *path) {
+    const char *relative;
+    char parent_path[64];
+    u8 wanted[11], entry[32];
+    fat16_slot slot;
+    directory_ref parent;
+    if (!select_path_volume(path, &relative) || active_disk != 0 ||
+        !split_file_path(relative, parent_path, wanted) ||
+        !resolve_directory(parent_path, &parent) ||
+        find_entry_slot(parent, wanted, &slot, entry) != 1) return 0;
+    if (entry[11] & 0x08) return 0;
+
+    u16 first_cluster = get16(entry + 26);
+    if (entry[11] & 0x10) {
+        if (!directory_is_empty(first_cluster)) return 0;
+    } else if (first_cluster != 0 &&
+               (first_cluster < 2 || first_cluster >= data_clusters + 2)) {
+        return 0;
+    }
+
+    entry[0] = 0xe5;
+    if (!write_entry(slot, entry) || !ahci_flush_cache()) return 0;
+    if (first_cluster != 0 && !free_cluster_chain(first_cluster)) return 0;
+    return ahci_flush_cache();
+}
+
+static int allocate_directory_cluster(u16 *allocated) {
+    for (u32 c = 2; c < data_clusters + 2; ++c) {
+        u32 offset = c * 2;
+        u32 lba = reserved_sectors + offset / 512;
+        if (lba >= reserved_sectors + sectors_per_fat || !read_relative(lba, sector)) return 0;
+        if (get16(sector + offset % 512) != 0) continue;
+        if (!write_fat_entry((u16)c, 0xffff)) return 0;
+        *allocated = (u16)c;
+        return 1;
+    }
+    return 0;
+}
+
+int fat16_create_directory(const char *path) {
+    const char *relative;
+    char parent_path[64];
+    u8 wanted[11], entry[32];
+    fat16_slot target;
+    directory_ref parent;
+    u16 cluster;
+    if (!select_path_volume(path, &relative) || active_disk != 0 ||
+        !split_file_path(relative, parent_path, wanted) ||
+        !resolve_directory(parent_path, &parent)) return 0;
+    int existing = find_entry_slot(parent, wanted, 0, 0);
+    if (existing != 0 || !find_free_slot(parent, &target) ||
+        !allocate_directory_cluster(&cluster)) return 0;
+
+    u32 first = data_lba + (u32)(cluster - 2) * sectors_per_cluster;
+    for (u32 s = 0; s < sectors_per_cluster; ++s) {
+        for (u32 b = 0; b < 512; ++b) sector[b] = 0;
+        if (s == 0) {
+            for (u32 b = 0; b < 11; ++b) {
+                sector[b] = ' ';
+                sector[32 + b] = ' ';
+            }
+            sector[0] = '.';
+            sector[32] = '.';
+            sector[33] = '.';
+            sector[11] = 0x10;
+            sector[43] = 0x10;
+            sector[26] = (u8)cluster;
+            sector[27] = (u8)(cluster >> 8);
+            sector[58] = (u8)parent.cluster;
+            sector[59] = (u8)(parent.cluster >> 8);
+        }
+        if (!ahci_write_sector_on(active_disk, partition_lba + first + s, sector)) {
+            (void)write_fat_entry(cluster, 0);
+            return 0;
+        }
+    }
+
+    for (u32 i = 0; i < sizeof(entry); ++i) entry[i] = 0;
+    for (u32 i = 0; i < 11; ++i) entry[i] = wanted[i];
+    entry[11] = 0x10;
+    entry[26] = (u8)cluster;
+    entry[27] = (u8)(cluster >> 8);
+    if (!write_entry(target, entry)) {
+        (void)write_fat_entry(cluster, 0);
+        return 0;
+    }
+    return ahci_flush_cache();
+}
+
+static int create_copy(const char *destination, const u8 *contents, zx_u32 size,
+                       const u8 source_entry[32]) {
+    const char *relative;
+    char parent_path[64];
+    u8 wanted[11], entry[32];
+    fat16_slot target;
+    directory_ref parent;
+    if (!select_path_volume(destination, &relative) || active_disk != 0 ||
+        !split_file_path(relative, parent_path, wanted) ||
+        !resolve_directory(parent_path, &parent)) return 0;
+    if (find_entry_slot(parent, wanted, 0, 0) != 0 || !find_free_slot(parent, &target)) return 0;
+    if (size == 0 || size > sizeof(copy_buffer)) return 0;
+    u32 cluster_bytes = (u32)sectors_per_cluster * 512;
+    u32 needed = (size + cluster_bytes - 1) / cluster_bytes;
+    if (needed == 0 || needed > 8) return 0;
+    u16 chain[8];
+    u32 found = 0;
+    for (u32 c = 2; c < data_clusters + 2 && found < needed; ++c) {
+        u32 offset = c * 2;
+        u32 lba = reserved_sectors + offset / 512;
+        if (lba >= reserved_sectors + sectors_per_fat || !read_relative(lba, sector)) return 0;
+        if (get16(sector + offset % 512) == 0) chain[found++] = (u16)c;
+    }
+    if (found != needed) return 0;
+    u32 linked = 0;
+    for (; linked < needed; ++linked) {
+        u16 next = linked + 1 == needed ? 0xffff : chain[linked + 1];
+        if (!write_fat_entry(chain[linked], next)) break;
+    }
+    if (linked != needed) {
+        while (linked) (void)write_fat_entry(chain[--linked], 0);
+        return 0;
+    }
+    u32 copied = 0;
+    for (u32 c = 0; c < needed && copied < size; ++c) {
+        u32 first = data_lba + (u32)(chain[c] - 2) * sectors_per_cluster;
+        for (u32 s = 0; s < sectors_per_cluster && copied < size; ++s) {
+            u32 amount = size - copied;
+            if (amount > 512) amount = 512;
+            for (u32 b = 0; b < 512; ++b) sector[b] = b < amount ? contents[copied + b] : 0;
+            if (!ahci_write_sector_on(active_disk, partition_lba + first + s, sector)) {
+                for (u32 n = 0; n < needed; ++n) (void)write_fat_entry(chain[n], 0);
+                return 0;
+            }
+            copied += amount;
+        }
+    }
+    for (u32 i = 0; i < 32; ++i) entry[i] = source_entry[i];
+    for (u32 i = 0; i < 11; ++i) entry[i] = wanted[i];
+    entry[26] = (u8)chain[0];
+    entry[27] = (u8)(chain[0] >> 8);
+    if (!write_entry(target, entry)) {
+        for (u32 n = 0; n < needed; ++n) (void)write_fat_entry(chain[n], 0);
+        return 0;
+    }
+    return ahci_flush_cache();
+}
+
+int fat16_copy_file(const char *source, const char *destination) {
+    zx_u32 size = 0;
+    u8 source_entry[32];
+    const char *relative;
+    char parent_path[64];
+    u8 wanted[11];
+    fat16_slot source_slot;
+    directory_ref parent;
+    if (!select_path_volume(source, &relative) ||
+        !split_file_path(relative, parent_path, wanted) || !resolve_directory(parent_path, &parent) ||
+        find_entry_slot(parent, wanted, &source_slot, source_entry) != 1 ||
+        (source_entry[11] & 0x10) || get32(source_entry + 28) == 0 ||
+        get32(source_entry + 28) > sizeof(copy_buffer)) return 0;
+    size = get32(source_entry + 28);
+    if (!fat16_read_file(source, copy_buffer, sizeof(copy_buffer), &size)) return 0;
+    /* VDISK is a read-only source, but files may be copied from it to disk 0. */
+    if (!mount_volume(0)) return 0;
+    return create_copy(destination, copy_buffer, size, source_entry);
+}
+
+int fat16_move_file(const char *source, const char *destination) {
+    const char *relative;
+    char parent_path[64];
+    u8 wanted[11], source_entry[32];
+    fat16_slot source_slot, target;
+    directory_ref source_parent, target_parent;
+    if (!select_path_volume(source, &relative) || active_disk != 0 ||
+        !split_file_path(relative, parent_path, wanted) || !resolve_directory(parent_path, &source_parent) ||
+        find_entry_slot(source_parent, wanted, &source_slot, source_entry) != 1 ||
+        (source_entry[11] & 0x10)) return 0;
+    if (!select_path_volume(destination, &relative) || active_disk != 0 ||
+        !split_file_path(relative, parent_path, wanted) || !resolve_directory(parent_path, &target_parent) ||
+        find_entry_slot(target_parent, wanted, 0, 0) != 0 || !find_free_slot(target_parent, &target)) return 0;
+    if (source_slot.lba == target.lba && source_slot.offset == target.offset) return 0;
+    for (u32 i = 0; i < 11; ++i) source_entry[i] = wanted[i];
+    if (!write_entry(target, source_entry)) return 0;
+    if (!read_relative(source_slot.lba, sector)) return 0;
+    sector[source_slot.offset] = 0xe5;
+    if (!ahci_write_sector_on(active_disk, partition_lba + source_slot.lba, sector)) return 0;
+    return ahci_flush_cache();
+}

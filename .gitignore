@@ -1,0 +1,9 @@
+/build/
+*.img
+*.o
+*.elf
+*.EFI
+*.BIN
+
+# The listing identifies an outside author; do not publish without its license.
+/vdisk/3DGOLF.BAS

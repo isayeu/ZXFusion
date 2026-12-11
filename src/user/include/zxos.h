@@ -1,0 +1,138 @@
+#ifndef ZXOS_H
+#define ZXOS_H
+
+#include "../../abi/syscall.h"
+
+typedef unsigned long zx_size_t;
+
+typedef struct {
+    char name[16];
+    unsigned int is_directory;
+} zx_dir_entry;
+
+/* Write one bounded text record to the ZX OS console. Returns 0 or -1. */
+int zx_write(const char *text, zx_size_t length);
+
+/* End the current application and return to the shell. */
+__attribute__((noreturn)) void zx_exit(void);
+
+/* Return ASCII, editing keys, an arrow/Esc key constant, or 0 when empty. */
+int zx_get_key(void);
+/* Return the currently held printable key, or 0 when no key is held. */
+int zx_inkey(void);
+/* Return nonzero when Ctrl+C was pressed since the last check. */
+int zx_check_break(void);
+
+/* Return the 100 Hz PIT tick counter. */
+unsigned long zx_ticks(void);
+
+/* Write one character or line-editor control key to the app console. */
+int zx_put_char(int character);
+
+/* Read an existing FAT16 file, or replace a preallocated file of equal size. */
+int zx_read_file(const char *path, char *buffer, zx_size_t capacity);
+int zx_write_file(const char *path, const char *buffer, zx_size_t length);
+int zx_getcwd(char *buffer, zx_size_t capacity);
+/* Ask the shell to open a BASIC source after this application exits. */
+int zx_basic_open(const char *path);
+/* Consume the path requested by the shell when BASIC starts. */
+int zx_basic_take_path(char *buffer, zx_size_t capacity);
+int zx_copy_file(const char *source, const char *destination);
+int zx_move_file(const char *source, const char *destination);
+int zx_make_directory(const char *path);
+int zx_delete_path(const char *path);
+/* List up to 32 entries from a FAT16 directory; names use the 8.3 display form. */
+int zx_list_directory(const char *path, zx_dir_entry *entries, unsigned int capacity);
+
+/* Clear the app console for a full-screen text interface. */
+int zx_console_clear(void);
+/* Draw one styled text span (up to 100 chars) in 12x18 pixel console cells. */
+int zx_console_draw_at(unsigned int column, unsigned int row, const char *text,
+                       zx_size_t length, unsigned int attribute);
+
+/* ZX bitmap graphics: 256x192 pixels, 32x24 8x8 color attributes. */
+int zx_gfx_mode(int enabled);
+int zx_gfx_clear(void);
+int zx_gfx_plot(int x, int y);
+int zx_gfx_point(int x, int y);
+int zx_gfx_colors(int ink, int paper);
+int zx_gfx_border(int color);
+/* Draw ASCII text at 32x24 Spectrum character coordinates. flags bit 0 is OVER. */
+int zx_gfx_text_at(unsigned int column, unsigned int row, const char *text,
+                   zx_size_t length, unsigned int flags);
+int zx_beep(unsigned int frequency_hz, unsigned int ticks);
+/* Show a crosshair overlay; use x=y=-1 to hide it. */
+int zx_gfx_cursor(int x, int y, int color);
+
+/* Read an edited line after echoing a prompt on the same display row. */
+static inline int zx_readline_prompt(const char *prompt, char *buffer, zx_size_t capacity) {
+    if (buffer == 0 || capacity == 0) return -1;
+    if (prompt != 0) {
+        for (zx_size_t i = 0; prompt[i] != '\0'; ++i)
+            if (prompt[i] >= 32 && prompt[i] <= 126) zx_put_char(prompt[i]);
+    }
+    if (zx_put_char(ZX_INPUT_START) != 0) return -1;
+    zx_size_t length = 0;
+    zx_size_t cursor = 0;
+    buffer[0] = '\0';
+    for (;;) {
+        int key = zx_get_key();
+        if (key == 0) {
+            __asm__ __volatile__("pause");
+            continue;
+        }
+        if (key == '\n') {
+            zx_put_char('\n');
+            buffer[length] = '\0';
+            return (int)length;
+        }
+        if (key == '\b') {
+            if (cursor != 0 && zx_put_char('\b') == 0) {
+                for (zx_size_t i = cursor - 1; i < length; ++i)
+                    buffer[i] = buffer[i + 1];
+                --cursor;
+                --length;
+                buffer[length] = '\0';
+            }
+            continue;
+        }
+        if (key == ZX_KEY_LEFT) {
+            if (cursor != 0 && zx_put_char(key) == 0) --cursor;
+            continue;
+        }
+        if (key == ZX_KEY_RIGHT) {
+            if (cursor < length && zx_put_char(key) == 0) ++cursor;
+            continue;
+        }
+        if (key == ZX_KEY_HOME) {
+            if (zx_put_char(key) == 0) cursor = 0;
+            continue;
+        }
+        if (key == ZX_KEY_END) {
+            if (zx_put_char(key) == 0) cursor = length;
+            continue;
+        }
+        if (key == ZX_KEY_DELETE) {
+            if (cursor < length && zx_put_char(key) == 0) {
+                for (zx_size_t i = cursor; i < length; ++i)
+                    buffer[i] = buffer[i + 1];
+                --length;
+                buffer[length] = '\0';
+            }
+            continue;
+        }
+        if (key < 32 || key > 126 || length + 1 >= capacity) continue;
+        if (zx_put_char(key) != 0) continue;
+        for (zx_size_t i = length; i > cursor; --i) buffer[i] = buffer[i - 1];
+        buffer[cursor++] = (char)key;
+        ++length;
+        buffer[length] = '\0';
+    }
+}
+
+/* Read an edited line without a prompt. Enter is not included in the buffer. */
+static inline int zx_readline(char *buffer, zx_size_t capacity) {
+    return zx_readline_prompt(0, buffer, capacity);
+}
+
+#endif

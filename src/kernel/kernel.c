@@ -1,0 +1,1781 @@
+#include "../boot/bootinfo.h"
+#include "interrupts.h"
+#include "memory.h"
+#include "elf64.h"
+#include "ahci.h"
+#include "fat16.h"
+#include "../abi/syscall.h"
+
+#define CONSOLE_CONTENT_TOP 92u
+#define SHELL_HISTORY_SIZE 16u
+#define HISTORY_FILE_SIZE 4096u
+#define HISTORY_SLOT_SIZE 2048u
+#define HISTORY_SLOT_CHECKSUM 2044u
+
+typedef unsigned short zx_u16;
+
+static void debug_write(const char *text) {
+    while (*text != '\0') {
+        __asm__ __volatile__("outb %0, $0xe9" : : "a"(*text++));
+    }
+}
+
+static volatile zx_u32 *console_pixels;
+static zx_u32 console_width, console_height, console_stride, console_y;
+static char input_line[96];
+static unsigned int input_length;
+static unsigned int input_cursor;
+static zx_u64 shell_cursor_blink_phase = ~0ULL;
+static char command_history[SHELL_HISTORY_SIZE][96];
+static char history_draft[96];
+static unsigned int history_count, history_next, history_offset;
+static unsigned char keyboard_held_character[256];
+static unsigned long keyboard_held_order[256];
+static unsigned long keyboard_key_order;
+static zx_u32 history_generation;
+static int history_file_ready;
+static char current_directory[64] = "/";
+static char pending_basic_path[64];
+static char basic_startup_path[64];
+static int normalize_path(const char *argument, char result[64]);
+static zx_u32 prompt_y;
+static unsigned char app_image[512 * 1024] __attribute__((aligned(4096)));
+static int disk_ready;
+static int console_ready;
+static int zx_gfx_active;
+static unsigned char zx_bitmap[6144];
+static unsigned char zx_attributes[768];
+static unsigned int zx_ink = 7, zx_paper, zx_text_x, zx_text_y;
+static unsigned int zx_border;
+static unsigned int zx_cursor_x, zx_cursor_y, zx_cursor_color = 15;
+static int zx_cursor_visible;
+static zx_u64 zx_cursor_blink_phase = ~0ULL;
+static zx_u32 app_line_x, app_line_y, app_line_length;
+static int app_line_active;
+static int app_console_fullscreen;
+static volatile int app_active;
+static volatile int app_faulted;
+static volatile zx_u64 app_fault_vector;
+static int app_input_editing;
+static zx_u32 app_input_start_x, app_input_length, app_input_cursor;
+static zx_u32 zx_input_gfx_x, zx_input_gfx_y;
+static char app_input_buffer[96];
+static zx_u64 app_input_blink_phase = ~0ULL;
+static void console_error(const char *message);
+static void console_clear(void);
+static void console_refresh_input(void);
+static void app_refresh_input(void);
+static void app_update_input_cursor(void);
+static void run_application(const char *name);
+static int keyboard_translate_scancode(unsigned char scan);
+static int keyboard_current_character(void);
+
+static void debug_hex(zx_u64 value) {
+    static const char digits[] = "0123456789ABCDEF";
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        char digit[2] = {digits[(value >> shift) & 0x0f], 0};
+        debug_write(digit);
+    }
+}
+
+typedef struct __attribute__((packed)) {
+    zx_u16 offset_low;
+    zx_u16 selector;
+    unsigned char ist;
+    unsigned char attributes;
+    zx_u16 offset_middle;
+    zx_u32 offset_high;
+    zx_u32 reserved;
+} idt_entry;
+
+typedef struct __attribute__((packed)) {
+    zx_u16 limit;
+    zx_u64 base;
+} idt_register;
+
+static idt_entry idt[256];
+extern void *isr_stub_table[32];
+extern void *irq_stub_table[16];
+extern void syscall_stub(void);
+extern void gdt_load(const void *gdtr);
+extern void user_enter(zx_u64 entry, zx_u64 user_stack);
+
+typedef struct __attribute__((packed)) {
+    zx_u32 reserved0;
+    zx_u64 rsp0, rsp1, rsp2;
+    zx_u64 reserved1;
+    zx_u64 ist1, ist2, ist3, ist4, ist5, ist6, ist7;
+    zx_u64 reserved2;
+    zx_u16 reserved3;
+    zx_u16 io_map_base;
+} task_state_segment;
+
+typedef struct __attribute__((packed)) {
+    zx_u16 limit;
+    zx_u64 base;
+} descriptor_register;
+
+static zx_u64 gdt[7] __attribute__((aligned(16)));
+static task_state_segment tss;
+
+static void arch_init(void) {
+    gdt[0] = 0;
+    gdt[1] = 0x00af9a000000ffffULL; /* kernel code */
+    gdt[2] = 0x00cf92000000ffffULL; /* kernel data */
+    gdt[3] = 0x00cff2000000ffffULL; /* user data */
+    gdt[4] = 0x00affa000000ffffULL; /* user code */
+    tss.rsp0 = 0x5e0000ULL;
+    tss.io_map_base = sizeof(tss);
+    zx_u64 base = (zx_u64)&tss;
+    zx_u64 limit = sizeof(tss) - 1;
+    gdt[5] = (limit & 0xffff) | ((base & 0xffffff) << 16) |
+             (0x89ULL << 40) | ((limit & 0xf0000) << 32) |
+             ((base & 0xff000000ULL) << 32);
+    gdt[6] = base >> 32;
+    descriptor_register gdtr = {(zx_u16)(sizeof(gdt) - 1), (zx_u64)gdt};
+    gdt_load(&gdtr);
+    zx_u16 tss_selector = 0x28;
+    __asm__ __volatile__("ltr %0" : : "r"(tss_selector));
+}
+
+static void idt_set_gate(unsigned int vector, zx_u64 address, zx_u16 selector) {
+    idt[vector].offset_low = (zx_u16)address;
+    idt[vector].selector = selector;
+    idt[vector].ist = 0;
+    idt[vector].attributes = 0x8e;
+    idt[vector].offset_middle = (zx_u16)(address >> 16);
+    idt[vector].offset_high = (zx_u32)(address >> 32);
+    idt[vector].reserved = 0;
+}
+
+static void idt_init(void) {
+    for (unsigned int vector = 0; vector < 32; ++vector)
+        idt_set_gate(vector, (zx_u64)isr_stub_table[vector], 0x08);
+    for (unsigned int irq = 0; irq < 16; ++irq)
+        idt_set_gate(32 + irq, (zx_u64)irq_stub_table[irq], 0x08);
+    idt_set_gate(0x80, (zx_u64)syscall_stub, 0x08);
+    idt[0x80].attributes = 0xee; /* present, DPL 3, 64-bit interrupt gate */
+    idt_register idtr = {(zx_u16)(sizeof(idt) - 1), (zx_u64)idt};
+    __asm__ __volatile__("lidt %0" : : "m"(idtr));
+}
+
+int exception_dispatch(zx_u64 vector, zx_u64 error, zx_u64 rip, zx_u64 cr2,
+                       zx_u64 code_segment) {
+    debug_write("ZX Fusion: CPU exception vector=0x");
+    debug_hex(vector);
+    debug_write(" error=0x");
+    debug_hex(error);
+    debug_write(" rip=0x");
+    debug_hex(rip);
+    if (vector == 14) {
+        debug_write(" cr2=0x");
+        debug_hex(cr2);
+    }
+    debug_write("\r\n");
+    /* A fault raised at CPL3 belongs to the foreground app. The ISR stub
+       returns through user_return_from_ring3, discarding the user frame. */
+    if ((code_segment & 3) == 3 && app_active) {
+        app_fault_vector = vector;
+        app_faulted = 1;
+        return 1;
+    }
+    console_error("FATAL CPU EXCEPTION - DETAILS IN DEBUG LOG");
+    for (;;) __asm__ __volatile__("cli; hlt");
+}
+
+static const unsigned char *glyph(char ch) {
+    static const unsigned char font[26][7] = {
+        {14,17,17,31,17,17,17}, {30,17,17,30,17,17,30}, {14,17,16,16,16,17,14},
+        {30,17,17,17,17,17,30}, {31,16,16,30,16,16,31}, {31,16,16,30,16,16,16},
+        {14,17,16,23,17,17,15}, {17,17,17,31,17,17,17}, {14,4,4,4,4,4,14},
+        {7,2,2,2,18,18,12}, {17,18,20,24,20,18,17}, {16,16,16,16,16,16,31},
+        {17,27,21,21,17,17,17}, {17,25,25,21,19,19,17}, {14,17,17,17,17,17,14},
+        {30,17,17,30,16,16,16}, {14,17,17,17,21,18,13}, {30,17,17,30,20,18,17},
+        {15,16,16,14,1,1,30}, {31,4,4,4,4,4,4}, {17,17,17,17,17,17,14},
+        {17,17,17,17,17,10,4}, {17,17,17,21,21,21,10}, {17,17,10,4,10,17,17},
+        {17,17,10,4,4,4,4}, {31,1,2,4,8,16,31}
+    };
+    static const unsigned char numbers[10][7] = {
+        {14,17,19,21,25,17,14}, {4,12,4,4,4,4,14}, {14,17,1,2,4,8,31},
+        {30,1,1,14,1,1,30}, {2,6,10,18,31,2,2}, {31,16,16,30,1,1,30},
+        {14,16,16,30,17,17,14}, {31,1,2,4,8,8,8}, {14,17,17,14,17,17,14},
+        {14,17,17,15,1,1,14}
+    };
+    if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+    if (ch >= 'A' && ch <= 'Z') return font[(unsigned)(ch - 'A')];
+    if (ch >= '0' && ch <= '9') return numbers[(unsigned)(ch - '0')];
+    static const unsigned char space[7] = {0,0,0,0,0,0,0};
+    static const unsigned char left_bracket[7] = {6,4,4,4,4,4,6};
+    static const unsigned char right_bracket[7] = {12,4,4,4,4,4,12};
+    static const unsigned char colon[7] = {0,4,4,0,4,4,0};
+    static const unsigned char period[7] = {0,0,0,0,0,6,6};
+    static const unsigned char hyphen[7] = {0,0,0,31,0,0,0};
+    static const unsigned char slash[7] = {1,2,2,4,8,8,16};
+    static const unsigned char greater[7] = {16,8,4,2,4,8,16};
+    static const unsigned char underscore[7] = {0,0,0,0,0,0,31};
+    static const unsigned char bang[7] = {4,4,4,4,4,0,4};
+    static const unsigned char quote[7] = {10,10,10,0,0,0,0};
+    static const unsigned char hash[7] = {10,31,10,10,31,10,0};
+    static const unsigned char dollar[7] = {4,15,20,14,5,30,4};
+    static const unsigned char percent[7] = {24,25,2,4,8,19,3};
+    static const unsigned char ampersand[7] = {12,18,20,8,21,18,13};
+    static const unsigned char apostrophe[7] = {4,4,2,0,0,0,0};
+    static const unsigned char left_paren[7] = {2,4,8,8,8,4,2};
+    static const unsigned char right_paren[7] = {8,4,2,2,2,4,8};
+    static const unsigned char asterisk[7] = {0,21,14,31,14,21,0};
+    static const unsigned char plus[7] = {0,4,4,31,4,4,0};
+    static const unsigned char comma[7] = {0,0,0,0,4,4,8};
+    static const unsigned char semicolon[7] = {0,4,4,0,4,4,8};
+    static const unsigned char less[7] = {2,4,8,16,8,4,2};
+    static const unsigned char equal[7] = {0,31,0,31,0,0,0};
+    static const unsigned char question[7] = {14,17,1,2,4,0,4};
+    static const unsigned char at[7] = {14,17,23,21,23,16,14};
+    static const unsigned char backslash[7] = {16,8,8,4,2,2,1};
+    static const unsigned char caret[7] = {4,10,17,0,0,0,0};
+    static const unsigned char backtick[7] = {8,4,2,0,0,0,0};
+    static const unsigned char left_brace[7] = {2,4,4,8,4,4,2};
+    static const unsigned char pipe[7] = {4,4,4,4,4,4,4};
+    static const unsigned char right_brace[7] = {8,4,4,2,4,4,8};
+    static const unsigned char tilde[7] = {0,0,9,22,0,0,0};
+    if (ch == ' ') return space;
+    if (ch == '[') return left_bracket;
+    if (ch == ']') return right_bracket;
+    if (ch == ':') return colon;
+    if (ch == '.') return period;
+    if (ch == '-') return hyphen;
+    if (ch == '/') return slash;
+    if (ch == '>') return greater;
+    if (ch == '_') return underscore;
+    if (ch == '!') return bang;
+    if (ch == '"') return quote;
+    if (ch == '#') return hash;
+    if (ch == '$') return dollar;
+    if (ch == '%') return percent;
+    if (ch == '&') return ampersand;
+    if (ch == '\'') return apostrophe;
+    if (ch == '(') return left_paren;
+    if (ch == ')') return right_paren;
+    if (ch == '*') return asterisk;
+    if (ch == '+') return plus;
+    if (ch == ',') return comma;
+    if (ch == ';') return semicolon;
+    if (ch == '<') return less;
+    if (ch == '=') return equal;
+    if (ch == '?') return question;
+    if (ch == '@') return at;
+    if (ch == '\\') return backslash;
+    if (ch == '^') return caret;
+    if (ch == '`') return backtick;
+    if (ch == '{') return left_brace;
+    if (ch == '|') return pipe;
+    if (ch == '}') return right_brace;
+    if (ch == '~') return tilde;
+    static const unsigned char blank[7] = {0,0,0,0,0,0,0};
+    return blank;
+}
+
+static void fill_rect(volatile zx_u32 *pixels, zx_u32 stride,
+                      zx_u32 x, zx_u32 y, zx_u32 w, zx_u32 h,
+                      zx_u32 color) {
+    for (zx_u32 row = y; row < y + h; ++row)
+        for (zx_u32 col = x; col < x + w; ++col)
+            pixels[row * stride + col] = color;
+}
+
+static void draw_text(volatile zx_u32 *pixels, zx_u32 stride,
+                      zx_u32 x, zx_u32 y, const char *text,
+                      zx_u32 scale, zx_u32 color) {
+    while (*text) {
+        const unsigned char *rows = glyph(*text++);
+        for (zx_u32 row = 0; row < 7; ++row) {
+            for (zx_u32 col = 0; col < 5; ++col) {
+                if ((rows[row] & (1u << (4 - col))) != 0)
+                    fill_rect(pixels, stride, x + col * scale, y + row * scale,
+                              scale, scale, color);
+            }
+        }
+        x += 6 * scale;
+    }
+}
+
+static const zx_u32 zx_palette[16] = {
+    0x00000000, 0x000000c0, 0x00c00000, 0x00c000c0,
+    0x0000c000, 0x0000c0c0, 0x00c0c000, 0x00c0c0c0,
+    0x00000000, 0x000000ff, 0x00ff0000, 0x00ff00ff,
+    0x0000ff00, 0x0000ffff, 0x00ffff00, 0x00ffffff
+};
+
+static unsigned int zx_bitmap_offset(unsigned int x, unsigned int y) {
+    return ((y & 0xc0u) << 5) | ((y & 7u) << 8) | ((y & 0x38u) << 2) | (x >> 3);
+}
+
+static void zx_render_cell(unsigned int cell_x, unsigned int cell_y) {
+    if (!console_ready || console_width < 256 || console_height < 192 ||
+        cell_x >= 32 || cell_y >= 24) return;
+    unsigned int scale_x = console_width / 256;
+    unsigned int scale_y = console_height / 192;
+    unsigned int scale = scale_x < scale_y ? scale_x : scale_y;
+    if (scale == 0) scale = 1;
+    unsigned int left = (console_width - 256 * scale) / 2;
+    unsigned int top = (console_height - 192 * scale) / 2;
+    unsigned char attribute = zx_attributes[cell_y * 32 + cell_x];
+    unsigned int bright = (attribute & 0x40u) ? 8u : 0u;
+    unsigned int ink = (attribute & 7u) | bright;
+    unsigned int paper = ((attribute >> 3) & 7u) | bright;
+    if ((attribute & 0x80u) != 0 && ((timer_ticks() / 50) & 1u) != 0) {
+        unsigned int temporary = ink;
+        ink = paper;
+        paper = temporary;
+    }
+    int cursor_flash = zx_gfx_active && zx_cursor_visible &&
+        (zx_cursor_x >> 3) == cell_x && (zx_cursor_y >> 3) == cell_y &&
+        ((timer_ticks() / 50) & 1u) == 0;
+    for (unsigned int dy = 0; dy < 8; ++dy) {
+        unsigned int y = cell_y * 8 + dy;
+        for (unsigned int dx = 0; dx < 8; ++dx) {
+            unsigned int x = cell_x * 8 + dx;
+            unsigned int offset = zx_bitmap_offset(x, y);
+            zx_u32 color = (zx_bitmap[offset] & (0x80u >> (x & 7u)))
+                ? zx_palette[ink] : zx_palette[paper];
+            if (cursor_flash && (dx == 0 || dx == 7 || dy == 0 || dy == 7))
+                color = zx_palette[zx_cursor_color];
+            fill_rect(console_pixels, console_stride, left + x * scale,
+                      top + y * scale, scale, scale, color);
+        }
+    }
+}
+
+static int zx_set_pixel(unsigned int x, unsigned int y, int on) {
+    if (x >= 256 || y >= 192) return 0;
+    unsigned int cell = (y >> 3) * 32 + (x >> 3);
+    unsigned int offset = zx_bitmap_offset(x, y);
+    unsigned char mask = (unsigned char)(0x80u >> (x & 7u));
+    if (on) zx_bitmap[offset] |= mask;
+    else zx_bitmap[offset] &= (unsigned char)~mask;
+    unsigned int bright = (zx_ink > 7 || zx_paper > 7) ? 0x40u : 0;
+    zx_attributes[cell] = (unsigned char)((zx_ink & 7u) | ((zx_paper & 7u) << 3) | bright);
+    zx_render_cell(x >> 3, y >> 3);
+    return 1;
+}
+
+static void zx_graphics_clear(void) {
+    for (unsigned int i = 0; i < sizeof(zx_bitmap); ++i) zx_bitmap[i] = 0;
+    unsigned int bright = (zx_ink > 7 || zx_paper > 7) ? 0x40u : 0;
+    unsigned char attribute = (unsigned char)((zx_ink & 7u) | ((zx_paper & 7u) << 3) | bright);
+    for (unsigned int i = 0; i < sizeof(zx_attributes); ++i) zx_attributes[i] = attribute;
+    zx_text_x = zx_text_y = 0;
+    if (console_ready)
+        for (unsigned int y = 0; y < 24; ++y)
+            for (unsigned int x = 0; x < 32; ++x) zx_render_cell(x, y);
+}
+
+static void zx_render_border(void) {
+    if (!console_ready || !zx_gfx_active) return;
+    fill_rect(console_pixels, console_stride, 0, 0, console_width, console_height,
+              zx_palette[zx_border]);
+    for (unsigned int y = 0; y < 24; ++y)
+        for (unsigned int x = 0; x < 32; ++x) zx_render_cell(x, y);
+}
+
+static int zx_graphics_cursor(int x, int y, unsigned int color) {
+    if (!zx_gfx_active || color > 15) return 0;
+    if (zx_cursor_visible) {
+        unsigned int old_x = zx_cursor_x, old_y = zx_cursor_y;
+        zx_cursor_visible = 0;
+        zx_render_cell(old_x >> 3, old_y >> 3);
+    }
+    if (x < 0 || y < 0) {
+        return 1;
+    }
+    if (x >= 256 || y >= 192) return 0;
+    zx_cursor_x = (unsigned int)x;
+    zx_cursor_y = (unsigned int)y;
+    zx_cursor_color = color;
+    zx_cursor_visible = 1;
+    zx_cursor_blink_phase = timer_ticks() / 50;
+    zx_render_cell(zx_cursor_x >> 3, zx_cursor_y >> 3);
+    return 1;
+}
+
+static void zx_graphics_cursor_blink(void) {
+    if (!zx_gfx_active || !zx_cursor_visible) return;
+    zx_u64 phase = timer_ticks() / 50;
+    if (phase == zx_cursor_blink_phase) return;
+    zx_cursor_blink_phase = phase;
+    zx_render_cell(zx_cursor_x >> 3, zx_cursor_y >> 3);
+}
+
+static void zx_graphics_character(char ch) {
+    if (ch == '\n') {
+        zx_text_x = 0;
+        if (++zx_text_y >= 24) {
+            zx_text_y = 23;
+            /* Keep output visible by scrolling the logical bitmap up 8 pixels. */
+            for (unsigned int y = 0; y < 184; ++y)
+                for (unsigned int x = 0; x < 256; ++x) {
+                    unsigned int from = zx_bitmap_offset(x, y + 8);
+                    unsigned int to = zx_bitmap_offset(x, y);
+                    unsigned char mask = (unsigned char)(0x80u >> (x & 7u));
+                    if (zx_bitmap[from] & (0x80u >> (x & 7u))) zx_bitmap[to] |= mask;
+                    else zx_bitmap[to] &= (unsigned char)~mask;
+                }
+            for (unsigned int y = 184; y < 192; ++y)
+                for (unsigned int x = 0; x < 256; ++x) {
+                    unsigned int offset = zx_bitmap_offset(x, y);
+                    zx_bitmap[offset] &= (unsigned char)~(0x80u >> (x & 7u));
+                }
+            for (unsigned int y = 0; y < 23; ++y)
+                for (unsigned int x = 0; x < 32; ++x)
+                    zx_attributes[y * 32 + x] = zx_attributes[(y + 1) * 32 + x];
+            unsigned int bright = (zx_ink > 7 || zx_paper > 7) ? 0x40u : 0;
+            unsigned char attribute = (unsigned char)((zx_ink & 7u) |
+                ((zx_paper & 7u) << 3) | bright);
+            for (unsigned int x = 0; x < 32; ++x) zx_attributes[23 * 32 + x] = attribute;
+            for (unsigned int cell_y = 0; cell_y < 24; ++cell_y)
+                for (unsigned int cell_x = 0; cell_x < 32; ++cell_x) zx_render_cell(cell_x, cell_y);
+        }
+        return;
+    }
+    if (zx_text_x >= 42) { zx_text_x = 0; ++zx_text_y; }
+    if (zx_text_y >= 24) { zx_graphics_character('\n'); }
+    const unsigned char *rows = glyph(ch);
+    unsigned int x0 = zx_text_x * 6, y0 = zx_text_y * 8;
+    unsigned int cell = zx_text_y * 32 + x0 / 8;
+    unsigned int bright = (zx_ink > 7 || zx_paper > 7) ? 0x40u : 0;
+    zx_attributes[cell] = (unsigned char)((zx_ink & 7u) | ((zx_paper & 7u) << 3) | bright);
+    if ((x0 + 5) / 8 != x0 / 8) zx_attributes[cell + 1] = zx_attributes[cell];
+    for (unsigned int y = 0; y < 8; ++y)
+        for (unsigned int x = 0; x < 6; ++x) {
+            unsigned int px = x0 + x, py = y0 + y;
+            unsigned int offset = zx_bitmap_offset(px, py);
+            unsigned char mask = (unsigned char)(0x80u >> (px & 7u));
+            int set = y < 7 && x < 5 && (rows[y] & (1u << (4 - x))) != 0;
+            if (set) zx_bitmap[offset] |= mask;
+            else zx_bitmap[offset] &= (unsigned char)~mask;
+        }
+    unsigned int first_cell_x = x0 / 8, last_cell_x = (x0 + 5) / 8;
+    zx_render_cell(first_cell_x, zx_text_y);
+    if (last_cell_x != first_cell_x) zx_render_cell(last_cell_x, zx_text_y);
+    ++zx_text_x;
+}
+
+static int zx_graphics_text_at(unsigned int column, unsigned int row,
+                              const char *text, unsigned int length, unsigned int flags) {
+    if (!zx_gfx_active || column >= 32 || row >= 24 || length > 100 ||
+        length > 32 - column) return 0;
+    for (unsigned int i = 0; i < length; ++i) {
+        const unsigned char *rows = glyph(text[i]);
+        unsigned int cell_x = column + i;
+        unsigned int cell_y = row;
+        unsigned int cell = cell_y * 32 + cell_x;
+        unsigned int bright = (zx_ink > 7 || zx_paper > 7) ? 0x40u : 0;
+        zx_attributes[cell] = (unsigned char)((zx_ink & 7u) |
+            ((zx_paper & 7u) << 3) | bright | ((flags & 2u) ? 0x80u : 0));
+        for (unsigned int dy = 0; dy < 8; ++dy) {
+            for (unsigned int dx = 0; dx < 8; ++dx) {
+                unsigned int x = cell_x * 8 + dx;
+                unsigned int y = cell_y * 8 + dy;
+                unsigned int offset = zx_bitmap_offset(x, y);
+                unsigned char mask = (unsigned char)(0x80u >> (x & 7u));
+                int set = dy < 7 && dx < 5 &&
+                    (rows[dy] & (1u << (4 - dx))) != 0;
+                if (set) {
+                    if (flags & 1u) zx_bitmap[offset] ^= mask;
+                    else zx_bitmap[offset] |= mask;
+                } else if ((flags & 1u) == 0) {
+                    zx_bitmap[offset] &= (unsigned char)~mask;
+                }
+            }
+        }
+        zx_render_cell(cell_x, cell_y);
+    }
+    return 1;
+}
+
+static void zx_graphics_flash_update(void) {
+    static zx_u64 previous_phase = ~0ULL;
+    if (!zx_gfx_active) return;
+    zx_u64 phase = timer_ticks() / 50;
+    if (phase == previous_phase) return;
+    previous_phase = phase;
+    for (unsigned int cell = 0; cell < 32 * 24; ++cell)
+        if (zx_attributes[cell] & 0x80u)
+            zx_render_cell(cell % 32, cell / 32);
+}
+
+static void console_scroll(void) {
+    const zx_u32 line_height = 18;
+    zx_u32 content_bottom = prompt_y - 8;
+    for (zx_u32 y = CONSOLE_CONTENT_TOP; y + line_height < content_bottom; ++y)
+        for (zx_u32 x = 0; x < console_width; ++x)
+            console_pixels[y * console_stride + x] =
+                console_pixels[(y + line_height) * console_stride + x];
+    fill_rect(console_pixels, console_stride, 0, content_bottom - line_height,
+              console_width, line_height, 0x00080d18);
+    console_y = content_bottom - line_height;
+}
+
+static void console_line(const char *message, const char *status, zx_u32 status_color) {
+    if (!console_ready) return;
+    if (console_y + 18 > prompt_y - 8) console_scroll();
+    draw_text(console_pixels, console_stride, 32, console_y, status, 2, status_color);
+    draw_text(console_pixels, console_stride, 32 + 6 * 2 * 6, console_y,
+              message, 2, 0x00c5d3df);
+    console_y += 18;
+}
+
+static void console_ok(const char *message) {
+    console_line(message, "[ OK ]", 0x0000e890);
+}
+
+static void console_text(const char *message) {
+    console_line(message, "      ", 0x0000e890);
+}
+
+static unsigned int app_input_capacity(void) {
+    if (zx_gfx_active) return zx_input_gfx_x < 42 ? 42 - zx_input_gfx_x : 0;
+    if (app_input_start_x + 16 >= console_width) return 0;
+    return (console_width - app_input_start_x - 16) / 12;
+}
+
+static void app_refresh_input(void) {
+    if (!app_input_editing) return;
+    if (zx_gfx_active) {
+        zx_graphics_cursor(-1, -1, 15);
+        unsigned int old_x = zx_text_x, old_y = zx_text_y;
+        unsigned int cells = app_input_length;
+        unsigned int capacity = app_input_capacity();
+        if (cells < capacity) ++cells;
+        if (cells > app_input_capacity()) cells = app_input_capacity();
+        for (unsigned int i = 0; i < cells; ++i) {
+            zx_text_x = zx_input_gfx_x + i;
+            zx_text_y = zx_input_gfx_y;
+            zx_graphics_character(i < app_input_length ? app_input_buffer[i] : ' ');
+        }
+        zx_text_x = zx_input_gfx_x + app_input_cursor;
+        zx_text_y = zx_input_gfx_y;
+        zx_graphics_cursor((int)(zx_text_x * 6), (int)(zx_text_y * 8), 15);
+        (void)old_x;
+        (void)old_y;
+        return;
+    }
+    zx_u32 right = console_width > 16 ? console_width - 16 : console_width;
+    if (app_input_start_x >= right) return;
+    fill_rect(console_pixels, console_stride, app_input_start_x, app_line_y,
+              right - app_input_start_x, 16, 0x00080d18);
+    draw_text(console_pixels, console_stride, app_input_start_x, app_line_y,
+              app_input_buffer, 2, 0x00c5d3df);
+    zx_u32 x = app_input_start_x + app_input_cursor * 12;
+    if (((timer_ticks() / 32) & 1u) == 0 && x + 12 <= right) {
+        fill_rect(console_pixels, console_stride, x, app_line_y, 12, 16, 0x00c5d3df);
+        if (app_input_cursor < app_input_length) {
+            char current[2] = {app_input_buffer[app_input_cursor], '\0'};
+            draw_text(console_pixels, console_stride, x, app_line_y,
+                      current, 2, 0x00080d18);
+        }
+    }
+}
+
+static void app_update_input_cursor(void) {
+    if (!app_input_editing) return;
+    zx_u64 phase = timer_ticks() / 32;
+    if (phase == app_input_blink_phase) return;
+    app_input_blink_phase = phase;
+    app_refresh_input();
+}
+
+zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
+                        zx_u64 argument3, zx_u64 argument4) {
+    if (number == ZX_SYS_TICKS) return timer_ticks();
+    if (number == ZX_SYS_WRITE) {
+        if (argument2 == 0 || argument2 > ZX_SYS_WRITE_MAX ||
+            !paging_user_range_mapped(argument1, argument2))
+            return (zx_u64)-1;
+        debug_write("ZX Fusion: user write syscall\r\n");
+        char message[96];
+        const char *user = (const char *)argument1;
+        for (zx_u64 i = 0; i < argument2; ++i) message[i] = user[i];
+        message[argument2] = '\0';
+        if (zx_gfx_active) {
+            for (zx_u64 i = 0; i < argument2; ++i) zx_graphics_character(message[i]);
+            zx_graphics_character('\n');
+        } else console_text(message);
+        return 0;
+    }
+    if (number == ZX_SYS_EXIT) {
+        debug_write("ZX Fusion: user application exited\r\n");
+        return 1;
+    }
+    if (number == ZX_SYS_GET_KEY) {
+        zx_graphics_cursor_blink();
+        zx_graphics_flash_update();
+        app_update_input_cursor();
+        unsigned char scan;
+        while (keyboard_pop_scancode(&scan)) {
+            int key = keyboard_translate_scancode(scan);
+            if (key != '\0') return (zx_u64)key;
+        }
+        return 0;
+    }
+    if (number == ZX_SYS_INKEY) {
+        zx_graphics_cursor_blink();
+        zx_graphics_flash_update();
+        app_update_input_cursor();
+        unsigned char scan;
+        while (keyboard_pop_scancode(&scan))
+            (void)keyboard_translate_scancode(scan);
+        return (zx_u64)keyboard_current_character();
+    }
+    if (number == ZX_SYS_CHECK_BREAK) {
+        unsigned char scan;
+        int pressed = 0;
+        while (keyboard_pop_scancode(&scan))
+            if (keyboard_translate_scancode(scan) == ZX_KEY_BREAK) pressed = 1;
+        return (zx_u64)pressed;
+    }
+    if (number == ZX_SYS_BEEP) {
+        if (argument1 > 20000 || argument2 == 0 || argument2 > 60000)
+            return (zx_u64)-1;
+        return pc_speaker_beep((unsigned int)argument1,
+                               (unsigned int)argument2) ? 0 : (zx_u64)-1;
+    }
+    if (number == ZX_SYS_PUT_CHAR) {
+        int ch = (int)argument1;
+        if (!console_ready) return (zx_u64)-1;
+        if (ch == ZX_INPUT_START) {
+            app_input_editing = 1;
+            app_input_length = app_input_cursor = 0;
+            app_input_buffer[0] = '\0';
+            app_input_blink_phase = ~0ULL;
+            if (zx_gfx_active) {
+                zx_input_gfx_x = zx_text_x;
+                zx_input_gfx_y = zx_text_y;
+            } else {
+                if (!app_line_active) {
+                    if (console_y + 18 > prompt_y - 8) console_scroll();
+                    app_line_x = 32;
+                    app_line_y = console_y;
+                    app_line_length = 0;
+                    app_line_active = 1;
+                }
+                app_input_start_x = app_line_x + app_line_length * 12;
+            }
+            app_refresh_input();
+            return 0;
+        }
+        if (app_input_editing) {
+            unsigned int capacity = app_input_capacity();
+            if (ch == '\n') {
+                app_refresh_input();
+                app_input_editing = 0;
+                if (zx_gfx_active) {
+                    zx_graphics_cursor(-1, -1, 15);
+                    zx_graphics_character('\n');
+                } else {
+                    zx_u32 right = console_width > 16 ? console_width - 16 : console_width;
+                    if (app_input_start_x < right) {
+                        fill_rect(console_pixels, console_stride, app_input_start_x, app_line_y,
+                                  right - app_input_start_x, 16, 0x00080d18);
+                        draw_text(console_pixels, console_stride, app_input_start_x, app_line_y,
+                                  app_input_buffer, 2, 0x00c5d3df);
+                    }
+                    app_line_length += app_input_length;
+                    console_y = app_line_y + 18;
+                    app_line_active = 0;
+                    app_line_length = 0;
+                    if (console_y + 18 > prompt_y - 8) console_scroll();
+                }
+                return 0;
+            }
+            if (ch == '\b') {
+                if (app_input_cursor != 0) {
+                    for (unsigned int i = app_input_cursor - 1; i < app_input_length; ++i)
+                        app_input_buffer[i] = app_input_buffer[i + 1];
+                    --app_input_cursor;
+                    --app_input_length;
+                    app_refresh_input();
+                }
+                return 0;
+            }
+            if (ch == ZX_KEY_DELETE) {
+                if (app_input_cursor < app_input_length) {
+                    for (unsigned int i = app_input_cursor; i < app_input_length; ++i)
+                        app_input_buffer[i] = app_input_buffer[i + 1];
+                    --app_input_length;
+                    app_input_buffer[app_input_length] = '\0';
+                    app_refresh_input();
+                }
+                return 0;
+            }
+            if (ch == ZX_KEY_LEFT) {
+                if (app_input_cursor != 0) --app_input_cursor;
+                app_refresh_input();
+                return 0;
+            }
+            if (ch == ZX_KEY_RIGHT) {
+                if (app_input_cursor < app_input_length) ++app_input_cursor;
+                app_refresh_input();
+                return 0;
+            }
+            if (ch == ZX_KEY_HOME) {
+                app_input_cursor = 0;
+                app_refresh_input();
+                return 0;
+            }
+            if (ch == ZX_KEY_END) {
+                app_input_cursor = app_input_length;
+                app_refresh_input();
+                return 0;
+            }
+            if (ch < 32 || ch > 126 || app_input_length >= capacity ||
+                app_input_length >= sizeof(app_input_buffer) - 1) return (zx_u64)-1;
+            for (unsigned int i = app_input_length; i > app_input_cursor; --i)
+                app_input_buffer[i] = app_input_buffer[i - 1];
+            app_input_buffer[app_input_cursor++] = (char)ch;
+            ++app_input_length;
+            app_input_buffer[app_input_length] = '\0';
+            app_refresh_input();
+            return 0;
+        }
+        if (zx_gfx_active) {
+            if (ch == '\b') {
+                if (zx_text_x != 0) --zx_text_x;
+                zx_graphics_character(' ');
+                if (zx_text_x != 0) --zx_text_x;
+                return 0;
+            }
+            if (ch == '\n' || (ch >= 32 && ch <= 126)) {
+                zx_graphics_character((char)ch);
+                return 0;
+            }
+            return (zx_u64)-1;
+        }
+        if (ch == '\n') {
+            if (app_line_active) {
+                console_y = app_line_y + 18;
+                app_line_active = 0;
+                app_line_length = 0;
+                if (console_y + 18 > prompt_y - 8) console_scroll();
+            }
+            return 0;
+        }
+        if (ch == '\b') {
+            if (app_line_active && app_line_length != 0) {
+                --app_line_length;
+                zx_u32 x = 32 + app_line_length * 12;
+                fill_rect(console_pixels, console_stride, x, app_line_y, 12, 16, 0x00080d18);
+            }
+            return 0;
+        }
+        if (ch < 32 || ch > 126) return (zx_u64)-1;
+        if (!app_line_active) {
+            if (console_y + 18 > prompt_y - 8) console_scroll();
+            app_line_x = 32;
+            app_line_y = console_y;
+            app_line_length = 0;
+            app_line_active = 1;
+        }
+        zx_u32 max_chars = console_width > 48 ? (console_width - 48) / 12 : 0;
+        if (app_line_length >= max_chars) return (zx_u64)-1;
+        char text[2] = {(char)ch, '\0'};
+        draw_text(console_pixels, console_stride, app_line_x + app_line_length * 12,
+                  app_line_y, text, 2, 0x00c5d3df);
+        ++app_line_length;
+        return 0;
+    }
+    if (number == ZX_SYS_GFX_MODE) {
+        if (!console_ready || console_width < 256 || console_height < 192 || argument1 > 1)
+            return (zx_u64)-1;
+        zx_gfx_active = argument1 != 0;
+        if (zx_gfx_active) {
+            app_console_fullscreen = 0;
+            zx_cursor_visible = 0;
+            fill_rect(console_pixels, console_stride, 0, 0, console_width,
+                      console_height, zx_palette[zx_border]);
+            zx_graphics_clear();
+        } else console_clear();
+        return 0;
+    }
+    if (number == ZX_SYS_GFX_TEXT_AT) {
+        unsigned int length = (unsigned int)(argument4 & 0xffu);
+        unsigned int flags = (unsigned int)((argument4 >> 8) & 0xffu);
+        if (length == 0 || length > 100 || argument3 == 0 ||
+            !paging_user_range_mapped(argument3, length)) return (zx_u64)-1;
+        char text[101];
+        const char *user_text = (const char *)argument3;
+        for (unsigned int i = 0; i < length; ++i) {
+            unsigned char ch = (unsigned char)user_text[i];
+            if (ch < 32 || ch > 126) return (zx_u64)-1;
+            text[i] = (char)ch;
+        }
+        return zx_graphics_text_at((unsigned int)argument1,
+                                   (unsigned int)argument2, text, length,
+                                   flags) ? 0 : (zx_u64)-1;
+    }
+    if (number == ZX_SYS_GFX_CLEAR) {
+        if (!zx_gfx_active) return (zx_u64)-1;
+        zx_graphics_clear();
+        return 0;
+    }
+    if (number == ZX_SYS_GFX_PLOT) {
+        if (!zx_gfx_active || (long long)argument1 < 0 || (long long)argument2 < 0 ||
+            argument1 >= 256 || argument2 >= 192) return (zx_u64)-1;
+        return zx_set_pixel((unsigned int)argument1, (unsigned int)argument2, 1) ? 0 : (zx_u64)-1;
+    }
+    if (number == ZX_SYS_GFX_POINT) {
+        if (!zx_gfx_active || (long long)argument1 < 0 || (long long)argument2 < 0 ||
+            argument1 >= 256 || argument2 >= 192) return (zx_u64)-1;
+        unsigned int offset = zx_bitmap_offset((unsigned int)argument1,
+                                               (unsigned int)argument2);
+        return (zx_bitmap[offset] & (0x80u >> (argument1 & 7u))) ? 1 : 0;
+    }
+    if (number == ZX_SYS_GFX_COLORS) {
+        if (argument1 > 15 || argument2 > 15) return (zx_u64)-1;
+        zx_ink = (unsigned int)argument1;
+        zx_paper = (unsigned int)argument2;
+        return 0;
+    }
+    if (number == ZX_SYS_GFX_BORDER) {
+        if (argument1 > 7) return (zx_u64)-1;
+        zx_border = (unsigned int)argument1;
+        zx_render_border();
+        return 0;
+    }
+    if (number == ZX_SYS_GFX_CURSOR) {
+        if ((long long)argument1 < 0 || (long long)argument2 < 0)
+            return zx_graphics_cursor(-1, -1, (unsigned int)argument3) ? 0 : (zx_u64)-1;
+        return zx_graphics_cursor((int)argument1, (int)argument2,
+                                  (unsigned int)argument3) ? 0 : (zx_u64)-1;
+    }
+    if (number == ZX_SYS_LIST_DIR) {
+        if (argument1 == 0 || argument2 == 0 || argument3 == 0 || argument3 > 32)
+            return (zx_u64)-1;
+        char path[64], resolved_path[64];
+        unsigned int path_length = 0;
+        for (; path_length < sizeof(path); ++path_length) {
+            if (!paging_user_range_mapped(argument1 + path_length, 1)) return (zx_u64)-1;
+            path[path_length] = ((const char *)argument1)[path_length];
+            if (path[path_length] == '\0') break;
+        }
+        if (path_length == sizeof(path) ||
+            !paging_user_range_writable(argument2, argument3 * 20)) return (zx_u64)-1;
+        if (!normalize_path(path, resolved_path)) return (zx_u64)-1;
+        char names[32 * 16];
+        unsigned char directories[32];
+        int count = disk_ready ? fat16_list_directory(resolved_path, names,
+                            directories, (zx_u32)argument3) : -1;
+        if (count < 0) return (zx_u64)-1;
+        unsigned char *output = (unsigned char *)argument2;
+        for (int i = 0; i < count; ++i) {
+            for (unsigned int j = 0; j < 16; ++j)
+                output[(unsigned int)i * 20 + j] = (unsigned char)names[(unsigned int)i * 16 + j];
+            unsigned int is_directory = directories[i] != 0;
+            for (unsigned int j = 0; j < 4; ++j)
+                output[(unsigned int)i * 20 + 16 + j] = (unsigned char)(is_directory >> (j * 8));
+        }
+        return (zx_u64)count;
+    }
+    if (number == ZX_SYS_CONSOLE_CLEAR) {
+        if (!console_ready || zx_gfx_active) return (zx_u64)-1;
+        app_console_fullscreen = 1;
+        app_line_active = 0;
+        app_line_length = 0;
+        app_input_editing = 0;
+        console_clear();
+        return 0;
+    }
+    if (number == ZX_SYS_CONSOLE_DRAW_AT) {
+        zx_u32 length = (zx_u32)(argument4 & 0xffu);
+        unsigned int attribute = (unsigned int)((argument4 >> 8) & 0xffu);
+        if (!console_ready || !app_console_fullscreen || zx_gfx_active ||
+            length == 0 || length > 100 || argument2 >= console_height / 18 ||
+            argument1 > (console_width > 64 ? (console_width - 64) / 12 : 0))
+            return (zx_u64)-1;
+        unsigned int columns = console_width > 64 ? (console_width - 64) / 12 : 0;
+        if (length > columns - (unsigned int)argument1 ||
+            !paging_user_range_mapped(argument3, length)) return (zx_u64)-1;
+        char text[101];
+        const char *user_text = (const char *)argument3;
+        for (zx_u32 i = 0; i < length; ++i) {
+            unsigned char ch = (unsigned char)user_text[i];
+            if (ch < 32 || ch > 126) return (zx_u64)-1;
+            text[i] = (char)ch;
+        }
+        text[length] = '\0';
+        zx_u32 x = 32 + (zx_u32)argument1 * 12;
+        zx_u32 y = CONSOLE_CONTENT_TOP + (zx_u32)argument2 * 18;
+        if (y + 18 > prompt_y - 8) return (zx_u64)-1;
+        zx_u32 foreground = attribute & 0x0fu;
+        zx_u32 background = (attribute >> 4) & 0x0fu;
+        fill_rect(console_pixels, console_stride, x, y, length * 12, 18,
+                  zx_palette[background]);
+        draw_text(console_pixels, console_stride, x, y, text, 2,
+                  zx_palette[foreground]);
+        return 0;
+    }
+    if (number == ZX_SYS_GET_CWD) {
+        if (argument1 == 0 || argument2 == 0 || argument2 > 64 ||
+            !paging_user_range_writable(argument1, argument2)) return (zx_u64)-1;
+        unsigned int length = 0;
+        while (current_directory[length]) ++length;
+        if (length + 1 > argument2) return (zx_u64)-1;
+        for (unsigned int i = 0; i <= length; ++i)
+            ((char *)argument1)[i] = current_directory[i];
+        return length;
+    }
+    if (number == ZX_SYS_BASIC_OPEN) {
+        char path[64], resolved_path[64];
+        if (argument1 == 0) return (zx_u64)-1;
+        unsigned int length = 0;
+        for (; length < sizeof(path); ++length) {
+            if (!paging_user_range_mapped(argument1 + length, 1)) return (zx_u64)-1;
+            path[length] = ((const char *)argument1)[length];
+            if (path[length] == '\0') break;
+        }
+        if (length == sizeof(path) || length < 5 ||
+            path[length - 4] != '.' || path[length - 3] != 'B' ||
+            path[length - 2] != 'A' || path[length - 1] != 'S' ||
+            !normalize_path(path, resolved_path)) return (zx_u64)-1;
+        unsigned int resolved_length = 0;
+        while (resolved_path[resolved_length]) ++resolved_length;
+        if (resolved_length >= sizeof(pending_basic_path)) return (zx_u64)-1;
+        for (unsigned int i = 0; i <= resolved_length; ++i)
+            pending_basic_path[i] = resolved_path[i];
+        return 0;
+    }
+    if (number == ZX_SYS_BASIC_TAKE_PATH) {
+        if (argument1 == 0 || argument2 == 0 || argument2 > 64 ||
+            !paging_user_range_writable(argument1, argument2)) return (zx_u64)-1;
+        unsigned int length = 0;
+        while (basic_startup_path[length]) ++length;
+        if (length + 1 > argument2) return (zx_u64)-1;
+        for (unsigned int i = 0; i <= length; ++i)
+            ((char *)argument1)[i] = basic_startup_path[i];
+        basic_startup_path[0] = '\0';
+        return length;
+    }
+    if (number == ZX_SYS_COPY_FILE || number == ZX_SYS_MOVE_FILE) {
+        char source[64], destination[64], resolved_source[64], resolved_destination[64];
+        if (argument1 == 0 || argument2 == 0) return (zx_u64)-1;
+        char *buffers[2] = {source, destination};
+        zx_u64 addresses[2] = {argument1, argument2};
+        for (unsigned int p = 0; p < 2; ++p) {
+            unsigned int i = 0;
+            for (; i < 64; ++i) {
+                if (!paging_user_range_mapped(addresses[p] + i, 1)) return (zx_u64)-1;
+                buffers[p][i] = ((const char *)addresses[p])[i];
+                if (buffers[p][i] == '\0') break;
+            }
+            if (i == 64) return (zx_u64)-1;
+        }
+        if (!normalize_path(source, resolved_source) ||
+            !normalize_path(destination, resolved_destination)) return (zx_u64)-1;
+        int success = number == ZX_SYS_COPY_FILE
+            ? fat16_copy_file(resolved_source, resolved_destination)
+            : fat16_move_file(resolved_source, resolved_destination);
+        return success ? 0 : (zx_u64)-1;
+    }
+    if (number == ZX_SYS_MAKE_DIRECTORY) {
+        char path[64], resolved_path[64];
+        if (argument1 == 0) return (zx_u64)-1;
+        unsigned int i = 0;
+        for (; i < sizeof(path); ++i) {
+            if (!paging_user_range_mapped(argument1 + i, 1)) return (zx_u64)-1;
+            path[i] = ((const char *)argument1)[i];
+            if (path[i] == '\0') break;
+        }
+        if (i == sizeof(path) || !normalize_path(path, resolved_path)) return (zx_u64)-1;
+        return fat16_create_directory(resolved_path) ? 0 : (zx_u64)-1;
+    }
+    if (number == ZX_SYS_DELETE_PATH) {
+        char path[64], resolved_path[64];
+        if (argument1 == 0) return (zx_u64)-1;
+        unsigned int i = 0;
+        for (; i < sizeof(path); ++i) {
+            if (!paging_user_range_mapped(argument1 + i, 1)) return (zx_u64)-1;
+            path[i] = ((const char *)argument1)[i];
+            if (path[i] == '\0') break;
+        }
+        if (i == sizeof(path) || !normalize_path(path, resolved_path)) return (zx_u64)-1;
+        return fat16_delete_path(resolved_path) ? 0 : (zx_u64)-1;
+    }
+    if (number == ZX_SYS_READ_FILE || number == ZX_SYS_WRITE_FILE) {
+        char path[64];
+        char resolved_path[64];
+        if (argument1 == 0 || argument3 == 0 || argument3 > ZX_SYS_FILE_MAX) return (zx_u64)-1;
+        unsigned int path_length = 0;
+        for (; path_length < sizeof(path); ++path_length) {
+            if (!paging_user_range_mapped(argument1 + path_length, 1)) return (zx_u64)-1;
+            path[path_length] = ((const char *)argument1)[path_length];
+            if (path[path_length] == '\0') break;
+        }
+        if (path_length == sizeof(path) || !paging_user_range_mapped(argument2, argument3))
+            return (zx_u64)-1;
+        if (!normalize_path(path, resolved_path)) return (zx_u64)-1;
+        if (number == ZX_SYS_READ_FILE) {
+            if (!paging_user_range_writable(argument2, argument3)) return (zx_u64)-1;
+            zx_u32 size = 0;
+            if (!disk_ready || !fat16_read_file(resolved_path, (void *)argument2,
+                                                (zx_u32)argument3, &size))
+                return (zx_u64)-1;
+            return size;
+        }
+        static const char apps_prefix[] = "/APPS/";
+        unsigned int path_size = 0;
+        while (resolved_path[path_size]) ++path_size;
+        int is_basic = path_size >= 4 && resolved_path[path_size - 4] == '.' &&
+            resolved_path[path_size - 3] == 'B' && resolved_path[path_size - 2] == 'A' &&
+            resolved_path[path_size - 1] == 'S';
+        int is_data = path_size >= 4 && resolved_path[path_size - 4] == '.' &&
+            resolved_path[path_size - 3] == 'D' && resolved_path[path_size - 2] == 'A' &&
+            resolved_path[path_size - 1] == 'T';
+        if (path_size < sizeof(apps_prefix) - 1 + 4 || (!is_basic && !is_data))
+            return (zx_u64)-1;
+        for (unsigned int i = 0; i < sizeof(apps_prefix) - 1; ++i)
+            if (resolved_path[i] != apps_prefix[i]) return (zx_u64)-1;
+        if (!disk_ready || !fat16_write_fixed_file(resolved_path, (const void *)argument2,
+                                                    (zx_u32)argument3))
+            return (zx_u64)-1;
+        return 0;
+    }
+    return 0;
+}
+
+static void run_application(const char *name) {
+    zx_u32 app_size = 0;
+    if (!disk_ready || !fat16_read_app(name, app_image, sizeof(app_image), &app_size) ||
+        !elf64_validate(app_image, app_size)) {
+        console_error("APP LOAD FAILED - CHECK DISK OR NAME");
+        return;
+    }
+    zx_address_space app_space;
+    if (!paging_address_space_create(&app_space)) {
+        console_error("USER ADDRESS SPACE ALLOCATION FAILED");
+        return;
+    }
+    paging_address_space_activate(&app_space);
+    enum { USER_STACK_PAGES = 8 };
+    void *user_stack[USER_STACK_PAGES] = {0};
+    unsigned int stack_pages_mapped = 0;
+    int stack_ready = 1;
+    for (unsigned int i = 0; i < USER_STACK_PAGES; ++i) {
+        user_stack[i] = pmm_alloc_page();
+        if (user_stack[i] == 0 ||
+            !paging_map_user_page(0x9f8000ULL + (zx_u64)i * 0x1000ULL,
+                                  (zx_u64)user_stack[i], 1, 0)) {
+            stack_ready = 0;
+            break;
+        }
+        ++stack_pages_mapped;
+    }
+    zx_u64 entry = 0;
+    if (!stack_ready || !elf64_load(app_image, app_size, &entry)) {
+        elf64_unload();
+        for (unsigned int i = 0; i < stack_pages_mapped; ++i) {
+            zx_u64 page = paging_unmap_user_page(0x9f8000ULL + (zx_u64)i * 0x1000ULL);
+            if (page == (zx_u64)user_stack[i]) pmm_free_page(user_stack[i]);
+        }
+        for (unsigned int i = stack_pages_mapped; i < USER_STACK_PAGES; ++i)
+            if (user_stack[i] != 0) pmm_free_page(user_stack[i]);
+        paging_address_space_deactivate();
+        paging_address_space_destroy(&app_space);
+        console_error("USER APPLICATION LOAD FAILED");
+        return;
+    }
+    console_ok("ENTERING USER MODE");
+    app_line_active = 0;
+    app_line_length = 0;
+    app_faulted = 0;
+    app_fault_vector = 0;
+    app_active = 1;
+    debug_write("ZX Fusion: entering user application from shell\r\n");
+    user_enter(entry, 0xa00000ULL);
+    app_active = 0;
+    if (zx_gfx_active) {
+        zx_gfx_active = 0;
+        console_clear();
+    } else if (app_console_fullscreen) {
+        app_console_fullscreen = 0;
+        console_clear();
+    }
+    elf64_unload();
+    for (unsigned int i = 0; i < stack_pages_mapped; ++i) {
+        zx_u64 page = paging_unmap_user_page(0x9f8000ULL + (zx_u64)i * 0x1000ULL);
+        if (page == (zx_u64)user_stack[i]) pmm_free_page(user_stack[i]);
+    }
+    paging_address_space_deactivate();
+    paging_address_space_destroy(&app_space);
+    if (app_faulted) {
+        console_error("USER APP FAULTED - KERNEL RECOVERED");
+        debug_write("ZX Fusion: user fault recovered; app pages released\r\n");
+    } else {
+        console_ok("USER APPLICATION EXITED");
+        debug_write("ZX Fusion: user application pages released\r\n");
+    }
+    if (pending_basic_path[0] != '\0') {
+        unsigned int i = 0;
+        while (pending_basic_path[i] && i + 1 < sizeof(basic_startup_path)) {
+            basic_startup_path[i] = pending_basic_path[i];
+            ++i;
+        }
+        basic_startup_path[i] = '\0';
+        pending_basic_path[0] = '\0';
+        run_application("/APPS/BASIC.ELF");
+        basic_startup_path[0] = '\0';
+    }
+}
+
+static void console_error(const char *message) {
+    console_line(message, "[FAIL]", 0x000040ff);
+}
+
+static void console_init(const zx_boot_info *boot) {
+    if (boot == 0 || boot->framebuffer == 0 || boot->width < 64 || boot->height < 180 ||
+        boot->pixels_per_scanline < boot->width ||
+        boot->framebuffer_size < (zx_u64)boot->pixels_per_scanline * boot->height * 4)
+        return;
+    console_pixels = (volatile zx_u32 *)(zx_u64)boot->framebuffer;
+    console_width = boot->width;
+    console_height = boot->height;
+    console_stride = boot->pixels_per_scanline;
+    for (zx_u32 y = 0; y < console_height; ++y)
+        for (zx_u32 x = 0; x < console_width; ++x)
+            console_pixels[y * console_stride + x] = 0x00080d18;
+    draw_text(console_pixels, console_stride, 32, 24, "ZX FUSION", 3, 0x00ffffff);
+    draw_text(console_pixels, console_stride, 32, 53, "BOOT LOG / X86-64", 1, 0x0000d8ff);
+    fill_rect(console_pixels, console_stride, 32, 72, console_width - 64, 2, 0x0000d8ff);
+    console_y = CONSOLE_CONTENT_TOP;
+    console_ready = 1;
+    prompt_y = console_height - 48;
+}
+
+static void console_prompt(void) {
+    if (!console_ready) return;
+    fill_rect(console_pixels, console_stride, 0, prompt_y - 2,
+              console_width, 18, 0x00080d18);
+    draw_text(console_pixels, console_stride, 32, prompt_y, "ZX> ", 2, 0x0000d8ff);
+    fill_rect(console_pixels, console_stride, 32 + 4 * 12, prompt_y,
+              console_width - 32 - 4 * 12 - 16, 16, 0x00080d18);
+    draw_text(console_pixels, console_stride, 32 + 4 * 12, prompt_y,
+              input_line, 2, 0x00ffffff);
+    console_refresh_input();
+}
+
+static void console_draw_input_cursor(void) {
+    if (!console_ready || ((timer_ticks() / 32) & 1u) != 0) return;
+    zx_u32 x = 32 + 4 * 12 + input_cursor * 12;
+    if (x + 12 > console_width - 16) return;
+    fill_rect(console_pixels, console_stride, x, prompt_y, 12, 16, 0x00c5d3df);
+    if (input_cursor < input_length) {
+        char current[2] = {input_line[input_cursor], '\0'};
+        draw_text(console_pixels, console_stride, x, prompt_y, current, 2, 0x00080d18);
+    }
+}
+
+static void console_refresh_input(void) {
+    if (!console_ready) return;
+    fill_rect(console_pixels, console_stride, 32 + 4 * 12, prompt_y,
+              console_width - 32 - 4 * 12 - 16, 16, 0x00080d18);
+    draw_text(console_pixels, console_stride, 32 + 4 * 12, prompt_y,
+              input_line, 2, 0x00ffffff);
+    console_draw_input_cursor();
+}
+
+static void console_update_input_cursor(void) {
+    zx_u64 phase = timer_ticks() / 32;
+    if (phase == shell_cursor_blink_phase) return;
+    shell_cursor_blink_phase = phase;
+    console_refresh_input();
+}
+
+static void history_copy(char destination[96], const char source[96]) {
+    unsigned int i = 0;
+    while (i < 95 && source[i]) {
+        destination[i] = source[i];
+        ++i;
+    }
+    destination[i] = '\0';
+}
+
+static int history_equals(const char *left, const char *right) {
+    while (*left && *right && *left == *right) {
+        ++left;
+        ++right;
+    }
+    return *left == '\0' && *right == '\0';
+}
+
+static zx_u32 history_get_u32(const unsigned char *data) {
+    return (zx_u32)data[0] | ((zx_u32)data[1] << 8) |
+           ((zx_u32)data[2] << 16) | ((zx_u32)data[3] << 24);
+}
+
+static void history_put_u32(unsigned char *data, zx_u32 value) {
+    data[0] = (unsigned char)value;
+    data[1] = (unsigned char)(value >> 8);
+    data[2] = (unsigned char)(value >> 16);
+    data[3] = (unsigned char)(value >> 24);
+}
+
+static zx_u32 history_checksum(const unsigned char *slot) {
+    zx_u32 checksum = 2166136261u;
+    for (zx_u32 i = 0; i < HISTORY_SLOT_CHECKSUM; ++i) {
+        checksum ^= slot[i];
+        checksum *= 16777619u;
+    }
+    return checksum;
+}
+
+static int history_slot_valid(const unsigned char *slot) {
+    if (slot[0] != 'Z' || slot[1] != 'X' || slot[2] != 'H' || slot[3] != '1' ||
+        history_get_u32(slot + 8) > SHELL_HISTORY_SIZE ||
+        history_get_u32(slot + 12) >= SHELL_HISTORY_SIZE ||
+        history_get_u32(slot + HISTORY_SLOT_CHECKSUM) != history_checksum(slot))
+        return 0;
+    for (unsigned int entry = 0; entry < SHELL_HISTORY_SIZE; ++entry) {
+        int terminated = 0;
+        for (unsigned int i = 0; i < 96; ++i)
+            if (slot[16 + entry * 96 + i] == '\0') { terminated = 1; break; }
+        if (!terminated) return 0;
+    }
+    return 1;
+}
+
+static int history_load(void) {
+    unsigned char file[HISTORY_FILE_SIZE];
+    zx_u32 size = 0;
+    if (!fat16_read_fixed_file("/SHELL.HST", file, sizeof(file), &size) ||
+        size != HISTORY_FILE_SIZE) return 0;
+    history_file_ready = 1;
+    const unsigned char *slot0 = file;
+    const unsigned char *slot1 = file + HISTORY_SLOT_SIZE;
+    int valid0 = history_slot_valid(slot0);
+    int valid1 = history_slot_valid(slot1);
+    if (!valid0 && !valid1) return 1;
+    const unsigned char *slot = !valid0 ? slot1 : !valid1 ? slot0 :
+        (history_get_u32(slot1 + 4) > history_get_u32(slot0 + 4) ? slot1 : slot0);
+    history_generation = history_get_u32(slot + 4);
+    history_count = history_get_u32(slot + 8);
+    history_next = history_get_u32(slot + 12);
+    for (unsigned int entry = 0; entry < SHELL_HISTORY_SIZE; ++entry)
+        for (unsigned int i = 0; i < 96; ++i)
+            command_history[entry][i] = (char)slot[16 + entry * 96 + i];
+    history_offset = 0;
+    history_draft[0] = '\0';
+    return 1;
+}
+
+static void history_persist(void) {
+    if (!history_file_ready) return;
+    unsigned char file[HISTORY_FILE_SIZE];
+    zx_u32 size = 0;
+    if (!fat16_read_fixed_file("/SHELL.HST", file, sizeof(file), &size) ||
+        size != HISTORY_FILE_SIZE) {
+        debug_write("ZX Fusion: cannot read shell history file\r\n");
+        history_file_ready = 0;
+        return;
+    }
+    zx_u32 generation = history_generation + 1;
+    unsigned char *slot = file + (generation & 1u) * HISTORY_SLOT_SIZE;
+    for (zx_u32 i = 0; i < HISTORY_SLOT_SIZE; ++i) slot[i] = 0;
+    slot[0] = 'Z'; slot[1] = 'X'; slot[2] = 'H'; slot[3] = '1';
+    history_put_u32(slot + 4, generation);
+    history_put_u32(slot + 8, history_count);
+    history_put_u32(slot + 12, history_next);
+    for (unsigned int entry = 0; entry < SHELL_HISTORY_SIZE; ++entry)
+        for (unsigned int i = 0; i < 96; ++i)
+            slot[16 + entry * 96 + i] = (unsigned char)command_history[entry][i];
+    history_put_u32(slot + HISTORY_SLOT_CHECKSUM, history_checksum(slot));
+    if (!fat16_write_fixed_file("/SHELL.HST", file, sizeof(file))) {
+        debug_write("ZX Fusion: shell history write failed\r\n");
+        console_error("SHELL HISTORY SAVE FAILED");
+        return;
+    }
+    history_generation = generation;
+    debug_write("ZX Fusion: shell history saved\r\n");
+}
+
+static void history_store_current(void) {
+    if (input_length == 0) return;
+    if (history_count != 0) {
+        unsigned int newest = (history_next + SHELL_HISTORY_SIZE - 1) % SHELL_HISTORY_SIZE;
+        if (history_equals(command_history[newest], input_line)) return;
+    }
+    history_copy(command_history[history_next], input_line);
+    history_next = (history_next + 1) % SHELL_HISTORY_SIZE;
+    if (history_count < SHELL_HISTORY_SIZE) ++history_count;
+    history_persist();
+}
+
+static void history_move(int direction) {
+    if (history_count == 0) return;
+    if (direction < 0) {
+        if (history_offset == 0) {
+            history_copy(history_draft, input_line);
+            history_offset = 1;
+        } else if (history_offset < history_count) {
+            ++history_offset;
+        }
+    } else {
+        if (history_offset == 0) return;
+        --history_offset;
+    }
+
+    if (history_offset == 0) {
+        history_copy(input_line, history_draft);
+    } else {
+        unsigned int index = (history_next + SHELL_HISTORY_SIZE - history_offset) %
+                             SHELL_HISTORY_SIZE;
+        history_copy(input_line, command_history[index]);
+    }
+    unsigned int length = 0;
+    while (input_line[length]) ++length;
+    input_length = length;
+    input_cursor = length;
+    console_refresh_input();
+}
+
+static void console_clear(void) {
+    if (!console_ready) return;
+    for (zx_u32 y = 0; y < console_height; ++y)
+        for (zx_u32 x = 0; x < console_width; ++x)
+            console_pixels[y * console_stride + x] = 0x00080d18;
+    draw_text(console_pixels, console_stride, 32, 24, "ZX FUSION", 3, 0x00ffffff);
+    draw_text(console_pixels, console_stride, 32, 53, "ZX OS / X86-64", 1, 0x0000d8ff);
+    fill_rect(console_pixels, console_stride, 32, 72, console_width - 64, 2, 0x0000d8ff);
+    console_y = CONSOLE_CONTENT_TOP;
+}
+
+static void append_decimal(char *buffer, unsigned int *length, zx_u64 value) {
+    char digits[21];
+    unsigned int count = 0;
+    do {
+        digits[count++] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value && count < sizeof(digits));
+    while (count) buffer[(*length)++] = digits[--count];
+}
+
+static int normalize_path(const char *argument, char result[64]) {
+    char combined[128];
+    unsigned int length = 0;
+    if (argument[0] == '/') {
+        for (unsigned int i = 0; argument[i]; ++i) {
+            if (length == sizeof(combined) - 1) return 0;
+            combined[length++] = argument[i];
+        }
+    } else {
+        for (unsigned int i = 0; current_directory[i] && length < sizeof(combined) - 1; ++i)
+            combined[length++] = current_directory[i];
+        if (length > 1 && length < sizeof(combined) - 1) combined[length++] = '/';
+        for (unsigned int i = 0; argument[i]; ++i) {
+            if (length == sizeof(combined) - 1) return 0;
+            combined[length++] = argument[i];
+        }
+    }
+    combined[length] = '\0';
+
+    unsigned int out = 1;
+    result[0] = '/';
+    for (unsigned int i = 0; combined[i];) {
+        while (combined[i] == '/') ++i;
+        if (!combined[i]) break;
+        unsigned int start = i;
+        while (combined[i] && combined[i] != '/') ++i;
+        unsigned int part_length = i - start;
+        if (part_length == 1 && combined[start] == '.') continue;
+        if (part_length == 2 && combined[start] == '.' && combined[start + 1] == '.') {
+            if (out > 1) {
+                --out;
+                while (out > 1 && result[out - 1] != '/') --out;
+                if (out > 1) --out;
+            }
+            continue;
+        }
+        if (out > 1) {
+            if (out >= 63) return 0;
+            result[out++] = '/';
+        }
+        if (part_length > 63 - out) return 0;
+        for (unsigned int j = 0; j < part_length; ++j)
+            result[out++] = combined[start + j];
+    }
+    result[out] = '\0';
+    return 1;
+}
+
+static void run_command(void) {
+    if (input_length == 0) return;
+    if (input_length == 4 && input_line[0] == 'h' && input_line[1] == 'e' &&
+        input_line[2] == 'l' && input_line[3] == 'p') {
+        console_text("ZX FUSION COMMANDS");
+        console_text("HELP  SHOW THIS LIST");
+        console_text("LS    LIST CURRENT DIRECTORY");
+        console_text("PWD   SHOW CURRENT DIRECTORY");
+        console_text("CD    CHANGE DIRECTORY");
+        console_text("BASIC START ZX FUSION BASIC");
+        console_text("ZXFM  START TWO-PANEL FILE MANAGER");
+        console_text("RUN NAME  START ELF FROM CURRENT DIR");
+        console_text("RUN PATH  START ELF BY PATH");
+        console_text("RUN /APPS/DRAW.ELF  GRAPHICS PAINT APP");
+        console_text("CLEAR CLEAR THE SCREEN");
+        console_text("MEM   SHOW PHYSICAL MEMORY");
+        console_text("UPTIME SHOW TIME SINCE BOOT");
+    } else if (input_length == 5 && input_line[0] == 'c' && input_line[1] == 'l' &&
+               input_line[2] == 'e' && input_line[3] == 'a' && input_line[4] == 'r') {
+        console_clear();
+    } else if (input_length == 2 && input_line[0] == 'l' && input_line[1] == 's') {
+        char names[32 * 16];
+        unsigned char directories[32];
+        int count = disk_ready ? fat16_list_directory(current_directory, names, directories, 32) : -1;
+        if (count < 0) {
+            console_error("CANNOT READ CURRENT DIRECTORY");
+        } else if (count == 0) {
+            console_text("DIRECTORY IS EMPTY");
+        } else {
+            for (int i = 0; i < count; ++i) console_text(names + i * 16);
+        }
+    } else if (input_length == 3 && input_line[0] == 'p' && input_line[1] == 'w' &&
+               input_line[2] == 'd') {
+        console_text(current_directory);
+    } else if (input_length >= 2 && input_line[0] == 'c' && input_line[1] == 'd' &&
+               (input_length == 2 || input_line[2] == ' ')) {
+        const char *argument = input_line + 2;
+        while (*argument == ' ') ++argument;
+        char candidate[64];
+        int path_valid = 1;
+        if (*argument == '\0') {
+            candidate[0] = '/';
+            candidate[1] = '\0';
+        } else {
+            path_valid = normalize_path(argument, candidate);
+        }
+        if (path_valid) {
+            if (disk_ready && fat16_directory_exists(candidate)) {
+                unsigned int i = 0;
+                do { current_directory[i] = candidate[i]; } while (candidate[i++]);
+            } else {
+                console_error("DIRECTORY NOT FOUND");
+            }
+        } else {
+            console_error("INVALID DIRECTORY PATH");
+        }
+    } else if ((input_length == 5 && input_line[0] == 'b' && input_line[1] == 'a' &&
+                input_line[2] == 's' && input_line[3] == 'i' && input_line[4] == 'c') ||
+               (input_length == 5 && input_line[0] == 'B' && input_line[1] == 'A' &&
+                input_line[2] == 'S' && input_line[3] == 'I' && input_line[4] == 'C')) {
+        run_application("/APPS/BASIC.ELF");
+    } else if ((input_length == 4 && input_line[0] == 'z' && input_line[1] == 'x' &&
+                input_line[2] == 'f' && input_line[3] == 'm') ||
+               (input_length == 4 && input_line[0] == 'Z' && input_line[1] == 'X' &&
+                input_line[2] == 'F' && input_line[3] == 'M')) {
+        run_application("/APPS/ZXFM.ELF");
+    } else if (input_length >= 3 && input_line[0] == 'r' && input_line[1] == 'u' &&
+               input_line[2] == 'n' && (input_length == 3 || input_line[3] == ' ')) {
+        const char *argument = input_line + 3;
+        while (*argument == ' ') ++argument;
+        if (*argument == '\0') {
+            run_application("/APPS/HELLO");
+        } else {
+            char candidate[64];
+            if (normalize_path(argument, candidate)) run_application(candidate);
+            else console_error("INVALID APPLICATION PATH");
+        }
+    } else if (input_length == 3 && input_line[0] == 'm' && input_line[1] == 'e' &&
+               input_line[2] == 'm') {
+        char message[64] = "FREE PAGES: ";
+        unsigned int length = 12;
+        append_decimal(message, &length, pmm_free_pages());
+        const char suffix[] = " / TOTAL: ";
+        for (unsigned int i = 0; i < sizeof(suffix) - 1; ++i) message[length++] = suffix[i];
+        append_decimal(message, &length, pmm_total_pages());
+        message[length] = '\0';
+        console_text(message);
+    } else if (input_length == 6 && input_line[0] == 'u' && input_line[1] == 'p' &&
+               input_line[2] == 't' && input_line[3] == 'i' && input_line[4] == 'm' &&
+               input_line[5] == 'e') {
+        char message[48] = "UPTIME SECONDS: ";
+        unsigned int length = 16;
+        append_decimal(message, &length, timer_ticks() / 100);
+        message[length] = '\0';
+        console_text(message);
+    } else {
+        console_text("UNKNOWN COMMAND - TYPE HELP");
+    }
+}
+
+static void console_record_command(void) {
+    if (input_length == 0) return;
+    if (console_y + 18 > prompt_y - 8) console_scroll();
+    draw_text(console_pixels, console_stride, 32, console_y, "ZX> ", 2, 0x0000d8ff);
+    draw_text(console_pixels, console_stride, 32 + 4 * 12, console_y,
+              input_line, 2, 0x00c5d3df);
+    console_y += 18;
+}
+
+static void console_timer_indicator(zx_u64 phase) {
+    static zx_u64 previous_phase = ~0ULL;
+    if (!console_ready || phase == previous_phase) return;
+    previous_phase = phase;
+    zx_u32 y = console_height - 24;
+    draw_text(console_pixels, console_stride, 32, y, "PIT TIMER 100 HZ", 1, 0x0000d8ff);
+    fill_rect(console_pixels, console_stride, console_width - 32, y, 10, 10,
+              (phase & 1) ? 0x00304050 : 0x0000e890);
+}
+
+static int keyboard_translate_scancode(unsigned char scan) {
+    static int shift_down;
+    static int ctrl_down;
+    static int caps_lock;
+    static int extended_prefix;
+    static const char keys[128] = {
+        [0x02]='1',[0x03]='2',[0x04]='3',[0x05]='4',[0x06]='5',
+        [0x07]='6',[0x08]='7',[0x09]='8',[0x0a]='9',[0x0b]='0',
+        [0x0c]='-',[0x0d]='=',[0x1a]='[',[0x1b]=']',
+        [0x10]='q',[0x11]='w',[0x12]='e',[0x13]='r',[0x14]='t',
+        [0x15]='y',[0x16]='u',[0x17]='i',[0x18]='o',[0x19]='p',
+        [0x27]=';',[0x28]='\'',[0x29]='`',[0x2b]='\\',
+        [0x1e]='a',[0x1f]='s',[0x20]='d',[0x21]='f',[0x22]='g',
+        [0x23]='h',[0x24]='j',[0x25]='k',[0x26]='l',
+        [0x2c]='z',[0x2d]='x',[0x2e]='c',[0x2f]='v',[0x30]='b',
+        [0x31]='n',[0x32]='m',[0x33]=',',[0x34]='.',[0x35]='/',[0x39]=' '
+    };
+    static const char shifted_keys[128] = {
+        [0x02]='!',[0x03]='@',[0x04]='#',[0x05]='$',[0x06]='%',
+        [0x07]='^',[0x08]='&',[0x09]='*',[0x0a]='(',[0x0b]=')',
+        [0x0c]='_',[0x0d]='+',[0x1a]='{',[0x1b]='}',
+        [0x27]=':',[0x28]='"',[0x29]='~',[0x2b]='|',
+        [0x33]='<',[0x34]='>',[0x35]='?'
+    };
+    static const char keypad_digits[128] = {
+        [0x47]='7', [0x48]='8', [0x49]='9', [0x4b]='4', [0x4c]='5',
+        [0x4d]='6', [0x4f]='1', [0x50]='2', [0x51]='3', [0x52]='0',
+        [0x4a]='-', [0x4e]='+', [0x53]='.'
+    };
+    if (scan == 0xe0) { extended_prefix = 1; return '\0'; }
+    unsigned char code = scan & 0x7f;
+    int released = (scan & 0x80) != 0;
+    int extended = extended_prefix;
+    extended_prefix = 0;
+    unsigned int key_index = code | (extended ? 0x80u : 0u);
+    if (code == 0x1d) {
+        ctrl_down = !released;
+        return '\0';
+    }
+    if (extended) {
+        if (released) {
+            keyboard_held_character[key_index] = 0;
+            keyboard_held_order[key_index] = 0;
+            return '\0';
+        }
+        int key = '\0';
+        if (code == 0x1c) key = '\n';
+        else if (code == 0x35) key = '/';
+        else if (code == 0x48) key = ZX_KEY_UP;
+        else if (code == 0x50) key = ZX_KEY_DOWN;
+        else if (code == 0x4b) key = ZX_KEY_LEFT;
+        else if (code == 0x4d) key = ZX_KEY_RIGHT;
+        else if (code == 0x47) key = ZX_KEY_HOME;
+        else if (code == 0x4f) key = ZX_KEY_END;
+        else if (code == 0x53) key = ZX_KEY_DELETE;
+        if (key >= 32 && key <= 126) {
+            keyboard_held_character[key_index] = (unsigned char)key;
+            keyboard_held_order[key_index] = ++keyboard_key_order;
+        }
+        return key;
+    }
+    if (code == 0x2a || code == 0x36) {
+        shift_down = !released;
+        return '\0';
+    }
+    if (released) {
+        keyboard_held_character[key_index] = 0;
+        keyboard_held_order[key_index] = 0;
+        return '\0';
+    }
+    if (code == 0x3d) return ZX_KEY_F3;
+    if (code == 0x3e) return ZX_KEY_F4;
+    if (code == 0x3f) return ZX_KEY_F5;
+    if (code == 0x40) return ZX_KEY_F6;
+    if (code == 0x41) return ZX_KEY_F7;
+    if (code == 0x42) return ZX_KEY_F8;
+    if (ctrl_down && code == 0x2e) return ZX_KEY_BREAK; /* Ctrl+C */
+    if (shift_down) {
+        if (code == 0x06) return ZX_KEY_LEFT;  /* Caps Shift + 5 */
+        if (code == 0x07) return ZX_KEY_DOWN;  /* Caps Shift + 6 */
+        if (code == 0x08) return ZX_KEY_UP;    /* Caps Shift + 7 */
+        if (code == 0x09) return ZX_KEY_RIGHT; /* Caps Shift + 8 */
+    }
+    if (code == 0x01) return ZX_KEY_ESCAPE;
+    if (code == 0x0f) return '\t';
+    if (code == 0x3a) {
+        caps_lock = !caps_lock;
+        return '\0';
+    }
+    if (code == 0x0e) return '\b';
+    if (code == 0x1c) return '\n';
+
+    char ch = keypad_digits[code];
+    if (ch == '\0') ch = shift_down ? shifted_keys[code] : keys[code];
+    if (shift_down && ch == '\0') ch = keys[code];
+    if (ch >= 'a' && ch <= 'z' && (shift_down != caps_lock))
+        ch = (char)(ch - 'a' + 'A');
+    if (ch >= 32 && ch <= 126) {
+        keyboard_held_character[key_index] = (unsigned char)ch;
+        keyboard_held_order[key_index] = ++keyboard_key_order;
+    }
+    return ch;
+}
+
+static int keyboard_current_character(void) {
+    unsigned long latest = 0;
+    int character = 0;
+    for (unsigned int i = 0; i < 256; ++i) {
+        if (keyboard_held_character[i] != 0 && keyboard_held_order[i] >= latest) {
+            latest = keyboard_held_order[i];
+            character = keyboard_held_character[i];
+        }
+    }
+    return character;
+}
+
+static void keyboard_handle(unsigned char scan) {
+    int ch = keyboard_translate_scancode(scan);
+    if (ch == '\0') return;
+    if (ch == '\b') {
+        if (input_cursor != 0) {
+            for (unsigned int i = input_cursor - 1; i < input_length; ++i)
+                input_line[i] = input_line[i + 1];
+            --input_cursor;
+            --input_length;
+        }
+        history_offset = 0;
+        history_copy(history_draft, input_line);
+        console_refresh_input();
+        return;
+    }
+    if (ch == '\n') {
+        console_record_command();
+        history_store_current();
+        history_offset = 0;
+        for (unsigned int i = 0; i < input_length; ++i)
+            if (input_line[i] >= 'A' && input_line[i] <= 'Z')
+                input_line[i] = (char)(input_line[i] - 'A' + 'a');
+        run_command();
+        input_length = 0;
+        input_cursor = 0;
+        input_line[0] = '\0';
+        console_prompt();
+        return;
+    }
+    if (ch == ZX_KEY_UP) {
+        history_move(-1);
+        return;
+    }
+    if (ch == ZX_KEY_DOWN) {
+        history_move(1);
+        return;
+    }
+    if (ch == ZX_KEY_LEFT) {
+        if (input_cursor != 0) --input_cursor;
+        console_refresh_input();
+        return;
+    }
+    if (ch == ZX_KEY_RIGHT) {
+        if (input_cursor < input_length) ++input_cursor;
+        console_refresh_input();
+        return;
+    }
+    if (ch == ZX_KEY_HOME) {
+        input_cursor = 0;
+        console_refresh_input();
+        return;
+    }
+    if (ch == ZX_KEY_END) {
+        input_cursor = input_length;
+        console_refresh_input();
+        return;
+    }
+    if (ch == ZX_KEY_DELETE) {
+        if (input_cursor < input_length) {
+            for (unsigned int i = input_cursor; i < input_length; ++i)
+                input_line[i] = input_line[i + 1];
+            --input_length;
+            history_offset = 0;
+            history_copy(history_draft, input_line);
+        }
+        console_refresh_input();
+        return;
+    }
+    if (ch < 32 || ch > 126) return;
+    if (input_length >= sizeof(input_line) - 1) return;
+    for (unsigned int i = input_length; i > input_cursor; --i)
+        input_line[i] = input_line[i - 1];
+    input_line[input_cursor++] = (char)ch;
+    ++input_length;
+    input_line[input_length] = '\0';
+    history_offset = 0;
+    history_copy(history_draft, input_line);
+    console_refresh_input();
+}
+
+void kernel_main(zx_boot_info *boot) {
+    debug_write("ZX Fusion: kernel entered after ExitBootServices\r\n");
+    if (boot != 0) {
+    }
+    console_init(boot);
+    console_ok("UEFI HANDOFF COMPLETE");
+    arch_init();
+    idt_init();
+    debug_write("ZX Fusion: IDT loaded (exceptions + PIC IRQs)\r\n");
+    console_ok("IDT READY: EXCEPTIONS AND IRQ 0-15");
+    paging_init();
+    console_ok("PAGING ACTIVE: 4K/2M IDENTITY MAP");
+    pmm_init(boot);
+    void *probe_page = pmm_alloc_page();
+    if (probe_page != 0) {
+        pmm_free_page(probe_page);
+        debug_write("ZX Fusion: physical page allocator online\r\n");
+        console_ok("PMM ONLINE: 4K PAGE ALLOCATOR");
+    } else {
+        debug_write("ZX Fusion: physical page allocator has no free pages\r\n");
+        console_error("PMM HAS NO FREE PAGES");
+    }
+    console_ok("ZX FUSION KERNEL READY");
+    interrupts_init();
+    console_ok("PIC REMAPPED: IRQ0/IRQ1");
+    console_ok("PIT TIMER: 100 HZ");
+    console_ok("PS/2 KEYBOARD READY");
+    __asm__ __volatile__("sti" : : : "memory");
+    int ahci_ready = ahci_init();
+    if (ahci_ready) {
+        debug_write("ZX Fusion: AHCI controller ready\r\n");
+    } else {
+        debug_write("ZX Fusion: AHCI controller not found\r\n");
+    }
+    if (ahci_ready && fat16_init()) {
+        disk_ready = 1;
+        debug_write("ZX Fusion: AHCI disk and GPT/FAT16 ready\r\n");
+        console_ok("DISK READY: AHCI GPT FAT16");
+        if (fat16_vdisk_available()) {
+            debug_write("ZX Fusion: VDISK snapshot mounted as FAT16\r\n");
+            console_ok("VDISK READY: FAT16 SNAPSHOT");
+        } else {
+            debug_write("ZX Fusion: optional VDISK not available\r\n");
+        }
+        if (history_load()) console_ok("SHELL HISTORY READY");
+        else console_error("SHELL HISTORY UNAVAILABLE");
+    } else {
+        debug_write("ZX Fusion: AHCI or FAT16 initialization failed\r\n");
+        console_error("DISK NOT READY - APPS UNAVAILABLE");
+    }
+    console_prompt();
+    console_timer_indicator(0);
+    for (;;) {
+        __asm__ __volatile__("sti; hlt" : : : "memory");
+        unsigned char scan;
+        while (keyboard_pop_scancode(&scan)) keyboard_handle(scan);
+        console_timer_indicator(timer_ticks() / 50);
+        console_update_input_cursor();
+    }
+}

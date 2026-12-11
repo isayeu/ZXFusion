@@ -1,0 +1,55 @@
+#ifndef ZX_FUSION_SYSCALL_ABI_H
+#define ZX_FUSION_SYSCALL_ABI_H
+
+#define ZXOS_ABI_VERSION 1
+
+#define ZX_SYS_WRITE 1
+#define ZX_SYS_EXIT  2
+#define ZX_SYS_GET_KEY 3
+#define ZX_SYS_PUT_CHAR 4
+#define ZX_SYS_READ_FILE 5
+#define ZX_SYS_WRITE_FILE 6
+#define ZX_SYS_GFX_MODE 7
+#define ZX_SYS_GFX_CLEAR 8
+#define ZX_SYS_GFX_PLOT 9
+#define ZX_SYS_GFX_COLORS 10
+#define ZX_SYS_GFX_CURSOR 11
+#define ZX_SYS_GFX_POINT  12
+#define ZX_SYS_TICKS      13
+#define ZX_SYS_GFX_BORDER 14
+#define ZX_SYS_LIST_DIR   15
+#define ZX_SYS_CONSOLE_CLEAR 16
+#define ZX_SYS_GET_CWD 17
+#define ZX_SYS_BASIC_OPEN 18
+#define ZX_SYS_BASIC_TAKE_PATH 19
+#define ZX_SYS_COPY_FILE 20
+#define ZX_SYS_MOVE_FILE 21
+#define ZX_SYS_MAKE_DIRECTORY 22
+#define ZX_SYS_CONSOLE_DRAW_AT 23
+#define ZX_SYS_DELETE_PATH 24
+#define ZX_SYS_GFX_TEXT_AT 25
+#define ZX_SYS_BEEP 26
+#define ZX_SYS_INKEY 27
+#define ZX_SYS_CHECK_BREAK 28
+
+#define ZX_KEY_UP   0x100
+#define ZX_KEY_DOWN 0x101
+#define ZX_KEY_LEFT 0x102
+#define ZX_KEY_RIGHT 0x103
+#define ZX_KEY_ESCAPE 0x104
+#define ZX_KEY_HOME 0x105
+#define ZX_KEY_END 0x106
+#define ZX_KEY_DELETE 0x107
+#define ZX_KEY_F3 0x108
+#define ZX_KEY_F4 0x109
+#define ZX_KEY_F5 0x10a
+#define ZX_KEY_F6 0x10b
+#define ZX_KEY_F7 0x10c
+#define ZX_KEY_F8 0x10d
+#define ZX_KEY_BREAK 0x10e
+#define ZX_INPUT_START 0x200
+
+#define ZX_SYS_WRITE_MAX 95
+#define ZX_SYS_FILE_MAX 32768
+
+#endif
