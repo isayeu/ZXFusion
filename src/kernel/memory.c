@@ -254,6 +254,21 @@ void paging_address_space_destroy(zx_address_space *space) {
     __asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3));
     if (space->pml4 != 0 && (zx_u64)space->pml4 == cr3)
         paging_address_space_deactivate();
+    /* A process owns every user leaf in this address space, including its
+       image and stack. Reclaim them here so a terminated process cannot leak
+       physical pages even if it exited through a fault path. */
+    if (space->user_table != 0) {
+        for (unsigned int i = 0; i < 512; ++i) {
+            zx_u64 entry = space->user_table[i];
+            /* The initial table is copied from the supervisor identity map;
+               only leaves marked USER were allocated for this process. */
+            if ((entry & (PAGE_PRESENT | 0x004ULL)) ==
+                (PAGE_PRESENT | 0x004ULL)) {
+                space->user_table[i] = 0;
+                pmm_free_page((void *)(entry & 0x000ffffffffff000ULL));
+            }
+        }
+    }
     if (space->user_table != 0) pmm_free_page(space->user_table);
     if (space->directory != 0) pmm_free_page(space->directory);
     if (space->pdpt != 0) pmm_free_page(space->pdpt);

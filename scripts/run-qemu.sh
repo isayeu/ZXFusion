@@ -7,7 +7,8 @@ VDISK_DIR="$ROOT_DIR/vdisk"
 OVMF_CODE="${OVMF_CODE:-/usr/share/edk2/x64/OVMF_CODE.4m.fd}"
 OVMF_VARS_TEMPLATE="${OVMF_VARS_TEMPLATE:-/usr/share/edk2/x64/OVMF_VARS.4m.fd}"
 OVMF_VARS="$BUILD_DIR/OVMF_VARS.4m.fd"
-SERIAL_LOG="$BUILD_DIR/qemu-serial.log"
+SERIAL_LOG="${ZXFUSION_SERIAL_LOG:-$BUILD_DIR/qemu-serial.log}"
+DEBUG_LOG="${ZXFUSION_DEBUG_LOG:-$BUILD_DIR/qemu-debug.log}"
 PCSPK_AUDIO_DRIVER="${ZXFUSION_AUDIO_DRIVER:-pa}"
 
 case "$PCSPK_AUDIO_DRIVER" in
@@ -49,11 +50,15 @@ QEMU_ARGS=(
   -m 2048
   -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
   -drive "if=pflash,format=raw,file=$OVMF_VARS"
-  -nic none
+  -nic "user,model=e1000,hostfwd=udp:127.0.0.1:2307-:2307,hostfwd=tcp:127.0.0.1:2307-:2307,hostfwd=tcp:127.0.0.1:2322-:2322"
   -serial "file:$SERIAL_LOG"
-  -debugcon "file:$BUILD_DIR/qemu-debug.log"
+  -debugcon "file:$DEBUG_LOG"
   -global isa-debugcon.iobase=0xe9
 )
+
+if [[ -n "${ZXFUSION_QMP_SOCKET:-}" ]]; then
+  QEMU_ARGS+=(-monitor none -qmp "unix:$ZXFUSION_QMP_SOCKET,server=on,wait=off")
+fi
 
 if [[ "${HEADLESS:-0}" == "1" ]]; then
   QEMU_ARGS+=(-display none)
@@ -91,7 +96,7 @@ VDISK_IMAGE="$(mktemp "$QEMU_TMPDIR/ZXFusion-vdisk.XXXXXX.img")"
 trap 'rm -f -- "$VDISK_IMAGE"' EXIT
 for tool in truncate mkfs.fat mcopy; do
   if ! command -v "$tool" >/dev/null 2>&1; then
-    echo "$tool is required to prepare the /VDISK snapshot." >&2
+    echo "$tool is required to prepare the /MNT/VDISK snapshot." >&2
     exit 1
   fi
 done

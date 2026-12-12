@@ -3,18 +3,54 @@
 
 #include "../../abi/syscall.h"
 
+#define ZX_CONSOLE_PRINT_OVER 0x0100u
+#define ZX_CONSOLE_PRINT_FLASH 0x0200u
+
 typedef unsigned long zx_size_t;
 
 typedef struct {
     char name[16];
     unsigned int is_directory;
+    unsigned int size;
 } zx_dir_entry;
+
+typedef struct {
+    unsigned int free_bytes;
+    unsigned int total_bytes;
+} zx_disk_space;
 
 /* Write one bounded text record to the ZX OS console. Returns 0 or -1. */
 int zx_write(const char *text, zx_size_t length);
 
 /* End the current application and return to the shell. */
 __attribute__((noreturn)) void zx_exit(void);
+
+/* Cooperative scheduling and process creation. sleep uses 100 Hz PIT ticks. */
+void zx_yield(void);
+int zx_sleep(unsigned long ticks);
+int zx_spawn(const char *path);
+int zx_get_pid(void);
+
+/* Process up to four queued network frames; call from cooperative app loops. */
+int zx_net_poll(void);
+/* Legacy single-connection calls. New servers should use the handle API. */
+int zx_tcp_listen(unsigned short port);
+int zx_tcp_accept(void); /* 1 when accepted, 0 while pending, -1 on error */
+/* Returns 0 when empty, -2 at peer EOF, or a positive byte count. */
+int zx_tcp_receive(unsigned char *buffer, unsigned int capacity);
+/* Sends one segment: 1..512 bytes, 0 while a prior segment is unacknowledged. */
+int zx_tcp_send(const unsigned char *buffer, unsigned int length);
+int zx_tcp_close(void);
+/* Handle-based TCP API: up to four simultaneous clients per listener. */
+int zx_tcp_accept_connection(void); /* handle >0, 0 pending, -1 error */
+int zx_tcp_receive_connection(unsigned int handle, unsigned char *buffer,
+                              unsigned int capacity);
+int zx_tcp_send_connection(unsigned int handle, const unsigned char *buffer,
+                           unsigned int length);
+int zx_tcp_close_connection(unsigned int handle);
+/* Fill up to ZX_SYS_RANDOM_MAX bytes from the CPU random-number source.
+   Returns 0 on success and -1 when unavailable or invalid; never falls back. */
+int zx_random(unsigned char *buffer, unsigned int length);
 
 /* Return ASCII, editing keys, an arrow/Esc key constant, or 0 when empty. */
 int zx_get_key(void);
@@ -33,19 +69,28 @@ int zx_put_char(int character);
 int zx_read_file(const char *path, char *buffer, zx_size_t capacity);
 int zx_write_file(const char *path, const char *buffer, zx_size_t length);
 int zx_getcwd(char *buffer, zx_size_t capacity);
-/* Ask the shell to open a BASIC source after this application exits. */
+/* Return free and total allocatable FAT16 data space for a volume path. */
+int zx_get_disk_space(const char *path, zx_disk_space *space);
+/* Ask the system to open a BASIC source after this application exits. */
 int zx_basic_open(const char *path);
 /* Consume the path requested by the shell when BASIC starts. */
 int zx_basic_take_path(char *buffer, zx_size_t capacity);
+/* Preserve file-manager navigation across a BASIC program opened from ZXFM. */
+int zx_file_manager_save(const void *state, zx_size_t length);
+int zx_file_manager_restore(void *state, zx_size_t capacity);
 int zx_copy_file(const char *source, const char *destination);
 int zx_move_file(const char *source, const char *destination);
+int zx_rename_path(const char *source, const char *destination);
 int zx_make_directory(const char *path);
 int zx_delete_path(const char *path);
-/* List up to 32 entries from a FAT16 directory; names use the 8.3 display form. */
+/* List directory entries in sorted order; names use the 8.3 display form. */
 int zx_list_directory(const char *path, zx_dir_entry *entries, unsigned int capacity);
 
 /* Clear the app console for a full-screen text interface. */
 int zx_console_clear(void);
+int zx_console_scroll(void);
+/* Number of complete text rows available to a full-screen console app. */
+int zx_console_rows(void);
 /* Draw one styled text span (up to 100 chars) in 12x18 pixel console cells. */
 int zx_console_draw_at(unsigned int column, unsigned int row, const char *text,
                        zx_size_t length, unsigned int attribute);
@@ -53,13 +98,18 @@ int zx_console_draw_at(unsigned int column, unsigned int row, const char *text,
 /* ZX bitmap graphics: 256x192 pixels, 32x24 8x8 color attributes. */
 int zx_gfx_mode(int enabled);
 int zx_gfx_clear(void);
+int zx_gfx_scroll(void);
 int zx_gfx_plot(int x, int y);
 int zx_gfx_point(int x, int y);
 int zx_gfx_colors(int ink, int paper);
 int zx_gfx_border(int color);
-/* Draw ASCII text at 32x24 Spectrum character coordinates. flags bit 0 is OVER. */
+/* Draw ASCII or UDG text at 32x24 Spectrum character coordinates. flags bit 0 is OVER and bit 1 is FLASH. */
 int zx_gfx_text_at(unsigned int column, unsigned int row, const char *text,
                    zx_size_t length, unsigned int flags);
+/* Set one Spectrum UDG glyph (A-U) from its eight bitmap rows. */
+int zx_gfx_set_udg(unsigned int index, const unsigned char rows[8]);
+/* Set BRIGHT and INVERSE for subsequent graphics text. */
+int zx_gfx_style(int bright, int inverse);
 int zx_beep(unsigned int frequency_hz, unsigned int ticks);
 /* Show a crosshair overlay; use x=y=-1 to hide it. */
 int zx_gfx_cursor(int x, int y, int color);

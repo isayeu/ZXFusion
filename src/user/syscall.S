@@ -16,6 +16,111 @@ zx_exit:
 1:
     jmp 1b
 
+.global zx_yield
+.type zx_yield, @function
+zx_yield:
+    movq $ZX_SYS_YIELD, %rax
+    int $0x80
+    ret
+
+.global zx_sleep
+.type zx_sleep, @function
+zx_sleep:
+    movq $ZX_SYS_SLEEP, %rax
+    int $0x80
+    ret
+
+.global zx_spawn
+.type zx_spawn, @function
+zx_spawn:
+    movq $ZX_SYS_SPAWN, %rax
+    int $0x80
+    ret
+
+.global zx_get_pid
+.type zx_get_pid, @function
+zx_get_pid:
+    movq $ZX_SYS_GET_PID, %rax
+    int $0x80
+    ret
+
+.global zx_net_poll
+.type zx_net_poll, @function
+zx_net_poll:
+    movq $ZX_SYS_NET_POLL, %rax
+    int $0x80
+    ret
+
+.global zx_tcp_listen
+.type zx_tcp_listen, @function
+zx_tcp_listen:
+    movq $ZX_SYS_NET_LISTEN, %rax
+    int $0x80
+    ret
+
+.global zx_tcp_accept
+.type zx_tcp_accept, @function
+zx_tcp_accept:
+    movq $ZX_SYS_NET_ACCEPT, %rax
+    int $0x80
+    ret
+
+.global zx_tcp_receive
+.type zx_tcp_receive, @function
+zx_tcp_receive:
+    movq $ZX_SYS_NET_RECEIVE, %rax
+    int $0x80
+    ret
+
+.global zx_tcp_send
+.type zx_tcp_send, @function
+zx_tcp_send:
+    movq $ZX_SYS_NET_SEND, %rax
+    int $0x80
+    ret
+
+.global zx_tcp_close
+.type zx_tcp_close, @function
+zx_tcp_close:
+    movq $ZX_SYS_NET_CLOSE, %rax
+    int $0x80
+    ret
+
+.global zx_tcp_accept_connection
+.type zx_tcp_accept_connection, @function
+zx_tcp_accept_connection:
+    movq $ZX_SYS_NET_ACCEPT_CONNECTION, %rax
+    int $0x80
+    ret
+
+.global zx_tcp_receive_connection
+.type zx_tcp_receive_connection, @function
+zx_tcp_receive_connection:
+    movq $ZX_SYS_NET_RECEIVE_CONNECTION, %rax
+    int $0x80
+    ret
+
+.global zx_tcp_send_connection
+.type zx_tcp_send_connection, @function
+zx_tcp_send_connection:
+    movq $ZX_SYS_NET_SEND_CONNECTION, %rax
+    int $0x80
+    ret
+
+.global zx_tcp_close_connection
+.type zx_tcp_close_connection, @function
+zx_tcp_close_connection:
+    movq $ZX_SYS_NET_CLOSE_CONNECTION, %rax
+    int $0x80
+    ret
+
+.global zx_random
+.type zx_random, @function
+zx_random:
+    movq $ZX_SYS_RANDOM, %rax
+    int $0x80
+    ret
+
 .global zx_get_key
 .type zx_get_key, @function
 zx_get_key:
@@ -72,6 +177,13 @@ zx_getcwd:
     int $0x80
     ret
 
+.global zx_get_disk_space
+.type zx_get_disk_space, @function
+zx_get_disk_space:
+    movq $ZX_SYS_DISK_SPACE, %rax
+    int $0x80
+    ret
+
 .global zx_basic_open
 .type zx_basic_open, @function
 zx_basic_open:
@@ -86,6 +198,20 @@ zx_basic_take_path:
     int $0x80
     ret
 
+.global zx_file_manager_save
+.type zx_file_manager_save, @function
+zx_file_manager_save:
+    movq $ZX_SYS_FM_SAVE, %rax
+    int $0x80
+    ret
+
+.global zx_file_manager_restore
+.type zx_file_manager_restore, @function
+zx_file_manager_restore:
+    movq $ZX_SYS_FM_RESTORE, %rax
+    int $0x80
+    ret
+
 .global zx_copy_file
 .type zx_copy_file, @function
 zx_copy_file:
@@ -97,6 +223,13 @@ zx_copy_file:
 .type zx_move_file, @function
 zx_move_file:
     movq $ZX_SYS_MOVE_FILE, %rax
+    int $0x80
+    ret
+
+.global zx_rename_path
+.type zx_rename_path, @function
+zx_rename_path:
+    movq $ZX_SYS_RENAME_PATH, %rax
     int $0x80
     ret
 
@@ -128,11 +261,25 @@ zx_console_clear:
     int $0x80
     ret
 
+.global zx_console_scroll
+.type zx_console_scroll, @function
+zx_console_scroll:
+    movq $ZX_SYS_CONSOLE_SCROLL, %rax
+    int $0x80
+    ret
+
+.global zx_console_rows
+.type zx_console_rows, @function
+zx_console_rows:
+    movq $ZX_SYS_CONSOLE_ROWS, %rax
+    int $0x80
+    ret
+
 .global zx_console_draw_at
 .type zx_console_draw_at, @function
 zx_console_draw_at:
     andq $0xff, %rcx
-    andq $0xff, %r8
+    andq $0xffff, %r8
     shlq $8, %r8
     orq %r8, %rcx
     movq $ZX_SYS_CONSOLE_DRAW_AT, %rax
@@ -150,6 +297,13 @@ zx_gfx_mode:
 .type zx_gfx_clear, @function
 zx_gfx_clear:
     movq $ZX_SYS_GFX_CLEAR, %rax
+    int $0x80
+    ret
+
+.global zx_gfx_scroll
+.type zx_gfx_scroll, @function
+zx_gfx_scroll:
+    movq $ZX_SYS_GFX_SCROLL, %rax
     int $0x80
     ret
 
@@ -196,6 +350,20 @@ zx_gfx_text_at:
     shlq $8, %r8
     orq %r8, %rcx
     movq $ZX_SYS_GFX_TEXT_AT, %rax
+    int $0x80
+    ret
+
+.global zx_gfx_set_udg
+.type zx_gfx_set_udg, @function
+zx_gfx_set_udg:
+    movq $ZX_SYS_GFX_SET_UDG, %rax
+    int $0x80
+    ret
+
+.global zx_gfx_style
+.type zx_gfx_style, @function
+zx_gfx_style:
+    movq $ZX_SYS_GFX_STYLE, %rax
     int $0x80
     ret
 

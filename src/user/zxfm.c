@@ -1,6 +1,6 @@
 #include "zxos.h"
 
-#define MC_MAX_ENTRIES 32
+#define MC_MAX_ENTRIES ZX_SYS_DIR_MAX
 #define MC_SCREEN_ROWS 27
 #define MC_LINE_WIDTH 100
 #define MC_PANEL_COLUMNS 50
@@ -13,6 +13,7 @@
 #define MC_WHITE 15
 #define MC_BRIGHT_BLUE 9
 #define MC_ATTR(foreground, background) ((foreground) | ((background) << 4))
+#define MC_STATE_MAGIC 0x5a58464du
 
 typedef struct {
     char path[64];
@@ -21,6 +22,14 @@ typedef struct {
     int selected;
     int first_visible;
 } mc_panel;
+
+typedef struct {
+    unsigned int magic;
+    int active_panel;
+    int selected[2];
+    unsigned char marked[2][MC_MAX_ENTRIES];
+    char paths[2][64];
+} mc_session_state;
 
 static mc_panel panels[2];
 static unsigned char marked[2][MC_MAX_ENTRIES];
@@ -31,6 +40,20 @@ static unsigned int draw_row;
 
 static int is_basic_file(const zx_dir_entry *entry);
 static int is_key(int key, char upper, char lower);
+static void copy_text(char *target, const char *source, unsigned int capacity);
+
+static int save_session_state(void) {
+    mc_session_state state;
+    state.magic = MC_STATE_MAGIC;
+    state.active_panel = active_panel;
+    for (unsigned int panel = 0; panel < 2; ++panel) {
+        state.selected[panel] = panels[panel].selected;
+        for (unsigned int i = 0; i < MC_MAX_ENTRIES; ++i)
+            state.marked[panel][i] = marked[panel][i];
+        copy_text(state.paths[panel], panels[panel].path, sizeof(state.paths[panel]));
+    }
+    return zx_file_manager_save(&state, sizeof(state));
+}
 
 static unsigned int text_length(const char *text) {
     unsigned int length = 0;
@@ -103,11 +126,13 @@ static void draw_mark_summary(char line[MC_LINE_WIDTH + 1]) {
     unsigned int left = marked_count(0), right = marked_count(1);
     blank_line(line);
     set_line_text(line, 0, "MARKS  L:", 9);
-    line[9] = (char)('0' + ((left / 10) % 10));
-    line[10] = (char)('0' + (left % 10));
-    set_line_text(line, 12, "R:", 2);
-    line[14] = (char)('0' + ((right / 10) % 10));
-    line[15] = (char)('0' + (right % 10));
+    line[9] = (char)('0' + ((left / 100) % 10));
+    line[10] = (char)('0' + ((left / 10) % 10));
+    line[11] = (char)('0' + (left % 10));
+    set_line_text(line, 13, "R:", 2);
+    line[15] = (char)('0' + ((right / 100) % 10));
+    line[16] = (char)('0' + ((right / 10) % 10));
+    line[17] = (char)('0' + (right % 10));
 }
 
 static void mark_current_file(int value) {
@@ -254,7 +279,7 @@ static void draw_screen(void) {
     set_line_text(line, 0, "ARROWS MOVE  TAB PANEL  ENTER OPEN  BACKSPACE PARENT  R REFRESH", MC_LINE_WIDTH);
     emit_line(line, MC_LINE_WIDTH, MC_WHITE, MC_BLUE);
     blank_line(line);
-    set_line_text(line, 0, "F3 VIEW  F4 EDIT  F5 COPY  F6 MOVE  F7 MKDIR  F8 DELETE  SPACE MARK  ESC QUIT", MC_LINE_WIDTH);
+    set_line_text(line, 0, "F2 REN  F3 VIEW  F4 EDIT  F5 COPY  F6 MOVE  F7 NEW  F8 DEL  F9 INFO  SPACE MARK  ESC QUIT", MC_LINE_WIDTH);
     emit_line(line, MC_LINE_WIDTH, MC_BLACK, MC_CYAN);
 }
 
@@ -298,13 +323,13 @@ static void draw_modal_input(const char *name, unsigned int length) {
                            MC_ATTR(MC_WHITE, MC_BRIGHT_BLUE)) < 0) zx_exit();
 }
 
-static int read_directory_name(char name[13]) {
+static int read_item_name(const char *title, const char *action, char name[13]) {
     name[0] = '\0';
     draw_modal_border(8, 1);
-    draw_modal_row(9, "CREATE DIRECTORY", MC_WHITE, MC_BLUE);
+    draw_modal_row(9, title, MC_WHITE, MC_BLUE);
     draw_modal_row(10, "", MC_WHITE, MC_BLUE);
     draw_modal_input(name, 0);
-    draw_modal_row(12, "8.3 NAME   ENTER CREATE   ESC CANCEL", MC_WHITE, MC_BLUE);
+    draw_modal_row(12, action, MC_WHITE, MC_BLUE);
     draw_modal_border(13, 1);
 
     unsigned int length = 0;
@@ -350,6 +375,52 @@ static int confirm_delete(const char *name) {
         }
         if (key == ZX_KEY_ESCAPE || is_key(key, 'N', 'n')) return 0;
         if (is_key(key, 'Y', 'y')) return 1;
+    }
+}
+
+static void show_item_information(const mc_panel *panel) {
+    if (panel->selected < 0 || panel->selected >= panel->count) {
+        set_status("NO ITEM SELECTED");
+        return;
+    }
+    const zx_dir_entry *entry = &panel->entries[panel->selected];
+    const char *kind = entry->is_directory ? "DIRECTORY" :
+                       is_basic_file(entry) ? "BASIC PROGRAM" : "FILE";
+    if (!entry->is_directory) {
+        unsigned int length = text_length(entry->name);
+        if (length >= 4 && entry->name[length - 4] == '.' &&
+            entry->name[length - 3] == 'E' && entry->name[length - 2] == 'L' &&
+            entry->name[length - 1] == 'F') kind = "APPLICATION";
+    }
+    char size_text[32], reversed[12];
+    unsigned int value = entry->size, digits = 0, length = 0;
+    const char prefix[] = "SIZE: ";
+    for (unsigned int i = 0; i < sizeof(prefix) - 1; ++i) size_text[length++] = prefix[i];
+    do {
+        reversed[digits++] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value && digits < sizeof(reversed));
+    while (digits) size_text[length++] = reversed[--digits];
+    const char suffix[] = " BYTES";
+    for (unsigned int i = 0; i < sizeof(suffix) - 1; ++i) size_text[length++] = suffix[i];
+    size_text[length] = '\0';
+
+    draw_modal_border(8, 1);
+    draw_modal_row(9, "ITEM INFORMATION", MC_WHITE, MC_BLUE);
+    draw_modal_row(10, entry->name, MC_YELLOW, MC_BLUE);
+    char type_text[32] = "TYPE: ";
+    unsigned int type_length = 6;
+    for (unsigned int i = 0; kind[i] && type_length + 1 < sizeof(type_text); ++i)
+        type_text[type_length++] = kind[i];
+    type_text[type_length] = '\0';
+    draw_modal_row(11, type_text, MC_WHITE, MC_BLUE);
+    draw_modal_row(12, size_text, MC_WHITE, MC_BLUE);
+    draw_modal_row(13, "ANY KEY TO CLOSE", MC_WHITE, MC_BLUE);
+    draw_modal_border(14, 0);
+    for (;;) {
+        int key = zx_get_key();
+        if (key != 0) break;
+        __asm__ __volatile__("pause");
     }
 }
 
@@ -486,6 +557,10 @@ static void open_basic(const mc_panel *panel) {
         set_status("SELECT A BAS PROGRAM");
         return;
     }
+    if (save_session_state() < 0) {
+        set_status("CANNOT SAVE FILE MANAGER STATE");
+        return;
+    }
     if (zx_basic_open(path) < 0) {
         set_status("CANNOT OPEN BASIC FILE");
         return;
@@ -539,6 +614,12 @@ static void copy_or_move(int move) {
 
 static int panel_is_vdisk(const mc_panel *panel) {
     const char *path = panel->path;
+    if (path[0] == '/' && (path[1] == 'M' || path[1] == 'm') &&
+        (path[2] == 'N' || path[2] == 'n') && (path[3] == 'T' || path[3] == 't') &&
+        path[4] == '/' && (path[5] == 'V' || path[5] == 'v') &&
+        (path[6] == 'D' || path[6] == 'd') && (path[7] == 'I' || path[7] == 'i') &&
+        (path[8] == 'S' || path[8] == 's') && (path[9] == 'K' || path[9] == 'k') &&
+        (path[10] == '\0' || path[10] == '/')) return 1;
     char v = path[1], d = path[2], i = path[3], s = path[4], k = path[5];
     if (v >= 'a' && v <= 'z') v = (char)(v - 'a' + 'A');
     if (d >= 'a' && d <= 'z') d = (char)(d - 'a' + 'A');
@@ -555,7 +636,7 @@ static void create_directory(mc_panel *panel) {
         set_status("VDISK IS READ ONLY");
         return;
     }
-    int length = read_directory_name(name);
+    int length = read_item_name("CREATE DIRECTORY", "8.3 NAME   ENTER CREATE   ESC CANCEL", name);
     if (length <= 0) {
         set_status("MKDIR CANCELLED");
         return;
@@ -571,6 +652,39 @@ static void create_directory(mc_panel *panel) {
     clear_marks(panel);
     (void)reload_panel(panel);
     set_status("DIRECTORY CREATED");
+}
+
+static void rename_selection(mc_panel *panel) {
+    if (panel->selected < 0 || panel->selected >= panel->count) {
+        set_status("NO ITEM SELECTED");
+        return;
+    }
+    if (panel_is_vdisk(panel)) {
+        set_status("VDISK IS READ ONLY");
+        return;
+    }
+    const zx_dir_entry *entry = &panel->entries[panel->selected];
+    char source[64], destination[64], name[13];
+    if (!make_child_path(source, panel->path, entry->name)) {
+        set_status("PATH TOO LONG");
+        return;
+    }
+    int length = read_item_name("RENAME ITEM", "8.3 NAME   ENTER RENAME   ESC CANCEL", name);
+    if (length <= 0) {
+        set_status("RENAME CANCELLED");
+        return;
+    }
+    if (!make_child_path(destination, panel->path, name)) {
+        set_status("PATH TOO LONG");
+        return;
+    }
+    if (zx_rename_path(source, destination) < 0) {
+        set_status("RENAME FAILED - NAME EXISTS OR INVALID");
+        return;
+    }
+    clear_marks(panel);
+    (void)reload_panel(panel);
+    set_status("ITEM RENAMED");
 }
 
 static void delete_selection(mc_panel *panel) {
@@ -602,11 +716,30 @@ static void delete_selection(mc_panel *panel) {
 }
 
 void zx_main(void) {
-    if (zx_getcwd(panels[0].path, sizeof(panels[0].path)) < 0)
-        copy_text(panels[0].path, "/APPS", sizeof(panels[0].path));
-    copy_text(panels[1].path, "/", sizeof(panels[1].path));
-    (void)reload_panel(&panels[0]);
-    (void)reload_panel(&panels[1]);
+    mc_session_state state;
+    int restored = zx_file_manager_restore(&state, sizeof(state));
+    if (restored == (int)sizeof(state) && state.magic == MC_STATE_MAGIC &&
+        (state.active_panel == 0 || state.active_panel == 1) &&
+        state.paths[0][0] != '\0' && state.paths[1][0] != '\0') {
+        active_panel = state.active_panel;
+        for (unsigned int panel = 0; panel < 2; ++panel) {
+            copy_text(panels[panel].path, state.paths[panel], sizeof(panels[panel].path));
+            panels[panel].selected = state.selected[panel];
+        }
+        (void)reload_panel(&panels[0]);
+        (void)reload_panel(&panels[1]);
+        for (unsigned int panel = 0; panel < 2; ++panel)
+            for (unsigned int i = 0; i < MC_MAX_ENTRIES; ++i)
+                marked[panel][i] = state.marked[panel][i];
+        set_status("RETURNED FROM BASIC");
+    } else {
+        if (zx_getcwd(panels[0].path, sizeof(panels[0].path)) < 0 ||
+            (panels[0].path[0] == '/' && panels[0].path[1] == '\0'))
+            copy_text(panels[0].path, "/HOME", sizeof(panels[0].path));
+        copy_text(panels[1].path, "/MNT", sizeof(panels[1].path));
+        (void)reload_panel(&panels[0]);
+        (void)reload_panel(&panels[1]);
+    }
 
     draw_screen();
     for (;;) {
@@ -644,6 +777,8 @@ void zx_main(void) {
             else activate_selection(panel);
         } else if (key == ZX_KEY_F3) {
             show_file(panel);
+        } else if (key == ZX_KEY_F2) {
+            rename_selection(panel);
         } else if (key == ZX_KEY_F4) {
             open_basic(panel);
         } else if (key == ZX_KEY_F5) {
@@ -654,6 +789,8 @@ void zx_main(void) {
             create_directory(panel);
         } else if (key == ZX_KEY_F8) {
             delete_selection(panel);
+        } else if (key == ZX_KEY_F9) {
+            show_item_information(panel);
         } else if (is_key(key, 'V', 'v')) {
             show_file(panel);
         } else if (is_key(key, 'R', 'r')) {

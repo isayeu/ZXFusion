@@ -20,22 +20,45 @@ void zx_main(void) {
 ```
 
 Applications are freestanding: there is no hosted C library, heap, command-line
-argument vector, or process environment yet. The kernel currently runs one
-application synchronously at a time. Apps execute at CPL3 in a private CR3;
+argument vector, or process environment yet. Apps execute at CPL3 in a private CR3;
 their ELF and stack pages are user-accessible, while kernel mappings are
-supervisor-only. A CPU exception from CPL3 terminates that app, releases its
-address-space pages, and returns to the shell. There is no scheduler yet.
+supervisor-only. A 100 Hz PIT scheduler preempts user processes in round-robin
+order. `zx_spawn` loads another ELF app into an independent address space;
+`zx_yield` and `zx_sleep` let an app cooperate with the scheduler. The system
+currently supports four processes total. Process output and input share the
+single system console, and there is no priority, wait/join, or kill API yet. A
+CPU exception from CPL3 terminates that process and reclaims its pages. The
+shell resumes after the last process exits or faults.
 
 ## Current calls
 
 | Function | Syscall | Behavior |
 | --- | ---: | --- |
 | `int zx_write(const char *text, zx_size_t length)` | 1 | Writes one console record, up to 95 bytes. Returns `0` on success or `-1` for an invalid range/length. |
-| `void zx_exit(void)` | 2 | Exits the application and resumes the shell. |
+| `void zx_exit(void)` | 2 | Terminates the current process; the shell resumes when all processes from the launch have ended. |
 | `int zx_get_key(void)` | 3 | Non-blocking key read. Returns ASCII, `\n`, `\b`, `ZX_KEY_UP`, `ZX_KEY_DOWN`, or `0` when the queue is empty. |
 | `int zx_inkey(void)` | 27 | Returns the currently held printable key without consuming it, or `0` when no printable key is held. |
 | `int zx_check_break(void)` | 28 | Consumes pending keyboard scans and reports whether Ctrl+C was pressed. |
 | `int zx_beep(unsigned int frequency_hz, unsigned int ticks)` | 26 | Plays a blocking PC-speaker tone; time is measured in 100 Hz PIT ticks. |
+| `void zx_yield(void)` | 38 | Gives up the current time slice at the next 100 Hz timer tick. |
+| `int zx_sleep(unsigned long ticks)` | 39 | Sleeps for up to 360,000 PIT ticks (one hour); returns after a timer wakeup. |
+| `int zx_spawn(const char *path)` | 40 | Starts an ELF app from a FAT16 path in a separate address space. Returns its PID or `-1`; four processes total including the shell-launched app. |
+| `int zx_get_pid(void)` | 41 | Returns the current process identifier. |
+| `int zx_net_poll(void)` | 42 | Processes up to four queued network frames; cooperative network apps should call this while waiting for I/O. `zx_yield()` also polls before giving up its time slice. |
+| `int zx_tcp_listen(unsigned short port)` | 43 | Starts one nonblocking TCP listener owned by the calling process. Port 2307 is reserved for the read-only status service. |
+| `int zx_tcp_accept(void)` | 44 | Legacy API: returns `1` for a new connection, `0` while waiting, or `-1` on error. Use the handle API for multiple clients. |
+| `int zx_tcp_receive(unsigned char *buffer, unsigned int capacity)` | 45 | Legacy receive from the first accepted connection; returns `0` when empty and `-2` at peer EOF. |
+| `int zx_tcp_send(const unsigned char *buffer, unsigned int length)` | 46 | Legacy send on the first accepted connection. Returns `0` while a segment awaits ACK or the peer window is zero; may return a partial byte count when the peer window is smaller than the request. |
+| `int zx_tcp_close(void)` | 47 | Legacy close for the first accepted connection and listener. Process exit/fault releases all owned connections. |
+| `int zx_tcp_accept_connection(void)` | 48 | Handle API: returns a positive connection handle, `0` while waiting, or `-1` on error. Up to four clients per listener. |
+| `int zx_tcp_receive_connection(unsigned int handle, unsigned char *buffer, unsigned int capacity)` | 49 | Nonblocking receive for that handle, up to 512 bytes per call; returns `0` when empty and `-2` at peer EOF. A peer half-close still permits local sends. |
+| `int zx_tcp_send_connection(unsigned int handle, const unsigned char *buffer, unsigned int length)` | 50 | Sends up to 512 bytes on that handle, bounded by the peer's advertised window. Returns `0` while its prior segment awaits ACK or the peer window is zero; may return a partial byte count. |
+| `int zx_tcp_close_connection(unsigned int handle)` | 51 | Starts graceful FIN shutdown after queued data is acknowledged. The handle stops accepting sends immediately; the kernel keeps the slot through FIN acknowledgment and a two-second TIME_WAIT. The listener remains active. |
+| `int zx_random(unsigned char *buffer, unsigned int length)` | 52 | Fills 1–256 writable bytes from CPU RDRAND. Returns `0` or `-1`; fails when unsupported or after ten unsuccessful instruction retries, with no predictable fallback. |
+
+The optional HMAC-DRBG in `src/user/crypto/hmac_drbg.h` seeds from `zx_random`,
+limits generated output to 64 KiB per call, and reseeds after 1 MiB. Add both
+`sha256-user.o` and `hmac-drbg-user.o` when linking an application that uses it.
 
 The QEMU launcher connects the emulated PC speaker to the PulseAudio backend by
 default. Set `ZXFUSION_AUDIO_DRIVER=pipewire` (or `alsa`, `sdl`) to select a
@@ -43,7 +66,7 @@ different host backend; `none` disables host audio output.
 | `unsigned long zx_ticks(void)` | 13 | Returns the 100 Hz PIT tick counter. |
 | `int zx_put_char(int character)` | 4 | Echoes one printable character, Backspace, or Enter in the app console. |
 | `int zx_read_file(const char *path, char *buffer, zx_size_t capacity)` | 5 | Reads a file from FAT16, up to 4096 bytes. |
-| `int zx_write_file(const char *path, const char *buffer, zx_size_t length)` | 6 | Replaces an existing, equally sized `.BAS` file in `/APPS`. |
+| `int zx_write_file(const char *path, const char *buffer, zx_size_t length)` | 6 | Replaces an existing, equally sized `.BAS` or `.DAT` file in `/HOME`. |
 | `int zx_gfx_mode(int enabled)` | 7 | Enters the ZX graphics screen or returns to the shell display. |
 | `int zx_gfx_clear(void)` | 8 | Clears the ZX screen using the current ink and paper colors. |
 | `int zx_gfx_plot(int x, int y)` | 9 | Sets one pixel in the 256x192 bitmap. Coordinates outside the screen fail. |
@@ -71,7 +94,7 @@ are `=`, `<>`, `<`, `<=`, `>`, and `>=`. `LIST` displays the program,
 `PAUSE n` waits up to n 50 Hz frames, with `PAUSE 0` waiting for a key;
 `RUN` executes it, `CONTINUE` resumes after `STOP` or a Ctrl+C break, `NEW` clears the program
 and variables, `LOAD "file.BAS"` loads a numbered text program from FAT16, and
-`SAVE "APPS/PROGRAM.BAS"` saves
+`SAVE "/HOME/PROGRAM.BAS"` saves
 the current program into a preallocated file. Expressions support signed integers, the
 operators `+`, `-`, `*`, `/`, and parentheses. Variables are the single letters
 `A` through `Z`. Entering a line number with no text deletes that line. The
@@ -84,9 +107,9 @@ programs support numeric `DEF FN` definitions and `FN A(...)` calls, with up to
 26 distinct single-letter parameters and eight nested calls; direct-mode `DEF`
 is rejected. FOR loops
 can nest up to eight levels and share the 10,000-statement run limit. `SAVE`
-replaces the preallocated `/APPS/PROGRAM.BAS` file; `LOAD` reads numbered BASIC
-source from either FAT16 volume, including the read-only `/VDISK` snapshot.
-Ready-to-run examples live in `/VDISK` and exercise loops, branching, input,
+replaces the preallocated `/HOME/PROGRAM.BAS` file; `LOAD` reads numbered BASIC
+source from either FAT16 volume, including the read-only `/MNT/VDISK` snapshot.
+Ready-to-run examples live in `/MNT/VDISK` and exercise loops, branching, input,
 and subroutines. Applications can poll
 `zx_get_key` directly when they need event-style input instead of a complete
 line.
@@ -95,13 +118,15 @@ Native applications can enumerate FAT16 directories with `zx_list_directory`.
 It returns up to 32 entries with 8.3 display names and a directory flag. The
 `ZXFM.ELF` sample uses this API to browse two paths and preview files. Its
 `zx_copy_file` call copies a file of up to 4096 bytes into a new directory entry
-on the system FAT16 volume; a source file may come from `/VDISK`. `zx_move_file`
+on the system FAT16 volume; a source file may come from `/MNT/VDISK`. `zx_move_file`
 moves an existing entry between directories on the system volume without copying
 the data. Both calls fail if the destination name already exists. The VDisk is
 read-only. Full-screen text applications can call `zx_console_clear` to clear
-the app display area and `zx_console_draw_at` to paint colored text spans at
-checked cell coordinates; the kernel restores the shell display when the
-application exits.
+the app display area, `zx_console_rows` to query the usable row count, and
+`zx_console_draw_at` to paint colored text spans at checked cell coordinates.
+The row count excludes the system header and shell prompt, so text apps can
+scroll within the visible area instead of drawing into the shell prompt. The
+kernel restores the shell display when the application exits.
 
 `zx_delete_path` removes a file or an empty directory on the system FAT16
 volume. It refuses to modify the read-only VDisk and does not delete
@@ -116,10 +141,10 @@ The SDK provides the same screen to native apps. `ZX_KEY_UP`, `ZX_KEY_DOWN`,
 The `DRAW.ELF` sample combines these calls into a keyboard-controlled paint
 screen: arrows or Caps Shift+5/6/7/8 move a blinking 8x8 cursor, Space paints,
 C cycles ink colors, and Esc returns to the shell. Launch it with
-`RUN /APPS/DRAW.ELF`.
+`RUN /USR/BIN/DRAW.ELF`.
 
 `PROTECT.ELF` is an intentional fault-injection app for checking user/kernel
-boundaries. Run `RUN /APPS/PROTECT` and choose `1` to read kernel memory, `2` to write its
+boundaries. Run `RUN /USR/BIN/PROTECT.ELF` and choose `1` to read kernel memory, `2` to write its
 read-only code page, or `3` to read an unmapped address. Each selection should
 fault the app, reclaim its mapped pages, and return to the shell; the kernel
 reports `USER APP FAULTED - KERNEL RECOVERED`.
@@ -127,20 +152,33 @@ reports `USER APP FAULTED - KERNEL RECOVERED`.
 BASIC adds `INK n`, `PAPER n`,
 `CLS`, `PLOT x,y`, and `DRAW dx,dy`; `DRAW` starts at the most recent plot or
 line endpoint. BASIC uses the Spectrum lower-left coordinate origin. Native
-SDK pixel calls use the usual top-left origin. `LOAD "/VDISK/GRAPHICS.BAS"` loads
+SDK pixel calls use the usual top-left origin. `LOAD "/MNT/VDISK/GRAPHICS.BAS"` loads
 a ready-to-run graphics example.
 
-The shell keeps the latest 16 non-empty commands in `/SHELL.HST` on the FAT16
+BASIC also supports the 21 safe user-defined graphics characters. `USR "A"`
+through `USR "U"` return virtual addresses in the UDG bitmap area; `POKE`
+writes individual bitmap bytes there, and string markers `\a` through `\u`
+draw the corresponding 8×8 glyph. `zx_gfx_set_udg()` exposes the same glyph
+upload operation to native applications.
+
+The shell keeps the latest 16 non-empty commands in `/VAR/LOG/SHELL.HST` on the FAT16
 volume. Use the Up and Down arrow keys to browse them; this history belongs to
 the shell, survives reboot, and is independent of the BASIC program buffer.
-Image rebuilds preserve this file and the saved `/APPS/PROGRAM.BAS` program.
+Image rebuilds preserve this file and the saved `/HOME/PROGRAM.BAS` program.
+
+The PS/2 scan-code translator tracks left and right Shift and Ctrl separately.
+Caps Lock toggles once per physical press, ignoring typematic repeat make codes.
+Run `LOAD "KEYTEST.BAS"` in BASIC to inspect key characters and codes while
+checking Shift and Caps Lock behavior interactively. When a native app asks to
+open a BASIC source through `zx_basic_open()`, the system launches BASIC and
+returns to ZXFM with its saved navigation state after BASIC exits.
 
 ## Building and installing
 
 `make image` compiles the bundled C apps with Clang in freestanding mode, links
 them with the SDK startup and syscall stubs, and places `HELLO.ELF` and
-`BASIC.ELF` in `/APPS` on the boot image. The shell can launch an app from its
-current directory with `run NAME` or by path with `run /APPS/NAME.ELF`.
+`BASIC.ELF` in `/USR/BIN` on the boot image. The shell can launch an app from its
+current directory with `run NAME` or by path with `run /USR/BIN/NAME.ELF`.
 
 This is an initial ABI and may evolve before it is treated as stable. The
 console write limit and synchronous exit behavior are intentional constraints

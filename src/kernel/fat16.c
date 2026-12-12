@@ -134,6 +134,17 @@ static int mount_volume(unsigned int disk) {
 
 static int select_path_volume(const char *path, const char **relative) {
     if (!path || !relative) return 0;
+    /* /MNT/VDISK is canonical; /VDISK remains a compatibility alias. */
+    if (path[0] == '/' && (path[1] == 'M' || path[1] == 'm') &&
+        (path[2] == 'N' || path[2] == 'n') && (path[3] == 'T' || path[3] == 't') &&
+        path[4] == '/' && (path[5] == 'V' || path[5] == 'v') &&
+        (path[6] == 'D' || path[6] == 'd') && (path[7] == 'I' || path[7] == 'i') &&
+        (path[8] == 'S' || path[8] == 's') && (path[9] == 'K' || path[9] == 'k') &&
+        (path[10] == 0 || path[10] == '/')) {
+        if (!mount_volume(1)) return 0;
+        *relative = path[10] ? path + 10 : "/";
+        return 1;
+    }
     if (path[0] == '/' && (path[1] == 'V' || path[1] == 'v') &&
         (path[2] == 'D' || path[2] == 'd') && (path[3] == 'I' || path[3] == 'i') &&
         (path[4] == 'S' || path[4] == 's') && (path[5] == 'K' || path[5] == 'k') &&
@@ -255,13 +266,77 @@ int fat16_directory_exists(const char *path) {
     return select_path_volume(path, &relative) && resolve_directory(relative, &dir);
 }
 
+int fat16_get_space(const char *path, zx_u32 *free_bytes, zx_u32 *total_bytes) {
+    const char *relative;
+    if (!free_bytes || !total_bytes || !select_path_volume(path, &relative) || !ready)
+        return 0;
+    (void)relative;
+    zx_u32 free_clusters = 0;
+    zx_u32 cluster = 2;
+    zx_u32 clusters_per_sector = 512 / 2;
+    for (zx_u32 fat_sector = 0; cluster < data_clusters + 2; ++fat_sector) {
+        if (fat_sector >= sectors_per_fat ||
+            !read_relative(reserved_sectors + fat_sector, sector)) return 0;
+        zx_u32 sector_limit = (fat_sector + 1) * clusters_per_sector;
+        while (cluster < data_clusters + 2 && cluster < sector_limit) {
+            if (get16(sector + (cluster % clusters_per_sector) * 2) == 0)
+                ++free_clusters;
+            ++cluster;
+        }
+    }
+    *free_bytes = free_clusters * (zx_u32)sectors_per_cluster * 512u;
+    *total_bytes = data_clusters * (zx_u32)sectors_per_cluster * 512u;
+    return 1;
+}
+
+static char fold_ascii(char c) {
+    return c >= 'a' && c <= 'z' ? (char)(c - 'a' + 'A') : c;
+}
+
+static int directory_entry_after(const char *left, unsigned char left_is_dir,
+                                 const char *right, unsigned char right_is_dir) {
+    if (left_is_dir != right_is_dir) return !left_is_dir;
+    for (u32 i = 0; i < 16; ++i) {
+        char a = fold_ascii(left[i]), b = fold_ascii(right[i]);
+        if (a != b) return a > b;
+        if (a == '\0') return 0;
+    }
+    return 0;
+}
+
+static void sort_directory_entries(char *names, unsigned char *is_directory,
+                                   zx_u32 *file_sizes, zx_u32 count) {
+    char name[16];
+    for (zx_u32 i = 1; i < count; ++i) {
+        unsigned char is_dir = is_directory[i];
+        zx_u32 file_size = file_sizes[i];
+        char *current = names + i * 16;
+        for (u32 c = 0; c < 16; ++c) name[c] = current[c];
+        zx_u32 j = i;
+        while (j > 0 && directory_entry_after(names + (j - 1) * 16,
+                                               is_directory[j - 1], name, is_dir)) {
+            for (u32 c = 0; c < 16; ++c)
+                names[j * 16 + c] = names[(j - 1) * 16 + c];
+            is_directory[j] = is_directory[j - 1];
+            file_sizes[j] = file_sizes[j - 1];
+            --j;
+        }
+        for (u32 c = 0; c < 16; ++c) names[j * 16 + c] = name[c];
+        is_directory[j] = is_dir;
+        file_sizes[j] = file_size;
+    }
+}
+
 int fat16_list_directory(const char *path, char *names, unsigned char *is_directory,
-                         zx_u32 max_entries) {
+                         zx_u32 *file_sizes, zx_u32 max_entries) {
     const char *relative;
     directory_ref dir;
-    if (!names || !is_directory || max_entries == 0 ||
+    if (!names || !is_directory || !file_sizes || max_entries == 0 ||
         !select_path_volume(path, &relative) || !resolve_directory(relative, &dir)) return -1;
-    int show_vdisk = active_disk == 0 && relative[0] == '/' && relative[1] == 0 &&
+    int show_vdisk = active_disk == 0 && relative[0] == '/' &&
+                     (relative[1] == 'M' || relative[1] == 'm') &&
+                     (relative[2] == 'N' || relative[2] == 'n') &&
+                     (relative[3] == 'T' || relative[3] == 't') && relative[4] == 0 &&
                      ahci_disk_count() > 1;
     if (show_vdisk) {
         int mounted = mount_volume(1);
@@ -292,7 +367,9 @@ int fat16_list_directory(const char *path, char *names, unsigned char *is_direct
                 int is_dir = (entry[11] & 0x10) != 0;
                 if (is_dir) out[length++] = '/';
                 out[length] = '\0';
-                is_directory[count++] = (unsigned char)is_dir;
+                is_directory[count] = (unsigned char)is_dir;
+                file_sizes[count] = is_dir ? 0 : get32(entry + 28);
+                ++count;
             }
         }
         if (dir.root) goto listed;
@@ -308,8 +385,10 @@ listed:
         char *out = names + count * 16;
         const char label[] = "VDISK/";
         for (u32 i = 0; i < sizeof(label); ++i) out[i] = label[i];
-        is_directory[count++] = 1;
+        is_directory[count] = 1;
+        file_sizes[count++] = 0;
     }
+    sort_directory_entries(names, is_directory, file_sizes, count);
     return (int)count;
 }
 
@@ -445,7 +524,8 @@ static int find_file_path(const char *path, u16 *cluster, zx_u32 *file_size) {
     if (!resolve_directory(parent_path, &parent)) return 0;
     int is_dir = 0;
     int found = find_in_directory(parent, wanted, cluster, &is_dir, file_size);
-    return found == 1 && !is_dir && *cluster >= 2 && *file_size != 0;
+    return found == 1 && !is_dir &&
+           (*file_size == 0 ? *cluster == 0 : *cluster >= 2);
 }
 
 int fat16_read_file(const char *path, void *buffer, zx_u32 capacity, zx_u32 *size) {
@@ -453,7 +533,7 @@ int fat16_read_file(const char *path, void *buffer, zx_u32 capacity, zx_u32 *siz
     u16 cluster;
     zx_u32 file_size;
     if (!find_file_path(path, &cluster, &file_size) || file_size > capacity) return 0;
-    if (!transfer_fixed_file(cluster, file_size, buffer, 0)) return 0;
+    if (file_size != 0 && !transfer_fixed_file(cluster, file_size, buffer, 0)) return 0;
     *size = file_size;
     return 1;
 }
@@ -474,7 +554,8 @@ int fat16_write_fixed_file(const char *path, const void *buffer, zx_u32 size) {
 }
 
 typedef struct { zx_u32 lba; u16 offset; } fat16_slot;
-static u8 copy_buffer[4096] __attribute__((aligned(16)));
+#define FAT16_COPY_MAX 32768u
+static u8 copy_buffer[FAT16_COPY_MAX] __attribute__((aligned(16)));
 
 static int split_file_path(const char *path, char parent_path[64], u8 name[11]) {
     u32 length = 0, slash = 0;
@@ -707,11 +788,11 @@ static int create_copy(const char *destination, const u8 *contents, zx_u32 size,
         !split_file_path(relative, parent_path, wanted) ||
         !resolve_directory(parent_path, &parent)) return 0;
     if (find_entry_slot(parent, wanted, 0, 0) != 0 || !find_free_slot(parent, &target)) return 0;
-    if (size == 0 || size > sizeof(copy_buffer)) return 0;
+    if (size > sizeof(copy_buffer)) return 0;
     u32 cluster_bytes = (u32)sectors_per_cluster * 512;
     u32 needed = (size + cluster_bytes - 1) / cluster_bytes;
-    if (needed == 0 || needed > 8) return 0;
-    u16 chain[8];
+    if (needed > sizeof(copy_buffer) / 512) return 0;
+    u16 chain[FAT16_COPY_MAX / 512];
     u32 found = 0;
     for (u32 c = 2; c < data_clusters + 2 && found < needed; ++c) {
         u32 offset = c * 2;
@@ -745,8 +826,9 @@ static int create_copy(const char *destination, const u8 *contents, zx_u32 size,
     }
     for (u32 i = 0; i < 32; ++i) entry[i] = source_entry[i];
     for (u32 i = 0; i < 11; ++i) entry[i] = wanted[i];
-    entry[26] = (u8)chain[0];
-    entry[27] = (u8)(chain[0] >> 8);
+    u16 first_cluster = needed == 0 ? 0 : chain[0];
+    entry[26] = (u8)first_cluster;
+    entry[27] = (u8)(first_cluster >> 8);
     if (!write_entry(target, entry)) {
         for (u32 n = 0; n < needed; ++n) (void)write_fat_entry(chain[n], 0);
         return 0;
@@ -765,7 +847,7 @@ int fat16_copy_file(const char *source, const char *destination) {
     if (!select_path_volume(source, &relative) ||
         !split_file_path(relative, parent_path, wanted) || !resolve_directory(parent_path, &parent) ||
         find_entry_slot(parent, wanted, &source_slot, source_entry) != 1 ||
-        (source_entry[11] & 0x10) || get32(source_entry + 28) == 0 ||
+        (source_entry[11] & 0x10) ||
         get32(source_entry + 28) > sizeof(copy_buffer)) return 0;
     size = get32(source_entry + 28);
     if (!fat16_read_file(source, copy_buffer, sizeof(copy_buffer), &size)) return 0;
@@ -794,4 +876,35 @@ int fat16_move_file(const char *source, const char *destination) {
     sector[source_slot.offset] = 0xe5;
     if (!ahci_write_sector_on(active_disk, partition_lba + source_slot.lba, sector)) return 0;
     return ahci_flush_cache();
+}
+
+int fat16_rename_path(const char *source, const char *destination) {
+    const char *relative;
+    char source_parent_path[64], destination_parent_path[64];
+    u8 source_name[11], destination_name[11], entry[32];
+    fat16_slot source_slot, destination_slot;
+    directory_ref parent;
+    if (!select_path_volume(source, &relative) || active_disk != 0 ||
+        !split_file_path(relative, source_parent_path, source_name) ||
+        !resolve_directory(source_parent_path, &parent) ||
+        find_entry_slot(parent, source_name, &source_slot, entry) != 1 ||
+        !select_path_volume(destination, &relative) || active_disk != 0 ||
+        !split_file_path(relative, destination_parent_path, destination_name)) return 0;
+    u32 i = 0;
+    for (; source_parent_path[i] && destination_parent_path[i]; ++i) {
+        char a = source_parent_path[i], b = destination_parent_path[i];
+        if (a >= 'a' && a <= 'z') a = (char)(a - 'a' + 'A');
+        if (b >= 'a' && b <= 'z') b = (char)(b - 'a' + 'A');
+        if (a != b) return 0;
+    }
+    if (source_parent_path[i] || destination_parent_path[i]) return 0;
+    int found = find_entry_slot(parent, destination_name, &destination_slot, 0);
+    if (found < 0) return 0;
+    if (found == 1) {
+        if (destination_slot.lba == source_slot.lba &&
+            destination_slot.offset == source_slot.offset) return 1;
+        return 0;
+    }
+    for (u32 i = 0; i < 11; ++i) entry[i] = destination_name[i];
+    return write_entry(source_slot, entry) && ahci_flush_cache();
 }

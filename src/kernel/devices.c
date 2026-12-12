@@ -78,13 +78,15 @@ void interrupts_init(void) {
     pit_start_100hz();
 }
 
-void irq_dispatch(zx_u64 vector) {
+zx_u64 irq_dispatch(zx_u64 vector, zx_u64 frame_pointer) {
+    zx_u64 scheduled_frame = 0;
     if (vector == 32) {
         if (!timer_reported) {
             timer_reported = 1;
             debug_write("ZX Fusion: PIT timer IRQ received\r\n");
         }
         ++ticks;
+        scheduled_frame = scheduler_tick(frame_pointer);
     } else if (vector == 33) {
         if (!keyboard_reported) {
             keyboard_reported = 1;
@@ -101,6 +103,7 @@ void irq_dispatch(zx_u64 vector) {
 
     if (vector >= 40) outb(0xa0, 0x20);
     outb(0x20, 0x20);
+    return scheduled_frame;
 }
 
 zx_u64 timer_ticks(void) {

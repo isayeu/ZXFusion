@@ -4,6 +4,8 @@
 *.elf
 *.EFI
 *.BIN
+__pycache__/
+*.py[cod]
 
 # The listing identifies an outside author; do not publish without its license.
 /vdisk/3DGOLF.BAS

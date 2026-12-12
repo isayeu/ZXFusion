@@ -1,25 +1,45 @@
 # ZX Fusion
 
-**An experimental x86-64 operating system inspired by the ZX Spectrum.** ZX
-Fusion boots through UEFI into its own kernel and shell. It includes a native
-BASIC interpreter, FAT16 storage, a two-panel file manager, a 256×192 graphics
-mode, and PC-speaker sound. This is an active hobby project: it is not yet a
-ZX Spectrum emulator and does not run Z80 binaries.
+**An experimental x86-64 operating system whose compatibility target is the
+ZX Spectrum, organized as a general-purpose system with Linux-like hierarchy
+and operating principles.** ZX Fusion boots through UEFI into its own kernel
+and shell. It includes a native BASIC interpreter, FAT16 storage, a two-panel
+file manager, a 256×192 graphics mode, and PC-speaker sound. Full Spectrum
+compatibility is a project goal, not current functionality: the system does not
+yet emulate a Z80 or run Spectrum binaries.
 
-**ZX Fusion — экспериментальная операционная система для x86-64,
-вдохновлённая ZX Spectrum.** Она загружается через UEFI в собственное ядро и
-оболочку. В проект входят интерпретатор BASIC, FAT16, двухпанельный файловый
-менеджер, графический режим 256×192 и звук через PC speaker. Разработка
-продолжается: эмулятора ZX Spectrum и запуска Z80-программ пока нет.
+**ZX Fusion — экспериментальная ОС для x86-64, цель совместимости которой —
+ZX Spectrum, а иерархия и принципы организации системы близки к Linux.** Она
+загружается через UEFI в собственное ядро и оболочку. В проект входят
+интерпретатор BASIC, FAT16, двухпанельный файловый менеджер, графический режим
+256×192 и звук через PC speaker. Полная совместимость со Spectrum — цель, а не
+текущее состояние: эмулятора Z80 и запуска Spectrum-бинарников пока нет.
+
+## Design direction / Направление развития
+
+ZX Fusion combines two goals: preserve the ZX Spectrum software and hardware
+environment, while presenting it inside a structured operating system. The
+Spectrum defines the machine personality and compatibility contract; Linux is
+the reference for the system hierarchy and workflow: a root-based file tree,
+mounted volumes, commands and applications, independent processes, and clear
+kernel/user boundaries. This does not imply Linux ABI or POSIX compatibility.
+
+Совмещаем две цели: сохранить среду программ и устройств ZX Spectrum и
+предоставить её внутри полноценной структурированной ОС. Spectrum задаёт
+совместимое окружение; Linux служит ориентиром для иерархии и принципов работы:
+корневое дерево файлов, подключаемые тома, команды и приложения, отдельные
+процессы и граница между ядром и пользовательскими программами. Совместимость
+с Linux ABI или POSIX этим не подразумевается.
 
 ## Current features / Возможности
 
 - UEFI boot, x86-64 kernel, interrupt handling, physical and virtual memory,
-  and isolated user applications running at ring 3.
-- Shell commands: `help`, `ls`, `cd`, `pwd`, `basic`, `zxfm`, `run`, `clear`,
-  `mem`, and `uptime`.
-- FAT16 boot disk and a second `/VDISK` volume. The QEMU launcher creates
-  `/VDISK` from the host `vdisk/` folder on each run; it is read-only to the
+  isolated user applications running at ring 3, and a 100 Hz round-robin
+  scheduler for up to four concurrent processes.
+- Shell commands: `help`, `ls`, `cat`, `df`, `cd`, `pwd`, `mkdir`, `rm`, `cp`,
+  `mv`, `basic`, `zxfm`, `sshd`, `run`, `clear`, `mem`, `uptime`, and `hostname`.
+- FAT16 boot disk and a second `/MNT/VDISK` volume. The QEMU launcher creates
+  `/MNT/VDISK` from the host `vdisk/` folder on each run; it is read-only to the
   guest, and guest changes do not persist.
 - ZX Fusion BASIC with program editing, loops, branches, subroutines, arrays,
   string operations, graphics commands, `LOAD`/`SAVE`, `RND`, `INKEY$`, and
@@ -27,9 +47,16 @@ ZX Spectrum emulator and does not run Z80 binaries.
 - `ZXFM`, a two-panel file manager with navigation, BASIC open/view/edit,
   copy, move, directory creation, marking, and delete operations.
 - Native graphics API and PC-speaker tones generated through PIT channel 2.
+- Intel E1000 Ethernet driver for QEMU, static QEMU user-mode IPv4, ARP, and
+  ICMP `ping` diagnostics, plus loopback-forwarded read-only UDP/TCP status
+  queries and a TCP socket API for up to four concurrent clients. General-purpose
+  networking and DHCP are not implemented yet. `sshd` currently launches a
+  temporary TCP command-service placeholder; it does not speak SSH yet.
+- Native process calls: `zx_spawn`, `zx_yield`, and `zx_sleep`; each process
+  has an independent address space and stack.
 
-See [BASIC compatibility](docs/BASIC_COMPATIBILITY.md), [SDK](docs/SDK.md),
-and [ZXFM guide](docs/ZXFM.md) for details and current limitations.
+See [filesystem layout](docs/FILESYSTEM.md), [architecture direction](docs/ARCHITECTURE.md), [BASIC compatibility](docs/BASIC_COMPATIBILITY.md),
+[SDK](docs/SDK.md), and [ZXFM guide](docs/ZXFM.md) for details and current limitations.
 
 ## Build and run / Сборка и запуск
 
@@ -49,7 +76,7 @@ make image
 The build creates `build/ZXFusion.img`; the launcher uses KVM when available
 and otherwise falls back to QEMU's software emulation. The generated disk image
 is disposable build output; keep personal files outside it. The launcher
-attaches the host `vdisk/` directory as a fresh FAT16 `/VDISK` snapshot on each
+attaches the host `vdisk/` directory as a fresh FAT16 `/MNT/VDISK` snapshot on each
 start. Add BASIC examples or other files to `vdisk/` and restart QEMU to refresh
 that snapshot.
 
@@ -63,10 +90,27 @@ startup debugging, set `DEBUG=1`.
 At the `ZX>` prompt:
 
 ```text
-cd /VDISK
+cd /MNT/VDISK
 ls
+cat README.TXT
+df
+df /MNT/VDISK
 basic
 ```
+
+File operations are available from the shell:
+
+```text
+mkdir TEST
+cp /MNT/VDISK/README.TXT /HOME/README.TXT
+mv OLD.TXT NEW.TXT
+rm OLD.TXT
+```
+
+`rm` deletes files or empty directories only. The VDisk snapshot is read-only;
+copying from it to the boot disk is supported, while moving or deleting files
+there is not. Copy and move destinations must be new filenames, not existing
+directories. Copies support empty files and files up to 32 KiB.
 
 In BASIC, load and run a sample:
 
@@ -75,14 +119,39 @@ LOAD "BEEPS.BAS"
 RUN
 ```
 
-Other useful samples include `DEMO.BAS`, `GESS.BAS`, `GRAPHICS.BAS`,
-`RNDTEST.BAS`, `STOPCONT.BAS`, and `BRKTEST.BAS`. `BEEPS.BAS` plays an
-ascending and descending scale through the PC speaker.
+The focused language checks are grouped by topic: `FLOWTEST.BAS` covers
+branches, loops, and subroutines; `ARRTEST.BAS` covers numeric arrays and
+map-string building; `STRTEST.BAS` covers strings and string arrays;
+`MATH.BAS` covers arithmetic, `DEF FN`, and `RND`; `GFXTEST.BAS` covers
+`TAB`, text attributes, and user-defined glyphs; `KEYTEST.BAS` checks
+`INKEY$`, key codes, Shift, and Caps Lock. `MATH.BAS` covers arithmetic,
+negative integer powers, `PI`, trigonometric/inverse-trigonometric functions,
+`EXP`, `LN`, `DEF FN`, and `RND`. `BEEPS.BAS` covers sound and `PAUSE`.
+`STOPCONT.BAS` and `BRKTEST.BAS` remain separate because they need
+interactive stop/continue and break actions. `DEMO.BAS`, `GESS.BAS`,
+`GRAPHICS.BAS`, and the golf course utilities remain standalone examples.
 
 Run `zxfm` from the shell to open the file manager. Use Tab to switch panels,
 the arrow keys to navigate, Enter to open, F3 to view, F4 to edit a BASIC
 program, F5 to copy, F6 to move, F7 to create a directory, and F8 to delete.
-The guest's `/VDISK` remains read-only.
+After a BASIC program opened from ZXFM exits with `EXIT`, ZXFM resumes with its
+panel paths and selection restored. The guest's `/MNT/VDISK` remains read-only.
+F9 shows the selected file's type and size.
+
+Run `RUN /USR/BIN/PROCS.ELF` to see process creation and timer scheduling:
+the demo starts `HELLO.ELF` as a child, then sleeps and resumes several times.
+
+Run `net` to show the emulated adapter's MAC address, or `ping 10.0.2.2` to
+check the QEMU user-mode network. While the VM is running, `python3
+scripts/net-status.py` reads its text status over TCP (`--udp` selects UDP). See
+[Networking](docs/NETWORKING.md) for the current network scope and SSH roadmap.
+Run `sshd` from any current directory to start the temporary service at
+`/USR/BIN/SSHD.ELF` on guest port 2322. It displays each client's text request
+in the guest terminal and supports `HELP`, `PING`, `STATUS`, `ECHO text`, and
+`QUIT`. This placeholder is not an SSH protocol daemon. Connect from the host
+with `nc 127.0.0.1 2322` while QEMU is running.
+
+See [CHANGELOG.md](CHANGELOG.md) for the major development milestones.
 
 ## Repository layout
 
@@ -90,7 +159,8 @@ The guest's `/VDISK` remains read-only.
 - `src/kernel/` — kernel, memory, interrupts, storage, and device code
 - `src/user/` — native applications, BASIC, and SDK
 - `src/abi/` — syscall and key-code definitions
-- `vdisk/` — BASIC samples and files copied to the guest `/VDISK`
+- guest root filesystem — `/BOOT`, `/USR/BIN`, `/ETC`, `/HOME`, `/MNT`, `/TMP`, and `/VAR`
+- `vdisk/` — BASIC samples and files copied to the guest `/MNT/VDISK`
 - `docs/` — compatibility, API, and application documentation
 - `tests/fixtures/` — small filesystem-manager fixtures
 - `scripts/` — image creation and QEMU launch scripts
@@ -101,14 +171,18 @@ work can be reviewed and built without that listing.
 
 ## Project status / Статус проекта
 
-ZX Fusion is a single-application system without a scheduler or networking.
-The compatibility layer for Spectrum 48K/128K and Z80 software is future work.
-Storage is FAT16; `/VDISK` is currently read-only and recreated from the host
+ZX Fusion supports up to four scheduled user processes and a basic QEMU E1000
+network path with an early TCP API for up to four clients; general-purpose TCP/IP and
+SSH remain future work.
+Full Spectrum 48K/128K behavior and Z80 binary compatibility are future work.
+Storage is FAT16; `/MNT/VDISK` is currently read-only and recreated from the host
 folder for each QEMU launch.
 
-ZX Fusion пока запускает одно приложение за раз, без планировщика и сети.
-Совместимость со Spectrum 48K/128K и Z80-программами — дальнейшая работа.
-Файловая система — FAT16; `/VDISK` доступен только для чтения и заново
+ZX Fusion запускает до четырёх пользовательских процессов по планировщику и
+имеет базовый сетевой путь E1000 для QEMU и ранний TCP API до четырёх клиентов;
+TCP/IP общего назначения и SSH остаются дальнейшей работой.
+Полная совместимость со Spectrum 48K/128K и запуск Z80-программ — дальнейшая работа.
+Файловая система — FAT16; `/MNT/VDISK` доступен только для чтения и заново
 формируется из каталога хоста при каждом запуске QEMU.
 
 ## License

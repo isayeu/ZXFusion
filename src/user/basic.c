@@ -12,6 +12,11 @@
 #define BASIC_MAX_STATEMENTS 1024
 #define BASIC_STRING_LENGTH 512
 #define BASIC_FIXED_ONE 65536LL
+#define BASIC_PI 205887LL
+#define BASIC_HALF_PI 102944LL
+#define BASIC_TWO_PI 411775LL
+#define BASIC_QUARTER_PI 51472LL
+#define BASIC_LN_TWO 45426LL
 #define BASIC_UDG_BASE 65368
 #define BASIC_UDG_BYTES 168
 #define BASIC_ARRAY_FILE_SIZE 16384
@@ -85,9 +90,14 @@ static unsigned char string_array_set[BASIC_VARIABLES];
 static char variable_names[BASIC_VARIABLES][16];
 static unsigned int variable_name_count = 26;
 static int graphics_enabled;
+static int console_positioned_output;
 static int graphics_ink = 7, graphics_paper;
+static int graphics_bright, graphics_inverse;
 static int graphics_x, graphics_y;
 static int graphics_over, graphics_flash;
+static unsigned int print_row, print_column;
+static unsigned int print_rows = 24;
+static int print_screen_ready;
 static unsigned int continuation_pc, continuation_steps;
 static basic_loop continuation_loops[BASIC_LOOP_DEPTH];
 static unsigned int continuation_loop_depth;
@@ -103,6 +113,29 @@ static unsigned char basic_function_saved_masks[BASIC_FUNCTION_DEPTH][BASIC_VARI
 static unsigned int basic_random_state = 1;
 static unsigned char basic_udg[BASIC_UDG_BYTES];
 static unsigned char array_file_buffer[BASIC_ARRAY_FILE_SIZE];
+
+static int set_graphics_colors(void);
+static int set_graphics_style(void);
+
+static int print_clear_screen(void) {
+    int error;
+    if (graphics_enabled) {
+        if (set_graphics_colors() != BASIC_OK || set_graphics_style() != BASIC_OK ||
+            zx_gfx_clear() < 0) error = BASIC_GRAPHICS_RANGE;
+        else error = BASIC_OK;
+    }
+    else
+        error = zx_console_clear() < 0 ? BASIC_GRAPHICS_RANGE : BASIC_OK;
+    if (error == BASIC_OK) {
+        print_rows = graphics_enabled ? 24u : (unsigned int)zx_console_rows();
+        if (print_rows == 0 || print_rows > 24) print_rows = 24;
+        print_row = print_column = 0;
+        print_screen_ready = 1;
+        console_positioned_output = !graphics_enabled;
+        graphics_x = graphics_y = 0;
+    }
+    return error;
+}
 
 static int variable_index(const char **cursor) {
     const char *start = *cursor;
@@ -190,6 +223,188 @@ static int fixed_divide(long long left, long long right, long long *result) {
     return BASIC_OK;
 }
 
+static int equal_text(const char *left, const char *right);
+
+static int fixed_sqrt(long long value, long long *result) {
+    if (value < 0) return BASIC_ILLEGAL_ARGUMENT;
+    if (value == 0) { *result = 0; return BASIC_OK; }
+    long long root = value > BASIC_FIXED_ONE ? value : BASIC_FIXED_ONE;
+    for (unsigned int i = 0; i < 64; ++i) {
+        long long quotient;
+        int error = fixed_divide(value, root, &quotient);
+        if (error != BASIC_OK) return error;
+        long long next = root / 2 + quotient / 2 + ((root & 1) && (quotient & 1));
+        if (next >= root) break;
+        root = next;
+    }
+    *result = root;
+    return BASIC_OK;
+}
+
+static int fixed_sin_cos(long long angle, long long *sine, long long *cosine) {
+    angle %= BASIC_TWO_PI;
+    if (angle > BASIC_PI) angle -= BASIC_TWO_PI;
+    if (angle < -BASIC_PI) angle += BASIC_TWO_PI;
+    long long square;
+    int error = fixed_multiply(angle, angle, &square);
+    if (error != BASIC_OK) return error;
+    long long sin_term = angle, sin_sum = angle;
+    long long cos_term = BASIC_FIXED_ONE, cos_sum = BASIC_FIXED_ONE;
+    for (long long n = 1; n <= 10; ++n) {
+        long long term;
+        error = fixed_multiply(sin_term, square, &term);
+        if (error != BASIC_OK) return error;
+        sin_term = -term / ((2 * n) * (2 * n + 1));
+        sin_sum += sin_term;
+
+        error = fixed_multiply(cos_term, square, &term);
+        if (error != BASIC_OK) return error;
+        cos_term = -term / ((2 * n - 1) * (2 * n));
+        cos_sum += cos_term;
+    }
+    *sine = sin_sum;
+    *cosine = cos_sum;
+    return BASIC_OK;
+}
+
+static int fixed_atan_small(long long value, long long *result) {
+    long long square, power = value, sum = value;
+    int error = fixed_multiply(value, value, &square);
+    if (error != BASIC_OK) return error;
+    for (long long n = 1; n <= 14; ++n) {
+        error = fixed_multiply(power, square, &power);
+        if (error != BASIC_OK) return error;
+        long long term = power / (2 * n + 1);
+        sum += (n & 1) ? -term : term;
+    }
+    *result = sum;
+    return BASIC_OK;
+}
+
+static int fixed_atan(long long value, long long *result) {
+    int negative = value < 0;
+    if (negative) value = -value;
+    long long angle;
+    int error;
+    if (value > BASIC_FIXED_ONE) {
+        long long reciprocal;
+        error = fixed_divide(BASIC_FIXED_ONE, value, &reciprocal);
+        if (error != BASIC_OK) return error;
+        error = fixed_atan_small(reciprocal, &angle);
+        if (error != BASIC_OK) return error;
+        angle = BASIC_HALF_PI - angle;
+    } else if (value > 27146) { /* tan(pi/8): accelerate the alternating series. */
+        long long numerator = value - BASIC_FIXED_ONE;
+        long long denominator = value + BASIC_FIXED_ONE;
+        long long reduced;
+        error = fixed_divide(numerator, denominator, &reduced);
+        if (error != BASIC_OK) return error;
+        error = fixed_atan_small(reduced, &angle);
+        if (error != BASIC_OK) return error;
+        angle += BASIC_QUARTER_PI;
+    } else {
+        error = fixed_atan_small(value, &angle);
+        if (error != BASIC_OK) return error;
+    }
+    *result = negative ? -angle : angle;
+    return BASIC_OK;
+}
+
+static int fixed_exp(long long value, long long *result) {
+    unsigned int halvings = 0;
+    while (value > BASIC_FIXED_ONE / 2 || value < -BASIC_FIXED_ONE / 2) {
+        value /= 2;
+        if (++halvings > 64) return BASIC_INTEGER_OVERFLOW;
+    }
+    long long term = BASIC_FIXED_ONE, sum = BASIC_FIXED_ONE;
+    for (long long n = 1; n <= 24; ++n) {
+        int error = fixed_multiply(term, value, &term);
+        if (error != BASIC_OK) return error;
+        term /= n;
+        if (__builtin_add_overflow(sum, term, &sum)) return BASIC_INTEGER_OVERFLOW;
+    }
+    while (halvings--) {
+        int error = fixed_multiply(sum, sum, &sum);
+        if (error != BASIC_OK) return error;
+    }
+    *result = sum;
+    return BASIC_OK;
+}
+
+static int fixed_ln(long long value, long long *result) {
+    if (value <= 0) return BASIC_ILLEGAL_ARGUMENT;
+    int exponent = 0;
+    while (value >= 2 * BASIC_FIXED_ONE) {
+        value /= 2;
+        ++exponent;
+    }
+    while (value < BASIC_FIXED_ONE) {
+        value *= 2;
+        --exponent;
+    }
+    long long numerator = value - BASIC_FIXED_ONE;
+    long long denominator = value + BASIC_FIXED_ONE;
+    long long z, square, power, sum;
+    int error = fixed_divide(numerator, denominator, &z);
+    if (error != BASIC_OK) return error;
+    error = fixed_multiply(z, z, &square);
+    if (error != BASIC_OK) return error;
+    power = z;
+    sum = z;
+    for (long long n = 1; n <= 12; ++n) {
+        error = fixed_multiply(power, square, &power);
+        if (error != BASIC_OK) return error;
+        sum += power / (2 * n + 1);
+    }
+    long long mantissa_log = 2 * sum;
+    long long exponent_log = (long long)exponent * BASIC_LN_TWO;
+    if (__builtin_add_overflow(mantissa_log, exponent_log, result))
+        return BASIC_INTEGER_OVERFLOW;
+    return BASIC_OK;
+}
+
+static int fixed_math_function(const char *function, long long value,
+                               long long *result) {
+    if (equal_text(function, "SIN") || equal_text(function, "COS") ||
+        equal_text(function, "TAN")) {
+        long long sine, cosine;
+        int error = fixed_sin_cos(value, &sine, &cosine);
+        if (error != BASIC_OK) return error;
+        if (equal_text(function, "SIN")) *result = sine;
+        else if (equal_text(function, "COS")) *result = cosine;
+        else {
+            if (cosine >= -4 && cosine <= 4) return BASIC_DIVISION_BY_ZERO;
+            return fixed_divide(sine, cosine, result);
+        }
+        return BASIC_OK;
+    }
+    if (equal_text(function, "ATN")) return fixed_atan(value, result);
+    if (equal_text(function, "ASN") || equal_text(function, "ACS")) {
+        if (value < -BASIC_FIXED_ONE || value > BASIC_FIXED_ONE)
+            return BASIC_ILLEGAL_ARGUMENT;
+        long long square, remainder, root, angle;
+        int error = fixed_multiply(value, value, &square);
+        if (error != BASIC_OK) return error;
+        remainder = BASIC_FIXED_ONE - square;
+        if (remainder == 0) angle = value < 0 ? -BASIC_HALF_PI : BASIC_HALF_PI;
+        else {
+            error = fixed_math_function("SQR", remainder, &root);
+            if (error != BASIC_OK) return error;
+            long long ratio;
+            error = fixed_divide(value, root, &ratio);
+            if (error != BASIC_OK) return error;
+            error = fixed_atan(ratio, &angle);
+            if (error != BASIC_OK) return error;
+        }
+        *result = equal_text(function, "ASN") ? angle : BASIC_HALF_PI - angle;
+        return BASIC_OK;
+    }
+    if (equal_text(function, "EXP")) return fixed_exp(value, result);
+    if (equal_text(function, "LN")) return fixed_ln(value, result);
+    if (equal_text(function, "SQR")) return fixed_sqrt(value, result);
+    return BASIC_SYNTAX_ERROR;
+}
+
 static void basic_random_seed(unsigned long long seed) {
     basic_random_state = (unsigned int)(seed & 0xffffu);
 }
@@ -262,6 +477,8 @@ static int ensure_graphics(void) {
     if (graphics_enabled) return BASIC_OK;
     if (zx_gfx_mode(1) < 0) return BASIC_GRAPHICS_RANGE;
     graphics_enabled = 1;
+    print_rows = 24;
+    console_positioned_output = 0;
     graphics_x = graphics_y = 0;
     if (zx_gfx_colors(graphics_ink, graphics_paper) < 0 || zx_gfx_clear() < 0)
         return BASIC_GRAPHICS_RANGE;
@@ -271,6 +488,12 @@ static int ensure_graphics(void) {
 static int set_graphics_colors(void) {
     if (!graphics_enabled) return BASIC_OK;
     return zx_gfx_colors(graphics_ink, graphics_paper) < 0
+        ? BASIC_GRAPHICS_RANGE : BASIC_OK;
+}
+
+static int set_graphics_style(void) {
+    if (!graphics_enabled) return BASIC_OK;
+    return zx_gfx_style(graphics_bright, graphics_inverse) < 0
         ? BASIC_GRAPHICS_RANGE : BASIC_OK;
 }
 
@@ -318,16 +541,7 @@ static int execute_graphics_statement(const char *text, int *matched) {
     const char *argument;
     *matched = 1;
     if (equal_text(text, "CLS")) {
-        /* CLS is also a normal text-console command. Do not change video
-         * modes just because a text-only BASIC program clears its screen. */
-        if (!graphics_enabled) {
-            if (zx_console_clear() < 0) return BASIC_GRAPHICS_RANGE;
-            return BASIC_OK;
-        }
-        if (set_graphics_colors() != BASIC_OK || zx_gfx_clear() < 0)
-            return BASIC_GRAPHICS_RANGE;
-        graphics_x = graphics_y = 0;
-        return BASIC_OK;
+        return print_clear_screen();
     }
     argument = command_argument(text, "INK");
     if (argument != 0) {
@@ -348,6 +562,26 @@ static int execute_graphics_statement(const char *text, int *matched) {
         if (value < 0 || value > 15) return BASIC_GRAPHICS_RANGE;
         graphics_paper = (int)value;
         return set_graphics_colors();
+    }
+    argument = command_argument(text, "BRIGHT");
+    if (argument != 0) {
+        long long value;
+        int error = evaluate_expression(argument, &value);
+        if (error != BASIC_OK) return error;
+        value = fixed_round(value);
+        if (value < 0 || value > 1) return BASIC_GRAPHICS_RANGE;
+        graphics_bright = (int)value;
+        return set_graphics_style();
+    }
+    argument = command_argument(text, "INVERSE");
+    if (argument != 0) {
+        long long value;
+        int error = evaluate_expression(argument, &value);
+        if (error != BASIC_OK) return error;
+        value = fixed_round(value);
+        if (value < 0 || value > 1) return BASIC_GRAPHICS_RANGE;
+        graphics_inverse = (int)value;
+        return set_graphics_style();
     }
     argument = command_argument(text, "BORDER");
     if (argument != 0) {
@@ -541,7 +775,8 @@ static int parse_string_primary(const char **text, char *result, unsigned int ca
         int error = parse_expression_prefix(&cursor, &value);
         if (error != BASIC_OK) return error;
         value = fixed_round(value);
-        if (*cursor++ != ')' || value < 32 || value > 126) return BASIC_SYNTAX_ERROR;
+        /* PRINT needs CHR$ control bytes (6, 8, 12-23), not only glyphs. */
+        if (*cursor++ != ')' || value < 1 || value > 255) return BASIC_SYNTAX_ERROR;
         if (capacity < 2) return BASIC_SYNTAX_ERROR;
         result[length++] = (char)value;
     } else if (cursor[0] == 'S' && cursor[1] == 'T' && cursor[2] == 'R' &&
@@ -634,9 +869,9 @@ static int parse_numeric_array_index(const char **text, unsigned int variable,
         if (error != BASIC_OK) return error;
         subscript = fixed_round(subscript);
         unsigned int extent = numeric_array_extents[variable][dimension];
-        if (subscript < 1 || (unsigned long long)subscript > extent)
+        if (subscript < 0 || (unsigned long long)subscript >= extent)
             return BASIC_SUBSCRIPT_ERROR;
-        offset = offset * extent + (unsigned int)(subscript - 1);
+        offset = offset * extent + (unsigned int)subscript;
         while (*cursor == ' ') ++cursor;
         char expected = dimension + 1 == numeric_array_counts[variable] ? ')' : ',';
         if (*cursor++ != expected) return BASIC_SYNTAX_ERROR;
@@ -668,9 +903,9 @@ static int parse_string_array_reference(const char **text, unsigned int variable
         if (error != BASIC_OK) return error;
         subscript = fixed_round(subscript);
         unsigned int extent = string_array_extents[variable][dimension];
-        if (subscript < 1 || (unsigned long long)subscript > extent)
+        if (subscript < 0 || (unsigned long long)subscript >= extent)
             return BASIC_SUBSCRIPT_ERROR;
-        row = row * extent + (unsigned int)(subscript - 1);
+        row = row * extent + (unsigned int)subscript;
         while (*cursor == ' ') ++cursor;
         if (dimension + 2 == dimensions && *cursor == ')') {
             ++cursor;
@@ -832,6 +1067,13 @@ static long long parse_primary(expression_parser *parser) {
         else ++parser->cursor;
         return value;
     }
+    if (parser->cursor[0] == 'P' && parser->cursor[1] == 'I' &&
+        !((parser->cursor[2] >= 'A' && parser->cursor[2] <= 'Z') ||
+          (parser->cursor[2] >= '0' && parser->cursor[2] <= '9') ||
+          parser->cursor[2] == '$')) {
+        parser->cursor += 2;
+        return BASIC_PI;
+    }
     if (parser->cursor[0] == 'P' && parser->cursor[1] == 'O' &&
         parser->cursor[2] == 'I' && parser->cursor[3] == 'N' &&
         parser->cursor[4] == 'T' && parser->cursor[5] == '(') {
@@ -898,7 +1140,8 @@ static long long parse_primary(expression_parser *parser) {
     const char *function = 0;
     unsigned int prefix_length = 0;
     static const char *const function_names[] = {
-        "LEN", "CODE", "VAL", "ABS", "INT", "SGN", "SQR"
+        "LEN", "CODE", "VAL", "ABS", "INT", "SGN", "SQR",
+        "SIN", "COS", "TAN", "ASN", "ACS", "ATN", "EXP", "LN"
     };
     for (unsigned int i = 0; i < sizeof(function_names) / sizeof(function_names[0]); ++i) {
         const char *name = function_names[i];
@@ -916,7 +1159,12 @@ static long long parse_primary(expression_parser *parser) {
     }
     if (function != 0) {
         parser->cursor += prefix_length;
-        if (function[0] == 'A' || function[0] == 'I' || function[0] == 'S') {
+        if (equal_text(function, "ABS") || equal_text(function, "INT") ||
+            equal_text(function, "SGN") || equal_text(function, "SQR") ||
+            equal_text(function, "SIN") || equal_text(function, "COS") ||
+            equal_text(function, "TAN") || equal_text(function, "ASN") ||
+            equal_text(function, "ACS") || equal_text(function, "ATN") ||
+            equal_text(function, "EXP") || equal_text(function, "LN")) {
             long long value = parse_sum(parser);
             skip_spaces(parser);
             if (parser->error) return 0;
@@ -925,39 +1173,23 @@ static long long parse_primary(expression_parser *parser) {
                 return 0;
             }
             ++parser->cursor;
-            if (function[0] == 'A') {
+            if (equal_text(function, "ABS")) {
                 if (value == (-9223372036854775807LL - 1)) {
                     parser->error = BASIC_INTEGER_OVERFLOW;
                     return 0;
                 }
                 return value < 0 ? -value : value;
             }
-            if (function[0] == 'I') {
+            if (equal_text(function, "INT")) {
                 long long integer = value / BASIC_FIXED_ONE;
                 if (value < 0 && value % BASIC_FIXED_ONE) --integer;
                 return integer * BASIC_FIXED_ONE;
             }
-            if (function[1] == 'G')
+            if (equal_text(function, "SGN"))
                 return value < 0 ? -BASIC_FIXED_ONE : value > 0 ? BASIC_FIXED_ONE : 0;
-            if (value < 0) {
-                parser->error = BASIC_ILLEGAL_ARGUMENT;
-                return 0;
-            }
-            unsigned long long target = (unsigned long long)value;
-            unsigned long long low = 0, high = 3037000500ULL;
-            while (low < high) {
-                unsigned long long mid = low + (high - low + 1) / 2;
-                if (mid <= target / BASIC_FIXED_ONE / mid) low = mid;
-                else high = mid - 1;
-            }
-            if (low == 0) low = 1;
-            long long root = (long long)low * BASIC_FIXED_ONE;
-            for (unsigned int i = 0; i < 8; ++i) {
-                long long quotient;
-                if (fixed_divide(value, root, &quotient) != BASIC_OK) break;
-                root = (root + quotient) / 2;
-            }
-            return root;
+            int error = fixed_math_function(function, value, &value);
+            if (error != BASIC_OK) parser->error = error;
+            return value;
         }
         char text[BASIC_STRING_LENGTH];
         int error = parse_string_prefix(&parser->cursor, text, sizeof(text));
@@ -1081,11 +1313,8 @@ static long long parse_power(expression_parser *parser) {
         return 0;
     }
     long long exponent = exponent_value / BASIC_FIXED_ONE;
-    if (exponent < 0) {
-        parser->error = BASIC_ILLEGAL_ARGUMENT;
-        return 0;
-    }
-    unsigned long long remaining = (unsigned long long)exponent;
+    int reciprocal = exponent < 0;
+    unsigned long long remaining = (unsigned long long)(reciprocal ? -exponent : exponent);
     long long result = BASIC_FIXED_ONE;
     while (remaining) {
         if (remaining & 1u) {
@@ -1105,6 +1334,14 @@ static long long parse_power(expression_parser *parser) {
             }
             base = square;
         }
+    }
+    if (reciprocal) {
+        long long inverse;
+        if (fixed_divide(BASIC_FIXED_ONE, result, &inverse) != BASIC_OK) {
+            parser->error = result == 0 ? BASIC_DIVISION_BY_ZERO : BASIC_INTEGER_OVERFLOW;
+            return 0;
+        }
+        result = inverse;
     }
     return result;
 }
@@ -1484,19 +1721,17 @@ static int execute_dim(const char *argument) {
     while (*argument == ' ') ++argument;
     if (*argument++ != '(') return BASIC_SYNTAX_ERROR;
     unsigned int count = 0, elements = 1;
+    unsigned int requested[BASIC_ARRAY_DIMENSIONS];
     unsigned short extents[BASIC_ARRAY_DIMENSIONS];
     for (;;) {
         if (count == BASIC_ARRAY_DIMENSIONS) return BASIC_SYNTAX_ERROR;
-        long long maximum;
-        int error = parse_expression_prefix(&argument, &maximum);
+        long long dimension_size;
+        int error = parse_expression_prefix(&argument, &dimension_size);
         if (error != BASIC_OK) return error;
-        maximum = fixed_round(maximum);
-        if (maximum < 1 || (unsigned long long)maximum > BASIC_ARRAY_ELEMENTS)
+        dimension_size = fixed_round(dimension_size);
+        if (dimension_size < 0 || (unsigned long long)dimension_size > BASIC_ARRAY_ELEMENTS)
             return BASIC_SUBSCRIPT_ERROR;
-        unsigned int extent = (unsigned int)maximum;
-        if (elements > BASIC_ARRAY_ELEMENTS / extent) return BASIC_SUBSCRIPT_ERROR;
-        elements *= extent;
-        extents[count++] = (unsigned short)extent;
+        requested[count++] = (unsigned int)dimension_size;
         while (*argument == ' ') ++argument;
         if (*argument == ')') {
             ++argument;
@@ -1507,7 +1742,25 @@ static int execute_dim(const char *argument) {
     while (*argument == ' ') ++argument;
     if (*argument != '\0') return BASIC_SYNTAX_ERROR;
     if (string_type) {
-        if (extents[count - 1] > 63) return BASIC_SUBSCRIPT_ERROR;
+        if (count == 1) {
+            if (requested[0] == 0 || requested[0] > 63) return BASIC_SUBSCRIPT_ERROR;
+            extents[0] = (unsigned short)requested[0];
+            elements = requested[0];
+        } else {
+            elements = 1;
+            for (unsigned int i = 0; i + 1 < count; ++i) {
+                unsigned int extent = requested[i] + 1;
+                if (elements > BASIC_ARRAY_ELEMENTS / extent)
+                    return BASIC_SUBSCRIPT_ERROR;
+                elements *= extent;
+                extents[i] = (unsigned short)extent;
+            }
+            unsigned int width = requested[count - 1];
+            if (width == 0 || width > 63 || elements > BASIC_ARRAY_ELEMENTS / width)
+                return BASIC_SUBSCRIPT_ERROR;
+            extents[count - 1] = (unsigned short)width;
+            elements *= width;
+        }
         for (unsigned int i = 0; i < BASIC_ARRAY_DIMENSIONS; ++i)
             string_array_extents[variable][i] = i < count ? extents[i] : 0;
         string_array_counts[variable] = (unsigned short)count;
@@ -1515,6 +1768,13 @@ static int execute_dim(const char *argument) {
         string_array_set[variable] = 1;
         string_variable_set[variable] = 0;
         return BASIC_OK;
+    }
+    elements = 1;
+    for (unsigned int i = 0; i < count; ++i) {
+        unsigned int extent = requested[i] + 1;
+        if (elements > BASIC_ARRAY_ELEMENTS / extent) return BASIC_SUBSCRIPT_ERROR;
+        elements *= extent;
+        extents[i] = (unsigned short)extent;
     }
     for (unsigned int i = 0; i < BASIC_ARRAY_DIMENSIONS; ++i)
         numeric_array_extents[variable][i] = i < count ? extents[i] : 0;
@@ -1596,8 +1856,9 @@ static int execute_let(const char *argument) {
 }
 
 static int format_print_item(const char *item, char *output, unsigned int capacity,
-                             unsigned int *length) {
+                             unsigned int *length, int *numeric) {
     *length = 0;
+    *numeric = 0;
     char value[BASIC_LINE_TEXT];
     if (looks_like_string_expression(item)) {
         int error = evaluate_string(item, value, sizeof(value));
@@ -1608,6 +1869,7 @@ static int format_print_item(const char *item, char *output, unsigned int capaci
         if (error != BASIC_OK) return error;
         *length = format_fixed(value, number);
         value[*length] = '\0';
+        *numeric = 1;
     } else {
         unsigned int begin = 0, end = string_length(item);
         if (item[0] == '"') {
@@ -1619,8 +1881,7 @@ static int format_print_item(const char *item, char *output, unsigned int capaci
         while (source < end) {
             if (item[source] == '\\' && source + 1 < end &&
                 item[source + 1] >= 'a' && item[source + 1] <= 'u') {
-                static const char udg_fallback[] = "0123456789ABCDEFGHIJK";
-                value[*length] = udg_fallback[item[source + 1] - 'a'];
+                value[*length] = (char)(0x80 + item[source + 1] - 'a');
                 ++source;
             } else value[*length] = item[source];
             ++source;
@@ -1634,8 +1895,7 @@ static int format_print_item(const char *item, char *output, unsigned int capaci
     while (value[source] && *length + 1 < capacity) {
         if (value[source] == '\\' && value[source + 1] >= 'a' &&
             value[source + 1] <= 'u') {
-            static const char udg_fallback[] = "0123456789ABCDEFGHIJK";
-            output[(*length)++] = udg_fallback[value[source + 1] - 'a'];
+            output[(*length)++] = (char)(0x80 + value[source + 1] - 'a');
             source += 2;
         } else output[(*length)++] = value[source++];
     }
@@ -1643,15 +1903,186 @@ static int format_print_item(const char *item, char *output, unsigned int capaci
     return BASIC_OK;
 }
 
+typedef struct {
+    int ink, paper, bright, inverse, over, flash;
+} basic_print_style;
+
+static int print_ensure_screen(void) {
+    if (graphics_enabled || print_screen_ready) return BASIC_OK;
+    if (zx_console_clear() < 0) return BASIC_GRAPHICS_RANGE;
+    print_rows = (unsigned int)zx_console_rows();
+    if (print_rows == 0 || print_rows > 24) print_rows = 24;
+    print_screen_ready = console_positioned_output = 1;
+    return BASIC_OK;
+}
+
+static int print_scroll(void) {
+    if (graphics_enabled) {
+        if (zx_gfx_scroll() < 0) return BASIC_GRAPHICS_RANGE;
+    } else {
+        int error = print_ensure_screen();
+        if (error != BASIC_OK || zx_console_scroll() < 0) return BASIC_GRAPHICS_RANGE;
+    }
+    print_row = print_rows - 1;
+    return BASIC_OK;
+}
+
+static int print_newline(void) {
+    print_column = 0;
+    if (++print_row >= print_rows) return print_scroll();
+    return BASIC_OK;
+}
+
+static int print_character(unsigned char character, const basic_print_style *style) {
+    int error = print_ensure_screen();
+    if (error != BASIC_OK) return error;
+    if (graphics_enabled) {
+        if (zx_gfx_colors((unsigned int)style->ink, (unsigned int)style->paper) < 0 ||
+            zx_gfx_style((unsigned int)style->bright, (unsigned int)style->inverse) < 0 ||
+            zx_gfx_text_at(print_column, print_row, (const char *)&character, 1,
+                           (unsigned int)(style->over | (style->flash << 1))) < 0)
+            return BASIC_GRAPHICS_RANGE;
+    } else {
+        unsigned int ink = (unsigned int)style->ink & 7u;
+        unsigned int paper = (unsigned int)style->paper & 7u;
+        if (style->bright) { ink |= 8u; paper |= 8u; }
+        if (style->inverse) { unsigned int swap = ink; ink = paper; paper = swap; }
+        unsigned int attribute = ink | (paper << 4);
+        if (style->over) attribute |= ZX_CONSOLE_PRINT_OVER;
+        if (style->flash) attribute |= ZX_CONSOLE_PRINT_FLASH;
+        if (zx_console_draw_at(print_column, print_row, (const char *)&character,
+                               1, attribute) < 0)
+            return BASIC_GRAPHICS_RANGE;
+    }
+    if (++print_column >= 32) return print_newline();
+    return BASIC_OK;
+}
+
+static int print_backspace(void) {
+    if (print_column != 0) --print_column;
+    else if (print_row != 0) { --print_row; print_column = 31; }
+    return BASIC_OK;
+}
+
+static int print_tab(unsigned int target, const basic_print_style *style) {
+    target &= 31u;
+    if (target < print_column) {
+        int error = print_newline();
+        if (error != BASIC_OK) return error;
+    }
+    while (print_column < target) {
+        int error = print_character(' ', style);
+        if (error != BASIC_OK) return error;
+    }
+    return BASIC_OK;
+}
+
+static int print_comma(const basic_print_style *style) {
+    if (print_column >= 16) {
+        int error = print_newline();
+        if (error != BASIC_OK) return error;
+    }
+    while (print_column < 16) {
+        int error = print_character(' ', style);
+        if (error != BASIC_OK) return error;
+    }
+    return BASIC_OK;
+}
+
+static int print_apply_style(const basic_print_style *style) {
+    graphics_ink = style->ink;
+    graphics_paper = style->paper;
+    graphics_bright = style->bright;
+    graphics_inverse = style->inverse;
+    graphics_over = style->over;
+    graphics_flash = style->flash;
+    if (graphics_enabled && (set_graphics_colors() != BASIC_OK ||
+                             set_graphics_style() != BASIC_OK))
+        return BASIC_GRAPHICS_RANGE;
+    return BASIC_OK;
+}
+
+static int print_contrast_color(int color) {
+    static const unsigned char luminance[8] = {0, 29, 76, 105, 150, 179, 226, 255};
+    return luminance[color & 7] >= 128 ? 0 : 7;
+}
+
+static void print_set_color(basic_print_style *style, int ink, int color) {
+    if (color == 8) return; /* Spectrum transparent attribute: keep current value. */
+    if (color == 9) {
+        if (ink) style->ink = print_contrast_color(style->paper);
+        else style->paper = print_contrast_color(style->ink);
+        return;
+    }
+    if (ink) style->ink = color;
+    else style->paper = color;
+}
+
+static int print_string_bytes(const char *text, unsigned int length,
+                              basic_print_style *style) {
+    for (unsigned int i = 0; i < length; ++i) {
+        unsigned char character = (unsigned char)text[i];
+        int error = BASIC_OK;
+        if (character == 6) error = print_comma(style);
+        else if (character == 8) error = print_backspace();
+        else if (character == 12) error = print_clear_screen();
+        else if (character == 13) error = print_newline();
+        else if (character >= 16 && character <= 21 && i + 1 < length) {
+            int value = (unsigned char)text[++i];
+            if (character == 16 && value <= 15) print_set_color(style, 1, value);
+            else if (character == 17 && value <= 15) print_set_color(style, 0, value);
+            else if (character == 18 && (value == 0 || value == 1 || value == 8))
+                style->flash = value == 8 ? style->flash : value;
+            else if (character == 19 && (value == 0 || value == 1 || value == 8))
+                style->bright = value == 8 ? style->bright : value;
+            else if (character == 20 && (value <= 1 || value == 8)) {
+                if (value != 8) style->inverse = value;
+            } else if (character == 21 && (value <= 1 || value == 8)) {
+                if (value != 8) style->over = value;
+            }
+        } else if (character == 22 && i + 2 < length) {
+            unsigned int row = (unsigned char)text[++i];
+            unsigned int column = (unsigned char)text[++i];
+            if (row >= print_rows || column >= 32) return BASIC_GRAPHICS_RANGE;
+            print_row = row;
+            print_column = column;
+        } else if (character == 23 && i + 2 < length) {
+            unsigned int target = (unsigned char)text[++i];
+            target |= (unsigned int)(unsigned char)text[++i] << 8;
+            error = print_tab(target, style);
+        } else if (character < 32) {
+            /* Undefined Spectrum control bytes have no printable glyph. */
+        } else if (character >= 32) {
+            error = print_character(character, style);
+        }
+        if (error != BASIC_OK) return error;
+    }
+    return BASIC_OK;
+}
+
 static int execute_print(const char *argument) {
-    if (*argument == '\0') return BASIC_OK;
-    char output[BASIC_LINE_TEXT];
-    unsigned int output_length = 0;
+    const char *stream_cursor = argument;
+    while (*stream_cursor == ' ') ++stream_cursor;
+    if (*stream_cursor == '#') {
+        ++stream_cursor;
+        long long stream;
+        int stream_error = parse_expression_prefix(&stream_cursor, &stream);
+        if (stream_error != BASIC_OK) return stream_error;
+        stream = fixed_round(stream);
+        while (*stream_cursor == ' ') ++stream_cursor;
+        if (stream < 0 || stream > 3) return BASIC_ILLEGAL_ARGUMENT;
+        if (*stream_cursor == ';' || *stream_cursor == ',')
+            argument = stream_cursor + 1;
+        else if (*stream_cursor == '\0')
+            argument = stream_cursor;
+        else
+            return BASIC_SYNTAX_ERROR;
+    }
+    basic_print_style style = {graphics_ink, graphics_paper, graphics_bright,
+                               graphics_inverse, graphics_over, graphics_flash};
     const char *part = argument;
-    int first = 1, quoted = 0, depth = 0, positioned = 0;
-    int over = graphics_over, flash = graphics_flash;
-    unsigned int row = 0, column = 0;
-    char previous_separator = 0;
+    int quoted = 0, depth = 0;
+    char final_separator = 0;
     for (const char *cursor = argument;; ++cursor) {
         if (*cursor == '"') quoted = !quoted;
         else if (!quoted && *cursor == '(') ++depth;
@@ -1660,89 +2091,122 @@ static int execute_print(const char *argument) {
         if (*cursor == ',' && !quoted && depth == 0) {
             const char *prefix = part;
             while (*prefix == ' ') ++prefix;
-            if (prefix[0] == 'A' && prefix[1] == 'T' && prefix[2] == ' ') {
+            if ((prefix[0] == 'A' || prefix[0] == 'a') &&
+                (prefix[1] == 'T' || prefix[1] == 't') && prefix[2] == ' ') {
                 at_coordinate_comma = 1;
                 for (const char *scan = prefix + 3; scan < cursor; ++scan)
                     if (*scan == ',') at_coordinate_comma = 0;
             }
         }
-        if (at_coordinate_comma) continue;
-        if (!(((*cursor == ',' || *cursor == ';') && !quoted && depth == 0) ||
-              *cursor == '\0')) continue;
+        int delimiter = !quoted && depth == 0 && !at_coordinate_comma &&
+            (*cursor == ',' || *cursor == ';' || *cursor == '\'');
+        if (!delimiter && *cursor != '\0') continue;
+
         const char *start = part, *end = cursor;
         while (start < end && *start == ' ') ++start;
         while (end > start && end[-1] == ' ') --end;
-        if (start == end) return BASIC_SYNTAX_ERROR;
-        char item[BASIC_LINE_TEXT];
-        unsigned int item_length = (unsigned int)(end - start);
-        if (item_length >= sizeof(item)) return BASIC_SYNTAX_ERROR;
-        for (unsigned int i = 0; i < item_length; ++i) item[i] = start[i];
-        item[item_length] = '\0';
-
-        const char *control = command_argument(item, "AT");
-        if (control != 0) {
-            long long y, x;
-            int error = parse_pair(control, &y, &x);
-            if (error != BASIC_OK) return error;
-            if (y < 0 || y >= 24 || x < 0 || x >= 32) return BASIC_GRAPHICS_RANGE;
-            error = ensure_graphics();
-            if (error != BASIC_OK || set_graphics_colors() != BASIC_OK)
-                return BASIC_GRAPHICS_RANGE;
-            row = (unsigned int)y;
-            column = (unsigned int)x;
-            positioned = 1;
-        } else if ((control = command_argument(item, "PAPER")) != 0 ||
-                   (control = command_argument(item, "INK")) != 0) {
-            long long color;
-            int error = evaluate_expression(control, &color);
-            if (error != BASIC_OK) return error;
-            color = fixed_round(color);
-            if (color < 0 || color > 15) return BASIC_GRAPHICS_RANGE;
-            if (item[0] == 'P') graphics_paper = (int)color;
-            else graphics_ink = (int)color;
-            error = set_graphics_colors();
-            if (error != BASIC_OK) return error;
-        } else if ((control = command_argument(item, "OVER")) != 0) {
-            long long mode;
-            int error = evaluate_expression(control, &mode);
-            if (error != BASIC_OK) return error;
-            mode = fixed_round(mode);
-            if (mode < 0 || mode > 1) return BASIC_SYNTAX_ERROR;
-            over = (int)mode;
-        } else if ((control = command_argument(item, "FLASH")) != 0) {
-            long long mode;
-            int error = evaluate_expression(control, &mode);
-            if (error != BASIC_OK) return error;
-            mode = fixed_round(mode);
-            if (mode < 0 || mode > 1) return BASIC_SYNTAX_ERROR;
-            flash = (int)mode;
-        } else {
-            if (!first && previous_separator == ',' && positioned) {
-                if (column < 32) ++column;
-            } else if (!first && previous_separator == ',' &&
-                       output_length < sizeof(output) - 1) output[output_length++] = ' ';
-            first = 0;
-            char text[BASIC_LINE_TEXT];
-            unsigned int text_length;
-            int error = format_print_item(item, text, sizeof(text), &text_length);
-            if (error != BASIC_OK) return error;
-            if (positioned) {
-                if (text_length != 0 &&
-                    zx_gfx_text_at(column, row, text, text_length,
-                                   (unsigned int)(over | (flash << 1))) < 0)
+        if (start < end) {
+            final_separator = 0;
+            char item[BASIC_LINE_TEXT];
+            unsigned int item_length = (unsigned int)(end - start);
+            if (item_length >= sizeof(item)) return BASIC_SYNTAX_ERROR;
+            for (unsigned int i = 0; i < item_length; ++i) item[i] = start[i];
+            item[item_length] = '\0';
+            const char *control = command_argument(item, "AT");
+            if (control != 0) {
+                long long row, column;
+                int error = parse_pair(control, &row, &column);
+                if (error != BASIC_OK) return error;
+                if (row < 0 || row >= (long long)(graphics_enabled ? 24u : print_rows) ||
+                    column < 0 || column >= 32)
                     return BASIC_GRAPHICS_RANGE;
-                column += text_length;
+                print_row = (unsigned int)row;
+                print_column = (unsigned int)column;
+            } else if ((control = command_argument(item, "TAB")) != 0) {
+                long long target;
+                int error = evaluate_expression(control, &target);
+                if (error != BASIC_OK) return error;
+                target = fixed_round(target);
+                if (target < 0) target = 32 - ((-target) % 32);
+                error = print_tab((unsigned int)target, &style);
+                if (error != BASIC_OK) return error;
+            } else if ((control = command_argument(item, "PAPER")) != 0 ||
+                       (control = command_argument(item, "INK")) != 0) {
+                long long color;
+                int error = evaluate_expression(control, &color);
+                if (error != BASIC_OK) return error;
+                color = fixed_round(color);
+                if (color < 0 || color > 15) return BASIC_GRAPHICS_RANGE;
+                print_set_color(&style, item[0] != 'P' && item[0] != 'p', (int)color);
+                error = print_apply_style(&style);
+                if (error != BASIC_OK) return error;
+            } else if ((control = command_argument(item, "OVER")) != 0 ||
+                       (control = command_argument(item, "FLASH")) != 0 ||
+                       (control = command_argument(item, "BRIGHT")) != 0 ||
+                       (control = command_argument(item, "INVERSE")) != 0) {
+                long long value;
+                int error = evaluate_expression(control, &value);
+                if (error != BASIC_OK) return error;
+                value = fixed_round(value);
+                if (item[0] == 'O' || item[0] == 'o') {
+                    if (value != 0 && value != 1 && value != 8)
+                        return BASIC_SYNTAX_ERROR;
+                    if (value != 8) style.over = (int)value;
+                } else if (item[0] == 'F' || item[0] == 'f') {
+                    if (value != 0 && value != 1 && value != 8) return BASIC_GRAPHICS_RANGE;
+                    if (value != 8) style.flash = (int)value;
+                } else if (item[0] == 'B' || item[0] == 'b') {
+                    if (value != 0 && value != 1 && value != 8) return BASIC_GRAPHICS_RANGE;
+                    if (value != 8) style.bright = (int)value;
+                } else {
+                    if (value != 0 && value != 1 && value != 8)
+                        return BASIC_GRAPHICS_RANGE;
+                    if (value != 8) style.inverse = (int)value;
+                }
+                error = print_apply_style(&style);
+                if (error != BASIC_OK) return error;
             } else {
-                for (unsigned int i = 0; i < text_length &&
-                     output_length < sizeof(output) - 1; ++i)
-                    output[output_length++] = text[i];
+                char text[BASIC_LINE_TEXT];
+                unsigned int text_length;
+                int numeric;
+                int error = format_print_item(item, text, sizeof(text), &text_length,
+                                              &numeric);
+                if (error != BASIC_OK) return error;
+                if (numeric) {
+                    unsigned int padding = text[0] == '-' ? 1u : 2u;
+                    if (text_length + padding + 1u > sizeof(text))
+                        return BASIC_SYNTAX_ERROR;
+                    if (text[0] != '-') {
+                        for (unsigned int i = text_length; i > 0; --i)
+                            text[i] = text[i - 1];
+                        text[0] = ' ';
+                        ++text_length;
+                    }
+                    text[text_length++] = ' ';
+                    text[text_length] = '\0';
+                }
+                error = print_string_bytes(text, text_length, &style);
+                if (error != BASIC_OK) return error;
             }
         }
+
         if (*cursor == '\0') break;
-        previous_separator = *cursor;
+        if (delimiter && !at_coordinate_comma) {
+            if (*cursor == ',') {
+                int error = print_comma(&style);
+                if (error != BASIC_OK) return error;
+            } else if (*cursor == '\'') {
+                int error = print_newline();
+                if (error != BASIC_OK) return error;
+            }
+            final_separator = *cursor;
+        }
         part = cursor + 1;
     }
-    if (output_length != 0) zx_write(output, output_length);
+    int style_error = print_apply_style(&style);
+    if (style_error != BASIC_OK) return style_error;
+    if (final_separator != ';' && final_separator != ',' && final_separator != '\'')
+        return print_newline();
     return BASIC_OK;
 }
 
@@ -1990,7 +2454,11 @@ static int execute_poke(const char *argument) {
     if (address < BASIC_UDG_BASE ||
         address >= BASIC_UDG_BASE + BASIC_UDG_BYTES || value < 0 || value > 255)
         return BASIC_ILLEGAL_ARGUMENT;
-    basic_udg[(unsigned int)address - BASIC_UDG_BASE] = (unsigned char)value;
+    unsigned int offset = (unsigned int)address - BASIC_UDG_BASE;
+    basic_udg[offset] = (unsigned char)value;
+    unsigned int glyph = offset / 8;
+    if (zx_gfx_set_udg(glyph, basic_udg + glyph * 8) < 0)
+        return BASIC_GRAPHICS_RANGE;
     return BASIC_OK;
 }
 
@@ -2036,6 +2504,7 @@ static int execute_def_fn(const char *argument) {
 }
 
 static int execute_array_file(const char *argument, int save);
+static int execute_erase(const char *argument);
 
 static int execute_statement(const char *text, int *jump, unsigned int *target) {
     *jump = 0;
@@ -2051,6 +2520,8 @@ static int execute_statement(const char *text, int *jump, unsigned int *target) 
     argument = command_argument(text, "DIM");
     if (argument != 0) return execute_dim(argument);
     argument = command_argument(text, "PRINT");
+    if (argument != 0) return execute_print(argument);
+    argument = command_argument(text, "LPRINT");
     if (argument != 0) return execute_print(argument);
     argument = command_argument(text, "INPUT");
     if (argument != 0) return execute_input(argument);
@@ -2070,6 +2541,8 @@ static int execute_statement(const char *text, int *jump, unsigned int *target) 
     if (argument != 0) return execute_array_file(argument, 1);
     argument = command_argument(text, "VERIFY");
     if (argument != 0) return execute_array_file(argument, 2);
+    argument = command_argument(text, "ERASE");
+    if (argument != 0) return execute_erase(argument);
     argument = command_argument(text, "RANDOMIZE");
     if (argument != 0) {
         long long seed = 0;
@@ -2337,7 +2810,7 @@ static int parse_array_file_target(const char *argument, char path[64],
     if (*cursor != '\0') return BASIC_SYNTAX_ERROR;
     *variable = (unsigned int)parsed;
 
-    /* BASIC DATA arrays live on the writable system disk under /APPS. */
+    /* BASIC DATA arrays live in the user's writable /HOME directory. */
     unsigned int out = 0;
     if (name[0] == '/') {
         for (unsigned int i = 0; name[i]; ++i) {
@@ -2345,7 +2818,7 @@ static int parse_array_file_target(const char *argument, char path[64],
             path[out++] = name[i];
         }
     } else {
-        static const char prefix[] = "/APPS/";
+        static const char prefix[] = "/HOME/";
         for (unsigned int i = 0; i < sizeof(prefix) - 1; ++i) path[out++] = prefix[i];
         for (unsigned int i = 0; name[i]; ++i) {
             if (out + 1 >= 64) return BASIC_INVALID_FILENAME;
@@ -2371,11 +2844,11 @@ static int execute_array_file(const char *argument, int save) {
     unsigned int dimensions = numeric_array_counts[variable];
     if (dimensions == 0 || dimensions > BASIC_ARRAY_DIMENSIONS) return BASIC_SUBSCRIPT_ERROR;
 
-    if (save) {
+    if (save == 1) {
         for (unsigned int i = 0; i < sizeof(array_file_buffer); ++i) array_file_buffer[i] = 0;
         array_file_buffer[0] = 'Z'; array_file_buffer[1] = 'X';
         array_file_buffer[2] = 'D'; array_file_buffer[3] = 'A';
-        array_file_buffer[4] = 1;
+        array_file_buffer[4] = 2;
         array_file_buffer[5] = (unsigned char)dimensions;
         unsigned int elements = 1;
         for (unsigned int d = 0; d < dimensions; ++d) {
@@ -2398,32 +2871,66 @@ static int execute_array_file(const char *argument, int save) {
     }
 
     int size = zx_read_file(path, (char *)array_file_buffer, sizeof(array_file_buffer));
+    unsigned int version = size >= 5 ? array_file_buffer[4] : 0;
     if (size < 16 || array_file_buffer[0] != 'Z' || array_file_buffer[1] != 'X' ||
         array_file_buffer[2] != 'D' || array_file_buffer[3] != 'A' ||
-        array_file_buffer[4] != 1 || array_file_buffer[5] != dimensions)
+        (version != 1 && version != 2) || array_file_buffer[5] != dimensions)
         return BASIC_FILE_ERROR;
     unsigned int elements = 1;
+    unsigned int stored_extents[BASIC_ARRAY_DIMENSIONS];
     for (unsigned int d = 0; d < dimensions; ++d) {
         unsigned int extent = array_file_buffer[6 + d * 2] |
             ((unsigned int)array_file_buffer[7 + d * 2] << 8);
-        if (extent != numeric_array_extents[variable][d] || extent == 0 ||
-            elements > BASIC_ARRAY_ELEMENTS / extent) return BASIC_FILE_ERROR;
-        elements *= extent;
+        stored_extents[d] = extent;
+        unsigned int expected = numeric_array_extents[variable][d];
+        if (version == 1) ++extent;
+        if (extent != expected || stored_extents[d] == 0 ||
+            elements > BASIC_ARRAY_ELEMENTS / stored_extents[d])
+            return BASIC_FILE_ERROR;
+        elements *= stored_extents[d];
     }
     if (16 + elements * 8 > (unsigned int)size) return BASIC_FILE_ERROR;
     unsigned int offset = 16;
+    unsigned int current_elements = 1;
+    for (unsigned int d = 0; d < dimensions; ++d)
+        current_elements *= numeric_array_extents[variable][d];
+    if (version == 1 && save != 2) {
+        for (unsigned int i = 0; i < current_elements; ++i)
+            numeric_arrays[variable][i] = 0;
+    }
     for (unsigned int i = 0; i < elements; ++i) {
         unsigned long long value = 0;
         for (unsigned int byte = 0; byte < 8; ++byte)
             value |= (unsigned long long)array_file_buffer[offset++] << (byte * 8);
+        unsigned int target = i;
+        if (version == 1) {
+            unsigned int source = i;
+            unsigned int coordinates[BASIC_ARRAY_DIMENSIONS];
+            for (unsigned int d = dimensions; d > 0; --d) {
+                unsigned int dimension = d - 1;
+                coordinates[dimension] = source % stored_extents[dimension] + 1;
+                source /= stored_extents[dimension];
+            }
+            target = 0;
+            for (unsigned int d = 0; d < dimensions; ++d)
+                target = target * numeric_array_extents[variable][d] + coordinates[d];
+        }
         if (save == 2) {
-            if ((unsigned long long)numeric_arrays[variable][i] != value)
+            if ((unsigned long long)numeric_arrays[variable][target] != value)
                 return BASIC_FILE_ERROR;
         } else {
-            numeric_arrays[variable][i] = (long long)value;
+            numeric_arrays[variable][target] = (long long)value;
         }
     }
     return BASIC_OK;
+}
+
+static int execute_erase(const char *argument) {
+    char path[64];
+    int error = evaluate_string(argument, path, sizeof(path));
+    if (error != BASIC_OK) return error;
+    if (path[0] == '\0') return BASIC_INVALID_FILENAME;
+    return zx_delete_path(path) < 0 ? BASIC_FILE_ERROR : BASIC_OK;
 }
 
 static int find_line(unsigned int number) {
@@ -2643,6 +3150,11 @@ static void run_program(unsigned int first_line) {
         report_error(BASIC_NO_SUCH_LINE, -1);
         return;
     }
+    int clear_error = print_clear_screen();
+    if (clear_error != BASIC_OK) {
+        report_error(clear_error, -1);
+        return;
+    }
     continuation_pc = pc;
     continuation_steps = 0;
     continuation_loop_depth = 0;
@@ -2805,6 +3317,11 @@ static void execute_program(void) {
             return_depth = 0;
             steps = 0;
             restore_data(0);
+            int clear_error = print_clear_screen();
+            if (clear_error != BASIC_OK) {
+                report_error(clear_error, (int)execution[pc].number);
+                return;
+            }
             pc = 0;
             continue;
         }
@@ -2842,10 +3359,10 @@ static void execute_program(void) {
 
 void zx_main(void) {
     static const char banner[] = "ZX FUSION BASIC - HELP, LIST, RUN, CONTINUE, NEW, EXIT";
-    static const char help1[] = "LET PRINT INPUT IF GOTO GO TO GOSUB RETURN FOR NEXT STOP CONTINUE PAUSE";
+    static const char help1[] = "LET PRINT LPRINT INPUT IF GOTO GO TO GOSUB RETURN FOR NEXT STOP CONTINUE PAUSE";
     static const char help2[] = "BEEP RANDOMIZE DATA READ RESTORE DIM DEF FN LEN CODE CHR$ STR$ VAL RND";
-    static const char help3[] = "INKEY$ LOAD SAVE PWD BORDER INK PAPER FLASH OVER CLS AT PLOT DRAW";
-    static const char help4[] = "BREAK: CTRL+C CIRCLE POINT LIST RUN NEW EXIT";
+    static const char help3[] = "INKEY$ LOAD SAVE ERASE PWD BORDER INK PAPER FLASH OVER CLS AT PLOT DRAW";
+    static const char help4[] = "BREAK: CTRL+C BRIGHT INVERSE CIRCLE POINT TAB LIST LLIST RUN NEW EXIT";
     static const char syntax[] = "SYNTAX ERROR - TYPE HELP";
     static const char deleted[] = "LINE DELETED";
     char line[64];
@@ -2887,8 +3404,10 @@ void zx_main(void) {
             zx_write(help2, sizeof(help2) - 1);
             zx_write(help3, sizeof(help3) - 1);
             zx_write(help4, sizeof(help4) - 1);
-        } else if (command_argument(line, "LIST") != 0) {
+        } else if (command_argument(line, "LIST") != 0 ||
+                   command_argument(line, "LLIST") != 0) {
             const char *argument = command_argument(line, "LIST");
+            if (argument == 0) argument = command_argument(line, "LLIST");
             unsigned int first_line = 0;
             if (*argument != '\0') {
                 const char *end = argument;
@@ -2964,6 +3483,9 @@ void zx_main(void) {
             const char *argument = command_argument(line, "VERIFY");
             int error = execute_array_file(argument, 2);
             if (error != BASIC_OK) report_error(error, -1);
+        } else if (command_argument(line, "ERASE") != 0) {
+            int error = execute_erase(command_argument(line, "ERASE"));
+            if (error != BASIC_OK) report_error(error, -1);
         } else if (equal_text(line, "PWD")) {
             char cwd[64];
             int length = zx_getcwd(cwd, sizeof(cwd));
@@ -2977,6 +3499,9 @@ void zx_main(void) {
             if (error != BASIC_OK) report_error(error, -1);
         } else if (command_argument(line, "PRINT") != 0) {
             int error = execute_print(command_argument(line, "PRINT"));
+            if (error != BASIC_OK) report_error(error, -1);
+        } else if (command_argument(line, "LPRINT") != 0) {
+            int error = execute_print(command_argument(line, "LPRINT"));
             if (error != BASIC_OK) report_error(error, -1);
         } else if (command_argument(line, "INPUT") != 0) {
             int error = execute_input(command_argument(line, "INPUT"));

@@ -11,11 +11,14 @@ APP_BASIC="$BUILD_DIR/BASIC.ELF"
 APP_DRAW="$BUILD_DIR/DRAW.ELF"
 APP_ZXFM="$BUILD_DIR/ZXFM.ELF"
 APP_PROTECT="$BUILD_DIR/PROTECT.ELF"
+APP_PROCESS_DEMO="$BUILD_DIR/PROCS.ELF"
+APP_SSHD="$BUILD_DIR/SSHD.ELF"
 HISTORY_FILE="$BUILD_DIR/SHELL.HST"
 PARTITION_OFFSET_SECTORS=2048
 PARTITION_SIZE_SECTORS=245760
 PARTITION_SIZE_BLOCKS=122880
 IMAGE_PARTITION="${IMAGE}@@$((PARTITION_OFFSET_SECTORS * 512))"
+PARTITION_IMAGE="$BUILD_DIR/ZXFusion-fat16.img"
 
 for tool in sfdisk mkfs.fat mmd mcopy; do
   if ! command -v "$tool" >/dev/null 2>&1; then
@@ -24,36 +27,31 @@ for tool in sfdisk mkfs.fat mmd mcopy; do
   fi
 done
 
-if [[ ! -f "$EFI_APP" || ! -f "$KERNEL_BIN" || ! -f "$APP_HELLO" || ! -f "$APP_BASIC" || ! -f "$APP_DRAW" || ! -f "$APP_ZXFM" || ! -f "$APP_PROTECT" ]]; then
+if [[ ! -f "$EFI_APP" || ! -f "$KERNEL_BIN" || ! -f "$APP_HELLO" || ! -f "$APP_BASIC" || ! -f "$APP_DRAW" || ! -f "$APP_ZXFM" || ! -f "$APP_PROTECT" || ! -f "$APP_PROCESS_DEMO" || ! -f "$APP_SSHD" ]]; then
   echo "UEFI loader, kernel or native app images not found; run 'make image' first." >&2
   exit 1
 fi
 
 mkdir -p "$BUILD_DIR"
-# Keep the on-disk command history when rebuilding the boot image. The image is
-# the authoritative copy because the kernel writes each accepted command there.
+# Migrate persistent files from either the new hierarchy or the previous layout.
+preserve_file() {
+  local destination="$1"
+  shift
+  local candidate
+  for candidate in "$@"; do
+    if mcopy -o -i "$IMAGE_PARTITION" "::$candidate" "$destination".previous 2>/dev/null; then
+      mv -f "$destination".previous "$destination"
+      return 0
+    fi
+  done
+  rm -f "$destination".previous
+  return 1
+}
 if [[ -f "$IMAGE" ]]; then
-  if mcopy -o -i "$IMAGE_PARTITION" ::/SHELL.HST "$HISTORY_FILE".previous 2>/dev/null; then
-    mv -f "$HISTORY_FILE".previous "$HISTORY_FILE"
-  else
-    rm -f "$HISTORY_FILE".previous
-  fi
-  if mcopy -o -i "$IMAGE_PARTITION" ::/APPS/PROGRAM.BAS "$BUILD_DIR/PROGRAM.BAS".previous 2>/dev/null; then
-    mv -f "$BUILD_DIR/PROGRAM.BAS".previous "$BUILD_DIR/PROGRAM.BAS"
-  else
-    rm -f "$BUILD_DIR/PROGRAM.BAS".previous
-  fi
-  if mcopy -o -i "$IMAGE_PARTITION" ::/APPS/GOLFCRS.DAT "$BUILD_DIR/GOLFCRS.DAT".previous 2>/dev/null ||
-     mcopy -o -i "$IMAGE_PARTITION" ::/APPS/GOLFCOURSE.DAT "$BUILD_DIR/GOLFCRS.DAT".previous 2>/dev/null; then
-    mv -f "$BUILD_DIR/GOLFCRS.DAT".previous "$BUILD_DIR/GOLFCRS.DAT"
-  else
-    rm -f "$BUILD_DIR/GOLFCRS.DAT".previous
-  fi
-  if mcopy -o -i "$IMAGE_PARTITION" ::/APPS/BASICDAT.DAT "$BUILD_DIR/BASICDAT.DAT".previous 2>/dev/null; then
-    mv -f "$BUILD_DIR/BASICDAT.DAT".previous "$BUILD_DIR/BASICDAT.DAT"
-  else
-    rm -f "$BUILD_DIR/BASICDAT.DAT".previous
-  fi
+  preserve_file "$HISTORY_FILE" /VAR/LOG/SHELL.HST /SHELL.HST || true
+  preserve_file "$BUILD_DIR/PROGRAM.BAS" /HOME/PROGRAM.BAS /APPS/PROGRAM.BAS || true
+  preserve_file "$BUILD_DIR/GOLFCRS.DAT" /HOME/GOLFCRS.DAT /APPS/GOLFCRS.DAT /APPS/GOLFCOURSE.DAT || true
+  preserve_file "$BUILD_DIR/BASICDAT.DAT" /HOME/BASICDAT.DAT /APPS/BASICDAT.DAT || true
 fi
 if [[ ! -f "$HISTORY_FILE" || "$(stat -c '%s' "$HISTORY_FILE")" -ne 4096 ]]; then
   truncate -s 4096 "$HISTORY_FILE"
@@ -88,29 +86,47 @@ fi
 rm -f "$IMAGE"
 truncate -s 128M "$IMAGE"
 printf 'label: gpt\n,120M,U\n' | sfdisk "$IMAGE" >/dev/null
-mkfs.fat -F 16 -h "$PARTITION_OFFSET_SECTORS" \
-  --offset="$PARTITION_OFFSET_SECTORS" -n ZX_FUSION \
-  "$IMAGE" "$PARTITION_SIZE_BLOCKS" >/dev/null
+rm -f "$PARTITION_IMAGE"
+truncate -s "$((PARTITION_SIZE_SECTORS * 512))" "$PARTITION_IMAGE"
+mkfs.fat -F 16 -h "$PARTITION_OFFSET_SECTORS" -n ZX_FUSION \
+  "$PARTITION_IMAGE" >/dev/null
+IMAGE_PARTITION="$PARTITION_IMAGE"
 
 mmd -i "$IMAGE_PARTITION" ::/EFI
 mmd -i "$IMAGE_PARTITION" ::/EFI/BOOT
-mmd -i "$IMAGE_PARTITION" ::/APPS
-mmd -i "$IMAGE_PARTITION" ::/APPS/DELTEST
-mmd -i "$IMAGE_PARTITION" ::/APPS/DELTEST/EMPTY
-mmd -i "$IMAGE_PARTITION" ::/APPS/DELTEST/FULL
+mmd -i "$IMAGE_PARTITION" ::/BOOT
+mmd -i "$IMAGE_PARTITION" ::/USR
+mmd -i "$IMAGE_PARTITION" ::/USR/BIN
+mmd -i "$IMAGE_PARTITION" ::/ETC
+mmd -i "$IMAGE_PARTITION" ::/HOME
+mmd -i "$IMAGE_PARTITION" ::/MNT
+mmd -i "$IMAGE_PARTITION" ::/TMP
+mmd -i "$IMAGE_PARTITION" ::/VAR
+mmd -i "$IMAGE_PARTITION" ::/VAR/LOG
+mmd -i "$IMAGE_PARTITION" ::/VAR/LIB
+mmd -i "$IMAGE_PARTITION" ::/VAR/LIB/ZXFM
+mmd -i "$IMAGE_PARTITION" ::/VAR/LIB/ZXFM/DELTEST
+mmd -i "$IMAGE_PARTITION" ::/VAR/LIB/ZXFM/DELTEST/EMPTY
+mmd -i "$IMAGE_PARTITION" ::/VAR/LIB/ZXFM/DELTEST/FULL
 mcopy -o -i "$IMAGE_PARTITION" "$EFI_APP" ::/EFI/BOOT/BOOTX64.EFI
-mcopy -o -i "$IMAGE_PARTITION" "$KERNEL_BIN" ::/KERNEL.BIN
-mcopy -o -i "$IMAGE_PARTITION" "$APP_HELLO" ::/APPS/HELLO.ELF
-mcopy -o -i "$IMAGE_PARTITION" "$APP_BASIC" ::/APPS/BASIC.ELF
-mcopy -o -i "$IMAGE_PARTITION" "$APP_DRAW" ::/APPS/DRAW.ELF
-mcopy -o -i "$IMAGE_PARTITION" "$APP_ZXFM" ::/APPS/ZXFM.ELF
-mcopy -o -i "$IMAGE_PARTITION" "$APP_PROTECT" ::/APPS/PROTECT.ELF
-mcopy -o -i "$IMAGE_PARTITION" "$ROOT_DIR/tests/fixtures/zxfm/DELETE.ME" ::/APPS/DELTEST/DELETE.ME
-mcopy -o -i "$IMAGE_PARTITION" "$ROOT_DIR/tests/fixtures/zxfm/COPY1.TXT" ::/APPS/DELTEST/COPY1.TXT
-mcopy -o -i "$IMAGE_PARTITION" "$ROOT_DIR/tests/fixtures/zxfm/COPY2.TXT" ::/APPS/DELTEST/COPY2.TXT
-mcopy -o -i "$IMAGE_PARTITION" "$ROOT_DIR/tests/fixtures/zxfm/KEEP.TXT" ::/APPS/DELTEST/FULL/KEEP.TXT
-mcopy -o -i "$IMAGE_PARTITION" "$HISTORY_FILE" ::/SHELL.HST
-mcopy -o -i "$IMAGE_PARTITION" "$BUILD_DIR/PROGRAM.BAS" ::/APPS/PROGRAM.BAS
-mcopy -o -i "$IMAGE_PARTITION" "$BUILD_DIR/GOLFCRS.DAT" ::/APPS/GOLFCRS.DAT
-mcopy -o -i "$IMAGE_PARTITION" "$BUILD_DIR/BASICDAT.DAT" ::/APPS/BASICDAT.DAT
+mcopy -o -i "$IMAGE_PARTITION" "$KERNEL_BIN" ::/BOOT/KERNEL.BIN
+mcopy -o -i "$IMAGE_PARTITION" "$APP_HELLO" ::/USR/BIN/HELLO.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_BASIC" ::/USR/BIN/BASIC.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_DRAW" ::/USR/BIN/DRAW.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_ZXFM" ::/USR/BIN/ZXFM.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_PROTECT" ::/USR/BIN/PROTECT.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_PROCESS_DEMO" ::/USR/BIN/PROCS.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_SSHD" ::/USR/BIN/SSHD.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$ROOT_DIR/tests/fixtures/zxfm/DELETE.ME" ::/VAR/LIB/ZXFM/DELTEST/DELETE.ME
+mcopy -o -i "$IMAGE_PARTITION" "$ROOT_DIR/tests/fixtures/zxfm/COPY1.TXT" ::/VAR/LIB/ZXFM/DELTEST/COPY1.TXT
+mcopy -o -i "$IMAGE_PARTITION" "$ROOT_DIR/tests/fixtures/zxfm/COPY2.TXT" ::/VAR/LIB/ZXFM/DELTEST/COPY2.TXT
+mcopy -o -i "$IMAGE_PARTITION" "$ROOT_DIR/tests/fixtures/zxfm/KEEP.TXT" ::/VAR/LIB/ZXFM/DELTEST/FULL/KEEP.TXT
+mcopy -o -i "$IMAGE_PARTITION" "$HISTORY_FILE" ::/VAR/LOG/SHELL.HST
+mcopy -o -i "$IMAGE_PARTITION" "$BUILD_DIR/PROGRAM.BAS" ::/HOME/PROGRAM.BAS
+mcopy -o -i "$IMAGE_PARTITION" "$BUILD_DIR/GOLFCRS.DAT" ::/HOME/GOLFCRS.DAT
+mcopy -o -i "$IMAGE_PARTITION" "$BUILD_DIR/BASICDAT.DAT" ::/HOME/BASICDAT.DAT
+printf 'ZXFUSION\n' > "$BUILD_DIR/HOSTNAME"
+mcopy -o -i "$IMAGE_PARTITION" "$BUILD_DIR/HOSTNAME" ::/ETC/HOSTNAME
+dd if="$PARTITION_IMAGE" of="$IMAGE" bs=512 seek="$PARTITION_OFFSET_SECTORS" \
+  conv=notrunc status=none
 echo "Created bootable UEFI image: $IMAGE"

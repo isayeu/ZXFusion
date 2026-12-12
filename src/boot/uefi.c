@@ -73,7 +73,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE_PREFIX *st) {
     void *bs = st->boot_services;
     debug_write("ZX Fusion: UEFI loader started\r\n");
 
-    /* Resolve the ESP associated with this loader and read KERNEL.BIN from its root. */
+    /* Resolve the ESP associated with this loader and read /BOOT/KERNEL.BIN. */
     void *loaded = 0, *fs = 0, *root = 0, *file = 0;
     HANDLE_PROTOCOL handle_protocol = (HANDLE_PROTOCOL)bs_fn(bs, 16);
     if (EFI_ERROR(handle_protocol(image, &loaded_image_guid, &loaded)) || !loaded) goto fail;
@@ -82,7 +82,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE_PREFIX *st) {
     typedef EFI_STATUS(EFIAPI *OPEN_VOLUME)(void *, void **);
     if (EFI_ERROR(((OPEN_VOLUME)((void **)fs)[1])(fs, &root))) goto fail;
     typedef EFI_STATUS(EFIAPI *OPEN_FILE)(void *, void **, const CHAR16 *, UINT64, UINT64);
-    const CHAR16 kernel_name[] = {'K','E','R','N','E','L','.','B','I','N',0};
+    const CHAR16 kernel_name[] = {'B','O','O','T','\\','K','E','R','N','E','L','.','B','I','N',0};
     if (EFI_ERROR(((OPEN_FILE)((void **)root)[1])(root, &file, kernel_name, 1, 0))) goto fail;
 
     void *file_buffer = 0;

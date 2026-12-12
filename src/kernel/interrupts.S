@@ -3,6 +3,10 @@
 .text
 .extern exception_dispatch
 .extern irq_dispatch
+.extern scheduler_fault
+.extern scheduler_syscall_exit
+.extern scheduler_syscall_switch
+.extern scheduler_has_live_processes
 
 .macro ISR_NO_ERROR vector
 .global isr\vector
@@ -94,6 +98,7 @@ isr_common:
     pushq %r13
     pushq %r14
     pushq %r15
+    movq %rsp, %r12
     movq 120(%rsp), %rdi
     movq 128(%rsp), %rsi
     movq 136(%rsp), %rdx
@@ -105,12 +110,23 @@ isr_common:
 1:
     andq $-16, %rsp
     call exception_dispatch
+    cmpq $2, %rax
+    je isr_schedule_fault
     testq %rax, %rax
     jnz user_return_from_ring3
 2:
     cli
     hlt
     jmp 2b
+
+isr_schedule_fault:
+    movq %r12, %rdi
+    andq $-16, %rsp
+    call scheduler_fault
+    testq %rax, %rax
+    jz scheduler_wait_idle
+    movq %rax, %rsp
+    jmp restore_interrupt_frame
 
 irq_common:
     cld
@@ -131,8 +147,11 @@ irq_common:
     pushq %r15
     movq %rsp, %r12
     movq 120(%rsp), %rdi
+    movq %rsp, %rsi
     andq $-16, %rsp
     call irq_dispatch
+    testq %rax, %rax
+    cmovneq %rax, %r12
     movq %r12, %rsp
     popq %r15
     popq %r14
@@ -203,15 +222,29 @@ syscall_stub:
     pushq %r13
     pushq %r14
     pushq %r15
-    movq 112(%rsp), %rdi
+    /* int 0x80 supplies an iret frame but no vector/error pair. Normalize it
+       to the same saved-frame layout used by IRQs and newly created tasks. */
+    subq $16, %rsp
+    leaq 16(%rsp), %rsi
+    movq %rsp, %rdi
+    movq $15, %rcx
+    rep movsq
+    movq $0, 120(%rsp)
+    movq $0, 128(%rsp)
+    movq 112(%rsp), %r15
+    movq %r15, %rdi
     movq 64(%rsp), %rsi
     movq 72(%rsp), %rdx
     movq 96(%rsp), %rcx
     movq 104(%rsp), %r8
     call syscall_dispatch
-    cmpq $ZX_SYS_EXIT, 112(%rsp)
-    je user_return_from_ring3
-    movq %rax, 112(%rsp) /* Return value replaces the saved user RAX. */
+    movq %rax, 112(%rsp) /* Save the syscall result in the interrupted user frame. */
+    cmpq $ZX_SYS_EXIT, %r15
+    je syscall_schedule_exit
+    cmpq $ZX_SYS_YIELD, %r15
+    je syscall_schedule_switch
+    cmpq $ZX_SYS_SLEEP, %r15
+    je syscall_schedule_switch
     popq %r15
     popq %r14
     popq %r13
@@ -227,6 +260,61 @@ syscall_stub:
     popq %rdx
     popq %rcx
     popq %rax
+    addq $16, %rsp
+    iretq
+
+syscall_schedule_exit:
+    movq %rsp, %rdi
+    andq $-16, %rsp
+    call scheduler_syscall_exit
+    testq %rax, %rax
+    jz scheduler_wait_idle
+    movq %rax, %rsp
+    jmp restore_interrupt_frame
+
+syscall_schedule_switch:
+    movq %rsp, %rdi
+    andq $-16, %rsp
+    call scheduler_syscall_switch
+    testq %rax, %rax
+    jz scheduler_wait_idle
+    movq %rax, %rsp
+    jmp restore_interrupt_frame
+
+/* No runnable process remains. Sleep in the kernel until the PIT wakes a
+   process; irq_common can then switch directly to its saved user frame. */
+scheduler_wait_idle:
+    andq $-16, %rsp
+    call scheduler_has_live_processes
+    testq %rax, %rax
+    jz user_return_from_ring3
+1:
+    sti
+    hlt
+    cli
+    andq $-16, %rsp
+    call scheduler_has_live_processes
+    testq %rax, %rax
+    jnz 1b
+    jmp user_return_from_ring3
+
+restore_interrupt_frame:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdi
+    popq %rsi
+    popq %rbp
+    popq %rbx
+    popq %rdx
+    popq %rcx
+    popq %rax
+    addq $16, %rsp
     iretq
 
 user_return_from_ring3:
