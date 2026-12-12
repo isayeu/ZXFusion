@@ -9,7 +9,20 @@ OVMF_VARS_TEMPLATE="${OVMF_VARS_TEMPLATE:-/usr/share/edk2/x64/OVMF_VARS.4m.fd}"
 OVMF_VARS="$BUILD_DIR/OVMF_VARS.4m.fd"
 SERIAL_LOG="${ZXFUSION_SERIAL_LOG:-$BUILD_DIR/qemu-serial.log}"
 DEBUG_LOG="${ZXFUSION_DEBUG_LOG:-$BUILD_DIR/qemu-debug.log}"
+QMP_SOCKET="${ZXFUSION_QMP_SOCKET:-$BUILD_DIR/qmp.sock}"
 PCSPK_AUDIO_DRIVER="${ZXFUSION_AUDIO_DRIVER:-pa}"
+SSH_HOST_PORT="${ZXFUSION_SSH_HOST_PORT:-2322}"
+NET_HOST_PORT="${ZXFUSION_NET_HOST_PORT:-2307}"
+SSH_REMOTE_HOST_PORT="${ZXFUSION_SSH_REMOTE_HOST_PORT:-24443}"
+SSH_REMOTE_DYNAMIC_HOST_PORT="${ZXFUSION_SSH_REMOTE_DYNAMIC_HOST_PORT:-24444}"
+
+for port_name in SSH_HOST_PORT NET_HOST_PORT SSH_REMOTE_HOST_PORT SSH_REMOTE_DYNAMIC_HOST_PORT; do
+  port_value="${!port_name}"
+  if [[ ! "$port_value" =~ ^[0-9]+$ ]] || (( 10#$port_value < 1 || 10#$port_value > 65535 )); then
+    echo "ZXFUSION_${port_name} must be a port from 1 to 65535." >&2
+    exit 2
+  fi
+done
 
 case "$PCSPK_AUDIO_DRIVER" in
   pa|pipewire|alsa|sdl|none) ;;
@@ -27,6 +40,34 @@ if [[ ! -r "$OVMF_CODE" || ! -r "$OVMF_VARS_TEMPLATE" ]]; then
 fi
 
 mkdir -p "$BUILD_DIR"
+if [[ -S "$QMP_SOCKET" ]]; then
+  if python3 - "$QMP_SOCKET" <<'PY'
+import socket
+import sys
+
+connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+connection.settimeout(0.25)
+try:
+    connection.connect(sys.argv[1])
+except (ConnectionRefusedError, FileNotFoundError):
+    raise SystemExit(1)
+except OSError:
+    # Fail closed if access is denied or the socket state is ambiguous.
+    raise SystemExit(0)
+else:
+    raise SystemExit(0)
+finally:
+    connection.close()
+PY
+  then
+    echo "QMP control socket is already active: $QMP_SOCKET" >&2
+    exit 1
+  fi
+  rm -f -- "$QMP_SOCKET"
+elif [[ -e "$QMP_SOCKET" || -L "$QMP_SOCKET" ]]; then
+  echo "QMP socket path exists and is not a stale socket: $QMP_SOCKET" >&2
+  exit 1
+fi
 QEMU_TMPDIR="${QEMU_TMPDIR:-$BUILD_DIR/tmp}"
 mkdir -p "$QEMU_TMPDIR"
 export TMPDIR="$QEMU_TMPDIR"
@@ -50,15 +91,13 @@ QEMU_ARGS=(
   -m 2048
   -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
   -drive "if=pflash,format=raw,file=$OVMF_VARS"
-  -nic "user,model=e1000,hostfwd=udp:127.0.0.1:2307-:2307,hostfwd=tcp:127.0.0.1:2307-:2307,hostfwd=tcp:127.0.0.1:2322-:2322"
+  -nic "user,model=e1000,hostfwd=udp:127.0.0.1:${NET_HOST_PORT}-:2307,hostfwd=tcp:127.0.0.1:${NET_HOST_PORT}-:2307,hostfwd=tcp:127.0.0.1:${SSH_HOST_PORT}-:2322,hostfwd=tcp:127.0.0.1:${SSH_REMOTE_HOST_PORT}-:24443,hostfwd=tcp:127.0.0.1:${SSH_REMOTE_DYNAMIC_HOST_PORT}-:30000"
   -serial "file:$SERIAL_LOG"
   -debugcon "file:$DEBUG_LOG"
   -global isa-debugcon.iobase=0xe9
 )
 
-if [[ -n "${ZXFUSION_QMP_SOCKET:-}" ]]; then
-  QEMU_ARGS+=(-monitor none -qmp "unix:$ZXFUSION_QMP_SOCKET,server=on,wait=off")
-fi
+QEMU_ARGS+=(-monitor none -qmp "unix:$QMP_SOCKET,server=on,wait=off")
 
 if [[ "${HEADLESS:-0}" == "1" ]]; then
   QEMU_ARGS+=(-display none)
@@ -71,6 +110,8 @@ fi
 
 if [[ $# -eq 1 ]]; then
   BOOT_MEDIA="$1"
+elif [[ -n "${ZXFUSION_IMAGE:-}" && -f "$ZXFUSION_IMAGE" ]]; then
+  BOOT_MEDIA="$ZXFUSION_IMAGE"
 elif [[ -f "$BUILD_DIR/ZXFusion.img" ]]; then
   BOOT_MEDIA="$BUILD_DIR/ZXFusion.img"
 elif [[ -d "$BUILD_DIR/esp" ]]; then
@@ -115,4 +156,7 @@ if [[ "${DEBUG:-0}" == "1" ]]; then
 fi
 
 echo "Starting ZX Fusion VM with $ACCEL acceleration. Serial log: $SERIAL_LOG"
+echo "QMP control socket: $QMP_SOCKET"
+echo "SSH port forward: 127.0.0.1:$SSH_HOST_PORT -> guest:2322"
+echo "Network diagnostic port forward: 127.0.0.1:$NET_HOST_PORT -> guest:2307"
 qemu-system-x86_64 "${QEMU_ARGS[@]}"

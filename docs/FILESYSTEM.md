@@ -8,7 +8,7 @@ filesystem, not a Linux filesystem or POSIX environment.
 | --- | --- |
 | `/EFI/BOOT/BOOTX64.EFI` | UEFI removable-media boot entry |
 | `/BOOT/KERNEL.BIN` | Kernel loaded by the UEFI entry point |
-| `/USR/BIN` | Native system applications: BASIC, ZXFM, DRAW, SSHD placeholder, and utilities |
+| `/USR/BIN` | Native system applications: BASIC, ZXFM, DRAW, SSHD, and utilities |
 | `/ETC/HOSTNAME` | System hostname configuration, shown by `hostname` |
 | `/HOME` | Writable user programs and BASIC array data |
 | `/MNT/VDISK` | Read-only FAT16 snapshot of the host `vdisk/` directory in QEMU |

@@ -43,7 +43,7 @@ static unsigned int range_count;
 static unsigned int recycled_count;
 static zx_u64 available_pages;
 static zx_u64 kernel_cr3;
-static zx_u64 *active_user_table;
+static zx_u64 *active_user_tables[2];
 static int paging_nx_enabled;
 extern char _text_start[], _text_end[];
 extern char _rodata_start[], _rodata_end[];
@@ -128,7 +128,8 @@ void paging_init(void) {
     }
     zx_u64 new_cr3 = (zx_u64)pml4;
     kernel_cr3 = new_cr3;
-    active_user_table = 0;
+    active_user_tables[0] = 0;
+    active_user_tables[1] = 0;
     __asm__ __volatile__("mov %0, %%cr3" : : "r"(new_cr3) : "memory");
     zx_u64 cr0;
     __asm__ __volatile__("mov %%cr0, %0" : "=r"(cr0));
@@ -213,12 +214,15 @@ int paging_address_space_create(zx_address_space *space) {
     space->pdpt = 0;
     space->directory = 0;
     space->user_table = 0;
+    space->user_table_high = 0;
     space->pml4 = (zx_u64 *)pmm_alloc_page();
     space->pdpt = (zx_u64 *)pmm_alloc_page();
     space->directory = (zx_u64 *)pmm_alloc_page();
     space->user_table = (zx_u64 *)pmm_alloc_page();
+    space->user_table_high = (zx_u64 *)pmm_alloc_page();
     if (space->pml4 == 0 || space->pdpt == 0 ||
-        space->directory == 0 || space->user_table == 0) {
+        space->directory == 0 || space->user_table == 0 ||
+        space->user_table_high == 0) {
         paging_address_space_destroy(space);
         return 0;
     }
@@ -226,25 +230,30 @@ int paging_address_space_create(zx_address_space *space) {
     copy_page_table(space->pdpt, pdpt);
     copy_page_table(space->directory, page_directories[0]);
     copy_page_table(space->user_table, low_page_tables[4]);
+    copy_page_table(space->user_table_high, low_page_tables[5]);
 
-    /* Only the 8–10 MiB application window has a user-accessible path.
+    /* Only the 8–12 MiB application window has a user-accessible path.
        All other copied kernel mappings remain supervisor-only. */
     space->pml4[0] = (zx_u64)space->pdpt | PAGE_PRESENT | PAGE_WRITABLE | 0x004ULL;
     space->pdpt[0] = (zx_u64)space->directory | PAGE_PRESENT | PAGE_WRITABLE | 0x004ULL;
     space->directory[4] = (zx_u64)space->user_table |
+                          PAGE_PRESENT | PAGE_WRITABLE | 0x004ULL;
+    space->directory[5] = (zx_u64)space->user_table_high |
                           PAGE_PRESENT | PAGE_WRITABLE | 0x004ULL;
     return 1;
 }
 
 void paging_address_space_activate(zx_address_space *space) {
     if (space == 0 || space->pml4 == 0) return;
-    active_user_table = space->user_table;
+    active_user_tables[0] = space->user_table;
+    active_user_tables[1] = space->user_table_high;
     zx_u64 cr3 = (zx_u64)space->pml4;
     __asm__ __volatile__("mov %0, %%cr3" : : "r"(cr3) : "memory");
 }
 
 void paging_address_space_deactivate(void) {
-    active_user_table = 0;
+    active_user_tables[0] = 0;
+    active_user_tables[1] = 0;
     __asm__ __volatile__("mov %0, %%cr3" : : "r"(kernel_cr3) : "memory");
 }
 
@@ -257,19 +266,23 @@ void paging_address_space_destroy(zx_address_space *space) {
     /* A process owns every user leaf in this address space, including its
        image and stack. Reclaim them here so a terminated process cannot leak
        physical pages even if it exited through a fault path. */
-    if (space->user_table != 0) {
+    zx_u64 *tables[2] = {space->user_table, space->user_table_high};
+    for (unsigned int table = 0; table < 2; ++table) {
+      if (tables[table] != 0) {
         for (unsigned int i = 0; i < 512; ++i) {
-            zx_u64 entry = space->user_table[i];
+            zx_u64 entry = tables[table][i];
             /* The initial table is copied from the supervisor identity map;
                only leaves marked USER were allocated for this process. */
             if ((entry & (PAGE_PRESENT | 0x004ULL)) ==
                 (PAGE_PRESENT | 0x004ULL)) {
-                space->user_table[i] = 0;
+                tables[table][i] = 0;
                 pmm_free_page((void *)(entry & 0x000ffffffffff000ULL));
             }
         }
+      }
     }
     if (space->user_table != 0) pmm_free_page(space->user_table);
+    if (space->user_table_high != 0) pmm_free_page(space->user_table_high);
     if (space->directory != 0) pmm_free_page(space->directory);
     if (space->pdpt != 0) pmm_free_page(space->pdpt);
     if (space->pml4 != 0) pmm_free_page(space->pml4);
@@ -277,23 +290,34 @@ void paging_address_space_destroy(zx_address_space *space) {
     space->pdpt = 0;
     space->directory = 0;
     space->user_table = 0;
+    space->user_table_high = 0;
+}
+
+static zx_u64 *user_table_for(zx_u64 virtual_address, unsigned int *page_index) {
+    if (virtual_address < 0x800000ULL || virtual_address >= 0xc00000ULL) return 0;
+    if (virtual_address < 0xa00000ULL) {
+        *page_index = (unsigned int)((virtual_address - 0x800000ULL) / PAGE_SIZE);
+        return active_user_tables[0];
+    }
+    *page_index = (unsigned int)((virtual_address - 0xa00000ULL) / PAGE_SIZE);
+    return active_user_tables[1];
 }
 
 int paging_map_user_page(zx_u64 virtual_address, zx_u64 physical_address,
                          int writable, int executable) {
     const zx_u64 user_region_start = 0x800000ULL;
-    const zx_u64 user_region_end = 0xa00000ULL;
-    if (active_user_table == 0 || (virtual_address & (PAGE_SIZE - 1)) != 0 ||
+    unsigned int page_index;
+    zx_u64 *table = user_table_for(virtual_address, &page_index);
+    if (table == 0 || (virtual_address & (PAGE_SIZE - 1)) != 0 ||
         (physical_address & (PAGE_SIZE - 1)) != 0 ||
-        virtual_address < user_region_start || virtual_address >= user_region_end ||
+        virtual_address < user_region_start || virtual_address >= 0xc00000ULL ||
         physical_address < MIN_ALLOC_ADDRESS || physical_address >= MAX_MAPPED_ADDRESS)
         return 0;
-    unsigned int page_index = (unsigned int)((virtual_address - user_region_start) / PAGE_SIZE);
     zx_u64 flags = PAGE_PRESENT | 0x004ULL; /* user-accessible leaf */
     if (writable) flags |= PAGE_WRITABLE;
     if (paging_nx_enabled && !executable) flags |= NX_BIT;
 
-    active_user_table[page_index] = physical_address | flags;
+    table[page_index] = physical_address | flags;
     zx_u64 cr3;
     __asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3));
     __asm__ __volatile__("mov %0, %%cr3" : : "r"(cr3) : "memory");
@@ -301,14 +325,17 @@ int paging_map_user_page(zx_u64 virtual_address, zx_u64 physical_address,
 }
 
 int paging_user_range_mapped(zx_u64 address, zx_u64 length) {
-    if (active_user_table == 0 || length == 0 || address < 0x800000ULL || address >= 0xa00000ULL ||
-        length > 0xa00000ULL - address)
+    if (active_user_tables[0] == 0 || active_user_tables[1] == 0 || length == 0 ||
+        address < 0x800000ULL || address >= 0xc00000ULL ||
+        length > 0xc00000ULL - address)
         return 0;
     zx_u64 first = address & ~(PAGE_SIZE - 1);
     zx_u64 last = (address + length - 1) & ~(PAGE_SIZE - 1);
     for (zx_u64 page = first; page <= last; page += PAGE_SIZE) {
-        unsigned int index = (unsigned int)((page - 0x800000ULL) / PAGE_SIZE);
-        zx_u64 pte = active_user_table[index];
+        unsigned int index;
+        zx_u64 *table = user_table_for(page, &index);
+        if (table == 0) return 0;
+        zx_u64 pte = table[index];
         if ((pte & (PAGE_PRESENT | 0x004ULL)) != (PAGE_PRESENT | 0x004ULL)) return 0;
     }
     return 1;
@@ -319,21 +346,23 @@ int paging_user_range_writable(zx_u64 address, zx_u64 length) {
     zx_u64 first = address & ~(PAGE_SIZE - 1);
     zx_u64 last = (address + length - 1) & ~(PAGE_SIZE - 1);
     for (zx_u64 page = first; page <= last; page += PAGE_SIZE) {
-        unsigned int index = (unsigned int)((page - 0x800000ULL) / PAGE_SIZE);
-        if ((active_user_table[index] & PAGE_WRITABLE) == 0) return 0;
+        unsigned int index;
+        zx_u64 *table = user_table_for(page, &index);
+        if (table == 0 || (table[index] & PAGE_WRITABLE) == 0) return 0;
     }
     return 1;
 }
 
 zx_u64 paging_unmap_user_page(zx_u64 virtual_address) {
     if ((virtual_address & (PAGE_SIZE - 1)) != 0 ||
-        virtual_address < 0x800000ULL || virtual_address >= 0xa00000ULL)
+        virtual_address < 0x800000ULL || virtual_address >= 0xc00000ULL)
         return 0;
-    unsigned int index = (unsigned int)((virtual_address - 0x800000ULL) / PAGE_SIZE);
-    if (active_user_table == 0) return 0;
-    zx_u64 old_entry = active_user_table[index];
+    unsigned int index;
+    zx_u64 *table = user_table_for(virtual_address, &index);
+    if (table == 0) return 0;
+    zx_u64 old_entry = table[index];
     if ((old_entry & (PAGE_PRESENT | 0x004ULL)) != (PAGE_PRESENT | 0x004ULL)) return 0;
-    active_user_table[index] = low_page_tables[4][index];
+    table[index] = low_page_tables[virtual_address < 0xa00000ULL ? 4 : 5][index];
     zx_u64 cr3;
     __asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3));
     __asm__ __volatile__("mov %0, %%cr3" : : "r"(cr3) : "memory");

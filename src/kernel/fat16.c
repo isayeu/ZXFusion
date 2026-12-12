@@ -829,11 +829,171 @@ static int create_copy(const char *destination, const u8 *contents, zx_u32 size,
     u16 first_cluster = needed == 0 ? 0 : chain[0];
     entry[26] = (u8)first_cluster;
     entry[27] = (u8)(first_cluster >> 8);
+    entry[28] = (u8)size;
+    entry[29] = (u8)(size >> 8);
+    entry[30] = (u8)(size >> 16);
+    entry[31] = (u8)(size >> 24);
     if (!write_entry(target, entry)) {
         for (u32 n = 0; n < needed; ++n) (void)write_fat_entry(chain[n], 0);
         return 0;
     }
     return ahci_flush_cache();
+}
+
+int fat16_replace_file(const char *path, const void *buffer, zx_u32 size) {
+    const char *relative;
+    char parent_path[64], temporary_path[64], temporary_parent[64];
+    u8 destination_name[11], temporary_name[11], metadata[32];
+    u8 old_entry[32], new_entry[32];
+    fat16_slot old_slot, temporary_slot;
+    directory_ref parent;
+    int existing;
+
+    if ((!buffer && size) || size > FAT16_COPY_MAX ||
+        !select_path_volume(path, &relative) || active_disk != 0 ||
+        !split_file_path(relative, parent_path, destination_name) ||
+        !resolve_directory(parent_path, &parent)) return 0;
+    existing = find_entry_slot(parent, destination_name,
+                               &old_slot, old_entry);
+    if (existing < 0 || (existing == 1 && (old_entry[11] & 0x10))) return 0;
+    if (existing == 1) {
+        for (u32 i = 0; i < 32; ++i) metadata[i] = old_entry[i];
+    } else {
+        for (u32 i = 0; i < 32; ++i) metadata[i] = 0;
+        metadata[11] = 0x20; /* archive */
+    }
+
+    /* Stage data under an unused short name in the destination directory.
+       Only switch the visible directory entry after the full new chain is
+       written and flushed. */
+    int staged = 0;
+    for (u32 candidate = 0; candidate < 100000; ++candidate) {
+        char name[13] = {'Z','X','F','0','0','0','0','0','.','T','M','P',0};
+        u32 value = candidate;
+        for (int digit = 7; digit >= 3; --digit) {
+            name[digit] = (char)('0' + value % 10);
+            value /= 10;
+        }
+        u32 parent_length = 0;
+        while (parent_path[parent_length] && parent_length < sizeof(parent_path))
+            ++parent_length;
+        if (parent_length >= sizeof(parent_path)) return 0;
+        u32 write = 0;
+        for (; write < parent_length; ++write) temporary_path[write] = parent_path[write];
+        if (!(parent_length == 1 && parent_path[0] == '/'))
+            temporary_path[write++] = '/';
+        for (u32 i = 0; name[i]; ++i) {
+            if (write + 1 >= sizeof(temporary_path)) return 0;
+            temporary_path[write++] = name[i];
+        }
+        temporary_path[write] = 0;
+        if (!split_file_path(temporary_path, temporary_parent, temporary_name)) return 0;
+        int found = find_entry_slot(parent, temporary_name, 0, 0);
+        if (found < 0) return 0;
+        if (found == 1) continue;
+        if (!create_copy(temporary_path, (const u8 *)buffer, size, metadata)) return 0;
+        staged = 1;
+        break;
+    }
+    if (!staged) return 0;
+
+    if (existing != 1) {
+        if (fat16_move_file(temporary_path, relative)) return 1;
+        (void)fat16_delete_path(temporary_path);
+        return 0;
+    }
+
+    int temp_found = find_entry_slot(parent, temporary_name,
+                                     &temporary_slot, new_entry);
+    if (temp_found != 1) {
+        (void)fat16_delete_path(temporary_path);
+        return 0;
+    }
+    for (u32 i = 0; i < 11; ++i) new_entry[i] = destination_name[i];
+    if (!write_entry(old_slot, new_entry) || !ahci_flush_cache()) {
+        (void)fat16_delete_path(temporary_path);
+        return 0;
+    }
+    new_entry[0] = 0xe5;
+    if (!write_entry(temporary_slot, new_entry) || !ahci_flush_cache()) return 0;
+
+    u16 old_cluster = get16(old_entry + 26);
+    u16 new_cluster = get16(new_entry + 26);
+    if (old_cluster >= 2 && old_cluster != new_cluster &&
+        !free_cluster_chain(old_cluster)) return 0;
+    return ahci_flush_cache();
+}
+
+static int fat16_is_leap_year(u32 year) {
+    return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+}
+
+static void fat16_unix_to_dos_time(u32 timestamp, u16 *date, u16 *time) {
+    static const u8 month_days[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    u32 days = timestamp / 86400u;
+    u32 seconds = timestamp % 86400u;
+    u32 year = 1970;
+    while (year < 2107) {
+        u32 year_days = fat16_is_leap_year(year) ? 366u : 365u;
+        if (days < year_days) break;
+        days -= year_days;
+        ++year;
+    }
+    if (year < 1980) {
+        year = 1980;
+        days = 0;
+        seconds = 0;
+    } else if (year == 2107 && days >= 365u) {
+        year = 2107;
+        days = 364;
+        seconds = 86398;
+    }
+    u32 month = 0;
+    for (; month < 11; ++month) {
+        u32 count = month_days[month];
+        if (month == 1 && fat16_is_leap_year(year)) ++count;
+        if (days < count) break;
+        days -= count;
+    }
+    u32 day = days + 1;
+    u32 hour = seconds / 3600u;
+    u32 minute = (seconds / 60u) % 60u;
+    u32 second = seconds % 60u;
+    *date = (u16)(((year - 1980u) << 9) | ((month + 1u) << 5) | day);
+    *time = (u16)((hour << 11) | (minute << 5) | (second / 2u));
+}
+
+int fat16_set_file_metadata(const char *path, unsigned int flags,
+                            unsigned int mode, unsigned int access_time,
+                            unsigned int modification_time) {
+    const char *relative;
+    char parent_path[64];
+    u8 wanted[11], entry[32];
+    fat16_slot slot;
+    directory_ref parent;
+    if ((flags & ~12u) || !select_path_volume(path, &relative) ||
+        active_disk != 0 || !split_file_path(relative, parent_path, wanted) ||
+        !resolve_directory(parent_path, &parent) ||
+        find_entry_slot(parent, wanted, &slot, entry) != 1 ||
+        (entry[11] & 0x10)) return 0;
+
+    if (flags & 4u) {
+        if ((mode & 0222u) == 0) entry[11] |= 0x01;
+        else entry[11] &= (u8)~0x01u;
+    }
+    if (flags & 8u) {
+        u16 ignored_time, access_date, modification_date, modification_clock;
+        fat16_unix_to_dos_time(access_time, &access_date, &ignored_time);
+        fat16_unix_to_dos_time(modification_time, &modification_date,
+                               &modification_clock);
+        entry[18] = (u8)access_date;
+        entry[19] = (u8)(access_date >> 8);
+        entry[22] = (u8)modification_clock;
+        entry[23] = (u8)(modification_clock >> 8);
+        entry[24] = (u8)modification_date;
+        entry[25] = (u8)(modification_date >> 8);
+    }
+    return write_entry(slot, entry) && ahci_flush_cache();
 }
 
 int fat16_copy_file(const char *source, const char *destination) {

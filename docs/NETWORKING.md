@@ -17,7 +17,8 @@ ping 10.0.2.2
 
 `net` prints the E1000 MAC address. `ping` uses ARP to resolve the local target
 or gateway and sends an IPv4 ICMP echo request. The current implementation does
-not provide DHCP, DNS, or a general routing table. The TCP API supports one
+not provide DHCP or a general routing table. A basic IPv4 DNS resolver is
+available for SSH forwarding. The TCP API supports one
 listener with up to four simultaneous clients and bounded nonblocking I/O.
 
 For screenshot-free, read-only VM diagnostics, the launcher forwards TCP and
@@ -49,14 +50,66 @@ completed connection in TIME_WAIT for two seconds. If an owning app exits or a
 connection expires, the kernel sends RST|ACK and releases its slot. Established
 connections idle for ten minutes are reclaimed. The original single-connection
 calls remain available for older applications. Apps must call `zx_net_poll()` or
-`zx_yield()` cooperatively while waiting. `/USR/BIN/SSHD.ELF` is a temporary
-TCP command-service placeholder on guest port 2322, started from any directory
-by the `sshd` shell command; it does not implement the SSH protocol. The QEMU
-launcher forwards it only to host
-`127.0.0.1:2322`. It services up to four clients and prints every received text
-request in the ZX Fusion terminal with a client number. Connect from the host
-with `nc 127.0.0.1 2322` while the demo is running, then send one command per
-line:
+`zx_yield()` cooperatively while waiting. `/USR/BIN/SSHD.ELF` runs on guest port
+2322. It starts automatically during boot for development access, and can
+also be started from any directory with `sshd`. It supports SSH-2.0 with
+`curve25519-sha256` and its `@libssh.org` alias, Ed25519 host keys,
+`chacha20-poly1305@openssh.com`, `aes128-ctr`, `aes192-ctr`, and
+`aes256-ctr`, plus
+`hmac-sha2-256`, `hmac-sha2-512`, and the OpenSSH encrypt-then-MAC variants;
+the persistent host seed is stored in
+`/ETC/SSH/HOSTKEY`.
+ChaCha20-Poly1305 packet primitives, short control packets, and the 64-byte
+SSH key expansion are vector-tested. Live OpenSSH checks exercise strict-KEX
+rekey at 16 KiB with both ChaCha20-Poly1305 and AES-256-CTR/HMAC-SHA-512.
+Only `SSHD.ELF` can retrieve the private seed through the kernel syscall. The
+password for account `zx` is stored in `/ETC/SSH/PASSWORD`; a fresh image uses
+the development password `zx`. To change it when rebuilding, run
+`ZXFUSION_SSH_PASSWORD='your-password' make image`. Image rebuilds preserve an
+existing host key and password when that variable is omitted.
+
+Up to 16 Ed25519 public keys can authenticate account `zx`. Set
+`ZXFUSION_SSH_PUBLIC_KEYS` to newline-separated OpenSSH `.pub` lines when
+rebuilding the image. `ZXFUSION_SSH_PUBLIC_KEY` remains supported for a single
+key. The image stores raw 32-byte keys consecutively in `/ETC/SSH/AUTHKEYS`;
+existing keys are preserved when both variables are omitted. Older images with
+`/ETC/SSH/AUTHKEY` continue to work as a one-key fallback.
+
+Password, keyboard-interactive and Ed25519 public-key authentication are
+implemented over encrypted transport. SSHD supports the `ssh-userauth` service,
+session channels, `pty-req`, `window-change`, `shell`, `exec`, extension info,
+and orderly disconnects. The initial exchange advertises Ed25519 through
+`server-sig-algs`. Channel data observes peer windows and maximum packet
+sizes and handles window adjustments. The PTY reads terminal echo,
+canonical-input, and signal modes; it supports character echo, Backspace,
+Ctrl+C, and Ctrl+D. Resize requests are accepted, though the ZX text console
+still has a fixed layout. The remote shell provides `help`, per-session `pwd`
+and `cd`, filesystem-backed `ls` and text `cat` (files up to 1400 bytes),
+whitelisted per-session `TERM`, `LANG`, and `LC_*` variables through `env`,
+`status`, `ping`, `echo TEXT`, and `exit`.
+It is not yet a general-purpose command interpreter and does not launch BASIC
+or native apps. The server supports up to four simultaneous clients. The QEMU
+launcher forwards to host `127.0.0.1:2322` by default; host ports can be
+overridden with `ZXFUSION_SSH_HOST_PORT` and `ZXFUSION_NET_HOST_PORT`.
+OpenSSH checks can be run with:
+
+```sh
+python3 scripts/sshd-check.py
+```
+
+When the image contains an authorized key, also pass its private key to verify
+public-key login:
+
+```sh
+python3 scripts/sshd-check.py --identity ~/.ssh/id_ed25519
+```
+
+If the default host ports are already in use, `ZXFUSION_SSH_HOST_PORT` and
+`ZXFUSION_NET_HOST_PORT` select alternate loopback-only ports for the QEMU
+forwarding rules.
+
+The legacy text diagnostic protocol remains available on the same port for
+`nc`-style probes. It accepts one command per line:
 
 ```text
 HELP       list supported commands
@@ -66,15 +119,11 @@ ECHO text  return the text after ECHO
 QUIT       return BYE and close this client
 ```
 
-Run `python3 scripts/sshd-check.py` to send all five commands and check the
-replies in one connection. The guest terminal shows the same requests as they
-arrive.
-
-Commands are matched without regard to case. The service deliberately accepts
-only this small command set; it does not execute shell commands. Non-text and
-overlong requests receive an error. Press `Q` or Escape in the guest to stop the
-service. A peer FIN reports EOF for receive, while the app may still send
-queued response data on that connection before it closes its own side.
+The guest terminal logs client connections and SSH protocol milestones.
+Diagnostic commands are matched without regard to case. Non-text and overlong
+requests receive an error. Press `Q` or Escape in the guest to stop the service.
+A peer FIN reports EOF for receive, while the app may still send queued
+response data before closing its side.
 
 When a user app owns the CPU, the kernel's idle shell loop is not running. A
 cooperative app can call `zx_net_poll()` to process up to four queued frames;
@@ -85,42 +134,97 @@ can delay network service.
 ## SSH roadmap
 
 OpenSSH is not a drop-in executable for this kernel: ZX Fusion does not yet have
-a production TCP/IP stack, POSIX process model, libc, or file descriptors.
-The current TCP slice supports four simultaneous clients, advertises its real
-receive-buffer space, applies backpressure when a queue is full, enforces the
-peer's advertised send window, and allows responses after a peer half-closes
-its send direction. Application close now uses a bounded FIN handshake and
-TIME_WAIT. Sequence-aware window updates are implemented; the next network
-blocks are retransmission backoff and congestion control, then a user-space runtime
-suitable for an SSH server. The crypto work now includes SHA-256/HMAC, HMAC-DRBG,
-SSH packet framing and KEXINIT parsing, X25519, `curve25519-sha256` exchange-hash
-construction, and RFC 4253 key expansion in `src/user/crypto/`. The `mpint`
-conversion follows RFC 8731's network-byte-order interpretation of X25519's
-shared-secret bytes. `make crypto` builds these freestanding objects; these
-primitives are not yet linked into a network application. Host-key signing and
-verification, cipher implementation and activation, user authentication,
-persistent secure host-key storage, and the SSH server state machine remain
-unfinished. Any QEMU host forwarding should bind to `127.0.0.1` by default,
-rather than exposing an unfinished service to the LAN.
+a POSIX process model, libc, or file descriptors. The `sshd` app implements the
+SSH transport and a small channel shell directly over the kernel TCP API. The
+TCP stack is still an early implementation: it supports four simultaneous
+clients, outbound connects, backpressure, peer windows, half-close, and TIME_WAIT,
+but still needs production retransmission and congestion control. SSH crypto includes
+SHA-256/SHA-512, HMAC, HMAC-DRBG, AES-128/192/256-CTR, ChaCha20-Poly1305,
+authenticated packet framing,
+KEXINIT negotiation, X25519, Ed25519 signing, exchange-hash construction, and
+RFC 4253 key expansion. Initial transport encryption, password/public-key
+authentication, PTY sessions, keepalives, and client-initiated rekey are
+verified with OpenSSH. Strict KEX is negotiated with compatible clients;
+unexpected messages during key exchange close the connection, and packet
+sequence numbers reset after `NEWKEYS`, including rekeys. `sshd-check.py`
+checks the Strict KEX markers and forces a 16 KiB rekey before sending a shell
+command under the new keys. The server initiates rekey after one hour on
+authenticated sessions. The X25519 shared-secret `mpint` conversion follows
+RFC 8731. `make test-crypto`
+checks primitive vectors; `make test-sshd` checks SSHD protocol framing;
+`python3 scripts/sshd-check.py` runs live OpenSSH checks.
+
+SSH `exec` requests return only the command's output and an `exit-status`; an
+unknown command returns 127. The interactive shell keeps its own banner and
+prompt.
+
+Current SSH limitations: the only account is `zx`; the built-in shell has a
+fixed command set; and it cannot launch other ZX Fusion programs or forward an
+arbitrary terminal to the kernel shell. An authenticated SSH session is confined
+to `/HOME`: its initial working directory is `/HOME`, and shell and SFTP path
+operations reject paths that normalize outside that tree. SFTP can list the
+home directory itself but cannot replace or remove it. Each SSH transport supports up to four
+simultaneous channels with isolated session and SFTP state. The kernel maps a
+4 MiB user region from 8 to 12 MiB and reserves the top 32 KiB for the user
+stack; SSHD's larger per-channel state fits below that stack. OpenSSH local `-L`
+forwarding supports `direct-tcpip` channels and IPv4 address literals as the
+target. SSH `-L` resolves IPv4 hostnames through the guest DNS resolver as well
+as accepting address literals. The current QEMU network uses DNS at
+10.0.2.3. Remote `-R` forwarding supports up to seven guest TCP ports per SSHD
+process through `tcpip-forward`, `cancel-tcpip-forward`, and `forwarded-tcpip`,
+including port-zero allocation from the guest's dynamic range 30000–39999.
+Agent forwarding is not implemented. The current network stack has one guest interface, so accepted
+remote-forward listeners are reachable on that interface regardless of the
+requested bind-address spelling. The QEMU launcher maps host loopback port
+24443 to guest port 24443 and 24444 to guest port 30000 for the fixed-port and
+port-zero remote-forward integration tests; change the host sides with
+`ZXFUSION_SSH_REMOTE_HOST_PORT` and `ZXFUSION_SSH_REMOTE_DYNAMIC_HOST_PORT`. The integration
+check keeps three PTY channels open while a
+fourth OpenSSH ControlMaster channel runs an `exec` command, and verifies a 4 KiB
+bidirectional TCP echo through `ssh -L`, including encrypted-output backpressure.
+It also verifies bidirectional data through `ssh -R` and an incoming
+`forwarded-tcpip` channel. To test outbound DNS and hostname forwarding to an
+HTTP endpoint, pass `--dns-forward-host example.com` (and optionally
+`--dns-forward-port`).
+SFTP v3 supports path resolution,
+metadata, directory listing, downloads, uploads, file/directory removal,
+directory creation, and rename within `/HOME`. File writes are committed on
+handle close through a staged FAT16 replacement; files are limited to 32 KiB
+per file. OpenSSH's current `scp` client is verified in its default SFTP mode,
+including `scp -p` metadata preservation. The legacy SCP protocol selected by
+`scp -O` and additional algorithm families are not implemented. OpenSSH tests
+force ChaCha20-Poly1305 and AES-128/192/256-CTR sessions with standard and
+encrypt-then-MAC SHA-2 tags; ChaCha20-Poly1305 and AES-256 are also forced
+through client-initiated rekey.
+Sessions use Curve25519 and Ed25519. Public-key authentication accepts up to
+16 configured Ed25519 keys.
+SSH ignore/debug messages are parsed, and unsupported global requests (including
+OpenSSH keepalives) receive a protocol-level failure reply without dropping the
+session.
+The host key seed is protected from ordinary app reads by a dedicated kernel
+call, but there is no user/account permission system yet. Keep the QEMU host
+forward bound to `127.0.0.1` while these system and network layers are still
+evolving.
 
 The kernel also exposes `zx_random()` (syscall 52). It checks the CPUID RDRAND
 feature bit and obtains each 64-bit word directly from RDRAND, retrying at most
 ten times. The request is bounded to 256 bytes and is copied to the application
 only after the whole request succeeds; unsupported hardware or repeated
 instruction failure returns an error, never a time-based fallback. This is a
-hardware entropy source for the next SSH work, not a complete SSH key
-management or host-key persistence design.
+hardware entropy source used for SSH ephemeral material and first-boot host-key
+creation. The kernel persists the host seed and exposes it only to SSHD.
 
 `src/user/crypto/hmac_drbg.c` adds an application-side HMAC-DRBG using the
 SHA-256/HMAC primitives. `zx_hmac_drbg_init()` seeds it through `zx_random()`,
 and `zx_hmac_drbg_generate()` limits each request to 64 KiB and reseeds from
 the OS after 1 MiB of output. Seed-material entry points support reproducible
-algorithm checks. Build the freestanding crypto objects with `make crypto`;
-the random generator is not linked into the system image until an application
-consumes it.
+algorithm checks. Build the freestanding crypto objects with `make crypto`.
+The SSHD app uses this DRBG for SSH packet padding, ephemeral Curve25519 keys,
+and cryptographic session setup.
 
 `src/user/crypto/ssh_packet.c` adds RFC 4253 binary packet framing and the
-`hmac-sha2-256` MAC from RFC 6668. It applies SSH length and padding fields,
+`hmac-sha2-256` and `hmac-sha2-512` MACs, including OpenSSH's encrypt-then-MAC
+variants. It applies SSH length and padding fields,
 aligns packets to at least eight bytes, obtains padding from HMAC-DRBG, and
 authenticates `sequence_number || packet` before exposing decoded payload.
 The clear framing entry points cover the initial exchange before NEWKEYS;
@@ -138,9 +242,15 @@ must still verify that the host-key type supports its required operation.
 secret. `src/user/crypto/ssh_kex.c` generates ephemeral Curve25519 keys using
 HMAC-DRBG, computes the `curve25519-sha256` exchange hash, and derives the six
 RFC 4253 transport key streams. The shared-secret `mpint` encoding follows
-RFC 8731. These components are compiled by `make crypto` and are not yet linked
-into the system image or a network app. They do not yet sign or verify the
-exchange hash, encrypt packets, or authenticate users.
+RFC 8731. These components are linked into SSHD and exercised by the live
+OpenSSH check. `ed25519.c` implements RFC 8032 signing from a 32-byte seed; the
+kernel supplies the persistent seed to SSHD through a restricted syscall.
+
+`src/user/crypto/sha512.c` supplies incremental SHA-512 with a 128-bit message
+length counter and clears its working context after finalization. `make
+test-crypto` checks the empty and `abc` known-answer vectors, streamed updates,
+and the padding transition around a 128-byte block boundary. It is also used by
+the Ed25519 host-key signing path.
 
 The E1000 driver currently polls its rings synchronously; interrupt-driven
 network I/O and additional NIC models are also future work.

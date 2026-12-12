@@ -12,6 +12,8 @@
 #define HISTORY_FILE_SIZE 4096u
 #define HISTORY_SLOT_SIZE 2048u
 #define HISTORY_SLOT_CHECKSUM 2044u
+/* Temporary remote-debug access; remove when SSH daemon support is complete. */
+#define ZX_TEMP_SSHD_AUTOSTART 1
 
 typedef unsigned short zx_u16;
 
@@ -72,6 +74,8 @@ static volatile int app_active;
 static volatile int app_faulted;
 static volatile zx_u64 app_fault_vector;
 enum { ZX_PROCESS_LIMIT = 4, ZX_PROCESS_STACK_SIZE = 16384 };
+#define ZX_USER_STACK_BOTTOM 0x00bf8000ULL
+#define ZX_USER_STACK_TOP    0x00c00000ULL
 enum { ZX_PROCESS_FREE, ZX_PROCESS_READY, ZX_PROCESS_RUNNING,
        ZX_PROCESS_SLEEPING, ZX_PROCESS_ZOMBIE };
 typedef struct {
@@ -93,6 +97,12 @@ static zx_process processes[ZX_PROCESS_LIMIT];
 static unsigned char process_kernel_stacks[ZX_PROCESS_LIMIT][ZX_PROCESS_STACK_SIZE]
     __attribute__((aligned(16)));
 static int current_process = -1;
+static unsigned char sshd_host_seed[32];
+static int sshd_host_seed_ready;
+static unsigned char sshd_password[32];
+static int sshd_password_ready;
+static unsigned char sshd_authorized_key[32];
+static int sshd_authorized_key_ready;
 static zx_u32 next_process_pid = 1;
 zx_u64 scheduler_syscall_exit(zx_u64 frame_pointer);
 zx_u64 scheduler_fault(zx_u64 frame_pointer);
@@ -269,7 +279,7 @@ static int process_create(const char *path, unsigned int *slot_out) {
     int stack_ready = 1;
     for (unsigned int i = 0; i < 8; ++i) {
         void *page = pmm_alloc_page();
-        if (page == 0 || !paging_map_user_page(0x9f8000ULL + (zx_u64)i * 0x1000ULL,
+        if (page == 0 || !paging_map_user_page(ZX_USER_STACK_BOTTOM + (zx_u64)i * 0x1000ULL,
                                                (zx_u64)page, 1, 0)) {
             if (page != 0) pmm_free_page(page);
             stack_ready = 0;
@@ -296,7 +306,7 @@ static int process_create(const char *path, unsigned int *slot_out) {
     frame->rip = entry;
     frame->cs = 0x23;
     frame->rflags = 0x202;
-    frame->user_rsp = 0xa00000ULL;
+    frame->user_rsp = ZX_USER_STACK_TOP;
     frame->ss = 0x1b;
     process->saved_frame = frame_address;
     process->kernel_stack_top = stack_top;
@@ -934,6 +944,106 @@ static void app_update_input_cursor(void) {
 
 zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
                         zx_u64 argument3, zx_u64 argument4) {
+    if (number == ZX_SYS_SSH_PASSWORD) {
+        static const char sshd_path[] = "/USR/BIN/SSHD.ELF";
+        static const char password_path[] = "/ETC/SSH/PASSWORD";
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || !paging_user_range_writable(argument1, 32))
+            return (zx_u64)-1;
+        for (unsigned int i = 0; i < sizeof(sshd_path); ++i)
+            if (processes[current_process].name[i] != sshd_path[i])
+                return (zx_u64)-1;
+        if (!sshd_password_ready) {
+            unsigned char file[64];
+            zx_u32 size = 0;
+            if (!disk_ready || !fat16_read_file(password_path, file,
+                    sizeof(file), &size) || size != sizeof(file))
+                return (zx_u64)-1;
+            unsigned int length = 0;
+            while (length < sizeof(sshd_password) && file[length]) {
+                unsigned char ch = file[length];
+                if (ch < 32 || ch > 126) return (zx_u64)-1;
+                sshd_password[length++] = ch;
+            }
+            if (!length || length == sizeof(sshd_password)) return (zx_u64)-1;
+            sshd_password_ready = 1;
+            for (unsigned int i = 0; i < sizeof(file); ++i) file[i] = 0;
+        }
+        for (unsigned int i = 0; i < sizeof(sshd_password); ++i)
+            ((unsigned char *)argument1)[i] = sshd_password[i];
+        return 0;
+    }
+    if (number == ZX_SYS_SSH_AUTHORIZED_KEY) {
+        static const char sshd_path[] = "/USR/BIN/SSHD.ELF";
+        static const char key_path[] = "/ETC/SSH/AUTHKEY";
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || !paging_user_range_writable(argument1, 32))
+            return (zx_u64)-1;
+        for (unsigned int i = 0; i < sizeof(sshd_path); ++i)
+            if (processes[current_process].name[i] != sshd_path[i])
+                return (zx_u64)-1;
+        if (!sshd_authorized_key_ready) {
+            zx_u32 key_size = 0;
+            if (!disk_ready || !fat16_read_file(key_path, sshd_authorized_key,
+                    sizeof(sshd_authorized_key), &key_size) ||
+                key_size != sizeof(sshd_authorized_key)) return (zx_u64)-1;
+            unsigned char nonzero = 0;
+            for (unsigned int i = 0; i < sizeof(sshd_authorized_key); ++i)
+                nonzero |= sshd_authorized_key[i];
+            if (!nonzero) return (zx_u64)-1;
+            sshd_authorized_key_ready = 1;
+        }
+        for (unsigned int i = 0; i < sizeof(sshd_authorized_key); ++i)
+            ((unsigned char *)argument1)[i] = sshd_authorized_key[i];
+        return 0;
+    }
+    if (number == ZX_SYS_SSH_HOSTKEY) {
+        static const char sshd_path[] = "/USR/BIN/SSHD.ELF";
+        static const char key_path[] = "/ETC/SSH/HOSTKEY";
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || !paging_user_range_writable(argument1, 32))
+            return (zx_u64)-1;
+        for (unsigned int i = 0; i < sizeof(sshd_path); ++i)
+            if (processes[current_process].name[i] != sshd_path[i])
+                return (zx_u64)-1;
+        if (!sshd_host_seed_ready) {
+            zx_u32 key_size = 0;
+            int loaded = disk_ready && fat16_read_file(key_path,
+                sshd_host_seed, sizeof(sshd_host_seed), &key_size) &&
+                key_size == sizeof(sshd_host_seed);
+            unsigned char nonzero = 0;
+            if (loaded)
+                for (unsigned int i = 0; i < sizeof(sshd_host_seed); ++i)
+                    nonzero |= sshd_host_seed[i];
+            if (!loaded || !nonzero) {
+                zx_u64 word = 0;
+                for (unsigned int offset = 0; offset < sizeof(sshd_host_seed); offset += 8) {
+                    int ready = 0;
+                    for (unsigned int attempt = 0; attempt < 10; ++attempt)
+                        if (cpu_random_u64(&word)) { ready = 1; break; }
+                    if (!ready) {
+                        for (unsigned int i = 0; i < sizeof(sshd_host_seed); ++i)
+                            sshd_host_seed[i] = 0;
+                        word = 0;
+                        return (zx_u64)-1;
+                    }
+                    for (unsigned int byte = 0; byte < 8; ++byte)
+                        sshd_host_seed[offset + byte] = (unsigned char)(word >> (byte * 8));
+                    word = 0;
+                }
+                if (!disk_ready || !fat16_write_fixed_file(key_path,
+                        sshd_host_seed, sizeof(sshd_host_seed))) {
+                    for (unsigned int i = 0; i < sizeof(sshd_host_seed); ++i)
+                        sshd_host_seed[i] = 0;
+                    return (zx_u64)-1;
+                }
+            }
+            sshd_host_seed_ready = 1;
+        }
+        for (unsigned int i = 0; i < sizeof(sshd_host_seed); ++i)
+            ((unsigned char *)argument1)[i] = sshd_host_seed[i];
+        return 0;
+    }
     if (number == ZX_SYS_RANDOM) {
         if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
             !cpu_rdrand_available || argument1 == 0 || argument2 == 0 ||
@@ -971,11 +1081,49 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         net_poll();
         return 0;
     }
+    if (number == ZX_SYS_NET_CONNECT) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || argument2 == 0 || argument2 > 65535 ||
+            !paging_user_range_mapped(argument1, 4)) return (zx_u64)-1;
+        unsigned char address[4];
+        for (unsigned int i = 0; i < sizeof(address); ++i)
+            address[i] = ((const unsigned char *)argument1)[i];
+        return (zx_u64)net_tcp_connect(address, (unsigned short)argument2,
+                                       processes[current_process].pid);
+    }
+    if (number == ZX_SYS_DNS_RESOLVE) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || argument2 == 0 || argument2 > 253 ||
+            argument3 == 0 || !paging_user_range_mapped(argument1, argument2) ||
+            !paging_user_range_writable(argument3, 4)) return (zx_u64)-1;
+        unsigned char hostname[253], address[4];
+        for (zx_u64 i = 0; i < argument2; ++i)
+            hostname[i] = ((const unsigned char *)argument1)[i];
+        if (!net_dns_resolve(hostname, (unsigned int)argument2, address))
+            return (zx_u64)-1;
+        for (unsigned int i = 0; i < sizeof(address); ++i)
+            ((unsigned char *)argument3)[i] = address[i];
+        return 0;
+    }
     if (number == ZX_SYS_NET_LISTEN) {
         if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
             argument1 == 0 || argument1 > 65535) return (zx_u64)-1;
         return net_tcp_listen((unsigned short)argument1,
                               processes[current_process].pid) ? 0 : (zx_u64)-1;
+    }
+    if (number == ZX_SYS_NET_LISTEN_DYNAMIC) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT)
+            return (zx_u64)-1;
+        unsigned short assigned_port = 0;
+        if (!net_tcp_listen_dynamic(processes[current_process].pid,
+                                    &assigned_port)) return (zx_u64)-1;
+        return assigned_port;
+    }
+    if (number == ZX_SYS_NET_UNLISTEN) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || argument1 > 65535) return (zx_u64)-1;
+        return net_tcp_unlisten((unsigned short)argument1,
+                               processes[current_process].pid) ? 0 : (zx_u64)-1;
     }
     if (number == ZX_SYS_NET_ACCEPT) {
         if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT) return (zx_u64)-1;
@@ -1016,6 +1164,13 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
             return (zx_u64)-1;
         net_poll();
         return (zx_u64)net_tcp_accept_connection(processes[current_process].pid);
+    }
+    if (number == ZX_SYS_NET_ACCEPT_CONNECTION_ON) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || argument1 > 65535) return (zx_u64)-1;
+        net_poll();
+        return (zx_u64)net_tcp_accept_connection_on(
+            (unsigned short)argument1, processes[current_process].pid);
     }
     if (number == ZX_SYS_NET_RECEIVE_CONNECTION) {
         if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
@@ -1094,6 +1249,21 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         const char *user = (const char *)argument1;
         for (zx_u64 i = 0; i < argument2; ++i) message[i] = user[i];
         message[argument2] = '\0';
+        /* Keep SSH transport diagnostics in QEMU's debug log. This is limited
+           to fixed SSHD status strings; remote shell output is never mirrored. */
+        static const char sshd_name[] = "/USR/BIN/SSHD.ELF";
+        unsigned int sshd_name_match = current_process >= 0 &&
+            current_process < ZX_PROCESS_LIMIT;
+        for (unsigned int i = 0; sshd_name_match && i < sizeof(sshd_name); ++i)
+            if (processes[current_process].name[i] != sshd_name[i])
+                sshd_name_match = 0;
+        if (sshd_name_match && argument2 >= 4 &&
+            message[0] == 'S' && message[1] == 'S' &&
+            message[2] == 'H' && message[3] == ' ') {
+            debug_write("ZX Fusion SSHD: ");
+            debug_write(message);
+            debug_write("\r\n");
+        }
         if (zx_gfx_active) {
             for (zx_u64 i = 0; i < argument2; ++i) zx_graphics_character(message[i]);
             zx_graphics_character('\n');
@@ -1605,6 +1775,59 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         if (i == sizeof(path) || !normalize_path(path, resolved_path)) return (zx_u64)-1;
         return fat16_delete_path(resolved_path) ? 0 : (zx_u64)-1;
     }
+    if (number == ZX_SYS_REPLACE_FILE) {
+        char path[64], resolved_path[64];
+        static const char home_prefix[] = "/HOME/";
+        if (argument1 == 0 || argument3 > ZX_SYS_FILE_MAX ||
+            (argument3 && (argument2 == 0 ||
+             !paging_user_range_mapped(argument2, argument3)))) return (zx_u64)-1;
+        unsigned int i = 0;
+        for (; i < sizeof(path); ++i) {
+            if (!paging_user_range_mapped(argument1 + i, 1)) return (zx_u64)-1;
+            path[i] = ((const char *)argument1)[i];
+            if (!path[i]) break;
+        }
+        if (i == sizeof(path) || !normalize_path(path, resolved_path)) return (zx_u64)-1;
+        for (i = 0; i < sizeof(home_prefix) - 1; ++i) {
+            char ch = resolved_path[i];
+            if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
+            if (ch != home_prefix[i]) return (zx_u64)-1;
+        }
+        if (!disk_ready || !fat16_replace_file(resolved_path,
+                (const void *)argument2, (zx_u32)argument3)) return (zx_u64)-1;
+        return 0;
+    }
+    if (number == ZX_SYS_SET_FILE_METADATA) {
+        char path[64], resolved_path[64];
+        static const char home_prefix[] = "/HOME/";
+        if (argument1 == 0 || argument2 > 12 || (argument2 & ~12ULL))
+            return (zx_u64)-1;
+        if ((argument2 & 8u) &&
+            (!argument4 || !paging_user_range_mapped(argument4, 8)))
+            return (zx_u64)-1;
+        unsigned int i = 0;
+        for (; i < sizeof(path); ++i) {
+            if (!paging_user_range_mapped(argument1 + i, 1)) return (zx_u64)-1;
+            path[i] = ((const char *)argument1)[i];
+            if (!path[i]) break;
+        }
+        if (i == sizeof(path) || !normalize_path(path, resolved_path)) return (zx_u64)-1;
+        for (i = 0; i < sizeof(home_prefix) - 1; ++i) {
+            char ch = resolved_path[i];
+            if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
+            if (ch != home_prefix[i]) return (zx_u64)-1;
+        }
+        unsigned int access_time = 0, modification_time = 0;
+        if (argument2 & 8u) {
+            access_time = ((const unsigned int *)argument4)[0];
+            modification_time = ((const unsigned int *)argument4)[1];
+        }
+        if (!disk_ready || !fat16_set_file_metadata(resolved_path,
+                (unsigned int)argument2, (unsigned int)argument3,
+                access_time, modification_time))
+            return (zx_u64)-1;
+        return 0;
+    }
     if (number == ZX_SYS_READ_FILE || number == ZX_SYS_WRITE_FILE) {
         char path[64];
         char resolved_path[64];
@@ -1619,6 +1842,20 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
             return (zx_u64)-1;
         if (!normalize_path(path, resolved_path)) return (zx_u64)-1;
         if (number == ZX_SYS_READ_FILE) {
+            static const char ssh_key_path[] = "/ETC/SSH/HOSTKEY";
+            static const char ssh_password_path[] = "/ETC/SSH/PASSWORD";
+            unsigned int key_path_index = 0, password_path_index = 0;
+            while (resolved_path[key_path_index] && ssh_key_path[key_path_index] &&
+                   resolved_path[key_path_index] == ssh_key_path[key_path_index])
+                ++key_path_index;
+            while (resolved_path[password_path_index] &&
+                   ssh_password_path[password_path_index] &&
+                   resolved_path[password_path_index] == ssh_password_path[password_path_index])
+                ++password_path_index;
+            if ((!resolved_path[key_path_index] && !ssh_key_path[key_path_index]) ||
+                (!resolved_path[password_path_index] &&
+                 !ssh_password_path[password_path_index]))
+                return (zx_u64)-1;
             if (!paging_user_range_writable(argument2, argument3)) return (zx_u64)-1;
             zx_u32 size = 0;
             if (!disk_ready || !fat16_read_file(resolved_path, (void *)argument2,
@@ -1678,7 +1915,7 @@ static void run_application(const char *name) {
         app_fault_vector = 0;
         app_active = 1;
         debug_write("ZX Fusion: entering user application from shell\r\n");
-        user_enter(root_frame->rip, 0xa00000ULL);
+        user_enter(root_frame->rip, ZX_USER_STACK_TOP);
         app_active = 0;
         if (zx_gfx_active) {
             zx_gfx_active = 0;
@@ -2851,6 +3088,12 @@ void kernel_main(zx_boot_info *boot) {
         debug_write("ZX Fusion: AHCI or FAT16 initialization failed\r\n");
         console_error("DISK NOT READY - SYSTEM APPS UNAVAILABLE");
     }
+#if ZX_TEMP_SSHD_AUTOSTART
+    if (disk_ready) {
+        console_ok("TEMPORARY SSHD AUTOSTART");
+        run_application("/USR/BIN/SSHD.ELF");
+    }
+#endif
     console_prompt();
     console_timer_indicator(0);
     for (;;) {

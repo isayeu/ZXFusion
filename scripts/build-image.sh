@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="$ROOT_DIR/build"
-IMAGE="$BUILD_DIR/ZXFusion.img"
+IMAGE="${ZXFUSION_IMAGE:-$BUILD_DIR/ZXFusion.img}"
 EFI_APP="$BUILD_DIR/esp/EFI/BOOT/BOOTX64.EFI"
 KERNEL_BIN="$BUILD_DIR/KERNEL.BIN"
 APP_HELLO="$BUILD_DIR/HELLO.ELF"
@@ -52,6 +52,98 @@ if [[ -f "$IMAGE" ]]; then
   preserve_file "$BUILD_DIR/PROGRAM.BAS" /HOME/PROGRAM.BAS /APPS/PROGRAM.BAS || true
   preserve_file "$BUILD_DIR/GOLFCRS.DAT" /HOME/GOLFCRS.DAT /APPS/GOLFCRS.DAT /APPS/GOLFCOURSE.DAT || true
   preserve_file "$BUILD_DIR/BASICDAT.DAT" /HOME/BASICDAT.DAT /APPS/BASICDAT.DAT || true
+  preserve_file "$BUILD_DIR/SSHD.HOSTKEY" /ETC/SSH/HOSTKEY || true
+  if [[ -z "${ZXFUSION_SSH_PUBLIC_KEYS+x}" && -z "${ZXFUSION_SSH_PUBLIC_KEY+x}" ]]; then
+    preserve_file "$BUILD_DIR/SSHD.AUTHORIZED_KEYS" /ETC/SSH/AUTHKEYS || true
+    if [[ ! -f "$BUILD_DIR/SSHD.AUTHORIZED_KEYS" ]]; then
+      preserve_file "$BUILD_DIR/SSHD.AUTHORIZED_KEY" /ETC/SSH/AUTHKEY /ETC/SSH/AUTHORIZED_KEY || true
+      if [[ -f "$BUILD_DIR/SSHD.AUTHORIZED_KEY" ]]; then
+        cp "$BUILD_DIR/SSHD.AUTHORIZED_KEY" "$BUILD_DIR/SSHD.AUTHORIZED_KEYS"
+      fi
+    fi
+  fi
+  if [[ -z "${ZXFUSION_SSH_PASSWORD+x}" ]]; then
+    preserve_file "$BUILD_DIR/SSHD.PASSWORD" /ETC/SSH/PASSWORD || true
+  fi
+fi
+if [[ -n "${ZXFUSION_SSH_PUBLIC_KEYS+x}" || -n "${ZXFUSION_SSH_PUBLIC_KEY+x}" ]]; then
+  if [[ -n "${ZXFUSION_SSH_PUBLIC_KEYS+x}" ]]; then
+    SSH_PUBLIC_KEYS_INPUT="$ZXFUSION_SSH_PUBLIC_KEYS"
+  else
+    SSH_PUBLIC_KEYS_INPUT="$ZXFUSION_SSH_PUBLIC_KEY"
+  fi
+  python3 - "$BUILD_DIR/SSHD.AUTHORIZED_KEYS" "$BUILD_DIR/SSHD.AUTHORIZED_KEY" "$SSH_PUBLIC_KEYS_INPUT" <<'PY'
+import base64
+import pathlib
+import struct
+import sys
+
+keys = []
+for line_number, line in enumerate(sys.argv[3].splitlines(), 1):
+    line = line.strip()
+    if not line or line.startswith("#"):
+        continue
+    fields = line.split()
+    if len(fields) < 2 or fields[0] != "ssh-ed25519":
+        raise SystemExit(f"authorized key line {line_number} must be an OpenSSH ssh-ed25519 .pub line")
+    try:
+        blob = base64.b64decode(fields[1], validate=True)
+    except Exception as exc:
+        raise SystemExit(f"invalid base64 on authorized key line {line_number}: {exc}")
+    if len(blob) < 4:
+        raise SystemExit(f"invalid Ed25519 key blob on line {line_number}")
+    algorithm_size = struct.unpack_from(">I", blob, 0)[0]
+    offset = 4 + algorithm_size
+    if offset + 4 > len(blob) or blob[4:offset] != b"ssh-ed25519":
+        raise SystemExit(f"key blob algorithm mismatch on authorized key line {line_number}")
+    key_size = struct.unpack_from(">I", blob, offset)[0]
+    offset += 4
+    if key_size != 32 or offset + key_size != len(blob):
+        raise SystemExit(f"Ed25519 key on line {line_number} must contain exactly 32 key bytes")
+    key = blob[offset:]
+    if key not in keys:
+        keys.append(key)
+if len(keys) > 16:
+    raise SystemExit("ZX Fusion supports at most 16 authorized Ed25519 keys")
+keys_path = pathlib.Path(sys.argv[1])
+single_path = pathlib.Path(sys.argv[2])
+if keys:
+    keys_path.write_bytes(b"".join(keys))
+    single_path.write_bytes(keys[0])
+else:
+    keys_path.unlink(missing_ok=True)
+    single_path.unlink(missing_ok=True)
+PY
+fi
+if [[ -f "$BUILD_DIR/SSHD.AUTHORIZED_KEYS" ]]; then
+  python3 - "$BUILD_DIR/SSHD.AUTHORIZED_KEYS" "$BUILD_DIR/SSHD.AUTHORIZED_KEY" <<'PY'
+import pathlib
+import sys
+
+data = pathlib.Path(sys.argv[1]).read_bytes()
+if not data or len(data) % 32 or len(data) > 16 * 32:
+    raise SystemExit("SSHD authorized key list must contain 1 to 16 raw 32-byte Ed25519 keys")
+pathlib.Path(sys.argv[2]).write_bytes(data[:32])
+PY
+else
+  rm -f "$BUILD_DIR/SSHD.AUTHORIZED_KEY"
+fi
+if [[ ! -f "$BUILD_DIR/SSHD.HOSTKEY" || "$(stat -c '%s' "$BUILD_DIR/SSHD.HOSTKEY")" -ne 32 ]]; then
+  truncate -s 32 "$BUILD_DIR/SSHD.HOSTKEY"
+fi
+if [[ -n "${ZXFUSION_SSH_PASSWORD+x}" ]]; then
+  python3 - "$BUILD_DIR/SSHD.PASSWORD" "$ZXFUSION_SSH_PASSWORD" <<'PY'
+import pathlib
+import sys
+
+password = sys.argv[2].encode("ascii")
+if not 1 <= len(password) <= 31 or any(byte < 32 or byte > 126 for byte in password):
+    raise SystemExit("ZXFUSION_SSH_PASSWORD must be 1..31 printable ASCII bytes")
+pathlib.Path(sys.argv[1]).write_bytes(password + bytes(64 - len(password)))
+PY
+elif [[ ! -f "$BUILD_DIR/SSHD.PASSWORD" || "$(stat -c '%s' "$BUILD_DIR/SSHD.PASSWORD")" -ne 64 ]]; then
+  printf 'zx' > "$BUILD_DIR/SSHD.PASSWORD"
+  truncate -s 64 "$BUILD_DIR/SSHD.PASSWORD"
 fi
 if [[ ! -f "$HISTORY_FILE" || "$(stat -c '%s' "$HISTORY_FILE")" -ne 4096 ]]; then
   truncate -s 4096 "$HISTORY_FILE"
@@ -98,6 +190,7 @@ mmd -i "$IMAGE_PARTITION" ::/BOOT
 mmd -i "$IMAGE_PARTITION" ::/USR
 mmd -i "$IMAGE_PARTITION" ::/USR/BIN
 mmd -i "$IMAGE_PARTITION" ::/ETC
+mmd -i "$IMAGE_PARTITION" ::/ETC/SSH
 mmd -i "$IMAGE_PARTITION" ::/HOME
 mmd -i "$IMAGE_PARTITION" ::/MNT
 mmd -i "$IMAGE_PARTITION" ::/TMP
@@ -117,6 +210,14 @@ mcopy -o -i "$IMAGE_PARTITION" "$APP_ZXFM" ::/USR/BIN/ZXFM.ELF
 mcopy -o -i "$IMAGE_PARTITION" "$APP_PROTECT" ::/USR/BIN/PROTECT.ELF
 mcopy -o -i "$IMAGE_PARTITION" "$APP_PROCESS_DEMO" ::/USR/BIN/PROCS.ELF
 mcopy -o -i "$IMAGE_PARTITION" "$APP_SSHD" ::/USR/BIN/SSHD.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$BUILD_DIR/SSHD.HOSTKEY" ::/ETC/SSH/HOSTKEY
+mcopy -o -i "$IMAGE_PARTITION" "$BUILD_DIR/SSHD.PASSWORD" ::/ETC/SSH/PASSWORD
+if [[ -f "$BUILD_DIR/SSHD.AUTHORIZED_KEY" ]]; then
+  mcopy -o -i "$IMAGE_PARTITION" "$BUILD_DIR/SSHD.AUTHORIZED_KEY" ::/ETC/SSH/AUTHKEY
+fi
+if [[ -f "$BUILD_DIR/SSHD.AUTHORIZED_KEYS" ]]; then
+  mcopy -o -i "$IMAGE_PARTITION" "$BUILD_DIR/SSHD.AUTHORIZED_KEYS" ::/ETC/SSH/AUTHKEYS
+fi
 mcopy -o -i "$IMAGE_PARTITION" "$ROOT_DIR/tests/fixtures/zxfm/DELETE.ME" ::/VAR/LIB/ZXFM/DELTEST/DELETE.ME
 mcopy -o -i "$IMAGE_PARTITION" "$ROOT_DIR/tests/fixtures/zxfm/COPY1.TXT" ::/VAR/LIB/ZXFM/DELTEST/COPY1.TXT
 mcopy -o -i "$IMAGE_PARTITION" "$ROOT_DIR/tests/fixtures/zxfm/COPY2.TXT" ::/VAR/LIB/ZXFM/DELTEST/COPY2.TXT

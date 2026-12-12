@@ -35,6 +35,15 @@ int zx_get_pid(void);
 int zx_net_poll(void);
 /* Legacy single-connection calls. New servers should use the handle API. */
 int zx_tcp_listen(unsigned short port);
+/* Allocate an available unprivileged TCP port; returns its number or -1. */
+int zx_tcp_listen_dynamic(void);
+/* Stop listening on a port previously registered by this process. */
+int zx_tcp_unlisten(unsigned short port);
+/* Connect to an IPv4 peer and return a handle, or -1 on failure. */
+int zx_tcp_connect(const unsigned char address[4], unsigned short port);
+/* Resolve a DNS hostname to IPv4; names are length-delimited, max 253 bytes. */
+int zx_dns_resolve(const unsigned char *hostname, unsigned int hostname_length,
+                   unsigned char address[4]);
 int zx_tcp_accept(void); /* 1 when accepted, 0 while pending, -1 on error */
 /* Returns 0 when empty, -2 at peer EOF, or a positive byte count. */
 int zx_tcp_receive(unsigned char *buffer, unsigned int capacity);
@@ -43,6 +52,7 @@ int zx_tcp_send(const unsigned char *buffer, unsigned int length);
 int zx_tcp_close(void);
 /* Handle-based TCP API: up to four simultaneous clients per listener. */
 int zx_tcp_accept_connection(void); /* handle >0, 0 pending, -1 error */
+int zx_tcp_accept_connection_on(unsigned short port); /* accept from one listener */
 int zx_tcp_receive_connection(unsigned int handle, unsigned char *buffer,
                               unsigned int capacity);
 int zx_tcp_send_connection(unsigned int handle, const unsigned char *buffer,
@@ -51,6 +61,12 @@ int zx_tcp_close_connection(unsigned int handle);
 /* Fill up to ZX_SYS_RANDOM_MAX bytes from the CPU random-number source.
    Returns 0 on success and -1 when unavailable or invalid; never falls back. */
 int zx_random(unsigned char *buffer, unsigned int length);
+/* Kernel-managed persistent Ed25519 seed; only SSHD.ELF may call this. */
+int zx_sshd_hostkey(unsigned char seed[32]);
+/* Kernel-managed SSH password; only SSHD.ELF may call this. */
+int zx_sshd_password(unsigned char password[32]);
+/* Optional account key; returns nonzero when public-key auth is disabled. */
+int zx_sshd_authorized_key(unsigned char public_key[32]);
 
 /* Return ASCII, editing keys, an arrow/Esc key constant, or 0 when empty. */
 int zx_get_key(void);
@@ -68,6 +84,10 @@ int zx_put_char(int character);
 /* Read an existing FAT16 file, or replace a preallocated file of equal size. */
 int zx_read_file(const char *path, char *buffer, zx_size_t capacity);
 int zx_write_file(const char *path, const char *buffer, zx_size_t length);
+/* Atomically create or replace a file in the user's home filesystem. */
+int zx_replace_file(const char *path, const char *buffer, zx_size_t length);
+int zx_set_file_metadata(const char *path, unsigned int flags,
+                         unsigned int mode, const unsigned int times[2]);
 int zx_getcwd(char *buffer, zx_size_t capacity);
 /* Return free and total allocatable FAT16 data space for a volume path. */
 int zx_get_disk_space(const char *path, zx_disk_space *space);

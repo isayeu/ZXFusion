@@ -82,7 +82,9 @@ static int valid_ssh_ident(const unsigned char *line, unsigned long length,
         return 0;
     for (i = software_start; i < software_end; ++i) {
         unsigned char ch = line[i];
-        if (ch < 33 || ch > 126 || ch == '-')
+        /* softwareversion is printable US-ASCII with no whitespace; hyphens
+           are legal (RFC 4253), including in vendor and product names. */
+        if (ch < 33 || ch > 126)
             return 0;
     }
     if (software_end < length) {

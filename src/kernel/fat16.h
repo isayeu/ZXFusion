@@ -8,6 +8,10 @@ int fat16_vdisk_available(void);
 int fat16_read_app(const char *path, void *buffer, zx_u32 capacity, zx_u32 *size);
 int fat16_read_fixed_file(const char *path, void *buffer, zx_u32 capacity, zx_u32 *size);
 int fat16_write_fixed_file(const char *path, const void *buffer, zx_u32 size);
+int fat16_replace_file(const char *path, const void *buffer, zx_u32 size);
+int fat16_set_file_metadata(const char *path, unsigned int flags,
+                            unsigned int mode, unsigned int access_time,
+                            unsigned int modification_time);
 int fat16_read_file(const char *path, void *buffer, zx_u32 capacity, zx_u32 *size);
 int fat16_list_directory(const char *path, char *names, unsigned char *is_directory,
                          zx_u32 *file_sizes, zx_u32 max_entries);

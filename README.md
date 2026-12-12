@@ -50,8 +50,17 @@ kernel/user boundaries. This does not imply Linux ABI or POSIX compatibility.
 - Intel E1000 Ethernet driver for QEMU, static QEMU user-mode IPv4, ARP, and
   ICMP `ping` diagnostics, plus loopback-forwarded read-only UDP/TCP status
   queries and a TCP socket API for up to four concurrent clients. General-purpose
-  networking and DHCP are not implemented yet. `sshd` currently launches a
-  temporary TCP command-service placeholder; it does not speak SSH yet.
+  networking and DHCP are not implemented yet. The kernel also has bounded
+  outbound TCP connections for SSH local forwarding. `sshd` supports SSH-2.0 with
+  Curve25519/Ed25519, AES-128/192/256-CTR, HMAC-SHA-256/512 including
+  OpenSSH Encrypt-then-MAC, password,
+  keyboard-interactive and optional
+  public-key authentication, basic shell/exec channels, SFTP v3, and verified
+  OpenSSH `scp` transfers. OpenSSH local `-L` forwarding supports one
+  `direct-tcpip` IPv4-literal target per session. The SSH shell offers per-session
+  `pwd`/`cd`, filesystem-backed `ls`/`cat`, and PTY echo/edit keys.
+  Run `make test-sshd` for the protocol check and
+  `python3 scripts/sshd-check.py` for OpenSSH integration.
 - Native process calls: `zx_spawn`, `zx_yield`, and `zx_sleep`; each process
   has an independent address space and stack.
 
@@ -73,6 +82,9 @@ make image
 ./scripts/run-qemu.sh
 ```
 
+To build or boot a separate image without replacing the default disk, set
+`ZXFUSION_IMAGE=build/ZXFusion-debug.img` for either command.
+
 The build creates `build/ZXFusion.img`; the launcher uses KVM when available
 and otherwise falls back to QEMU's software emulation. The generated disk image
 is disposable build output; keep personal files outside it. The launcher
@@ -83,7 +95,13 @@ that snapshot.
 The launcher routes PC-speaker audio through PulseAudio by default. Override
 the backend with `ZXFUSION_AUDIO_DRIVER=pipewire`, `alsa`, or `sdl`; use `none`
 for silent/headless runs. `HEADLESS=1` starts QEMU without a display. For GDB
-startup debugging, set `DEBUG=1`.
+startup debugging, set `DEBUG=1`. The launcher creates a local QMP control
+socket at `build/qmp.sock` by default; set `ZXFUSION_QMP_SOCKET` to choose a
+different path. A local controller can inspect or stop the VM; restarting is
+done by launching the same script again. The kernel temporarily starts
+`/USR/BIN/SSHD.ELF` during
+boot so the service is available for remote debugging; it returns to the shell
+if the service exits.
 
 ## Try it / Быстрый старт
 
@@ -144,12 +162,20 @@ the demo starts `HELLO.ELF` as a child, then sleeps and resumes several times.
 Run `net` to show the emulated adapter's MAC address, or `ping 10.0.2.2` to
 check the QEMU user-mode network. While the VM is running, `python3
 scripts/net-status.py` reads its text status over TCP (`--udp` selects UDP). See
-[Networking](docs/NETWORKING.md) for the current network scope and SSH roadmap.
-Run `sshd` from any current directory to start the temporary service at
-`/USR/BIN/SSHD.ELF` on guest port 2322. It displays each client's text request
-in the guest terminal and supports `HELP`, `PING`, `STATUS`, `ECHO text`, and
-`QUIT`. This placeholder is not an SSH protocol daemon. Connect from the host
-with `nc 127.0.0.1 2322` while QEMU is running.
+[Networking](docs/NETWORKING.md) for the current network scope and SSH limits.
+Run `sshd` from any current directory to start the SSH server at
+`/USR/BIN/SSHD.ELF` on guest port 2322. It supports Curve25519 key exchange,
+Ed25519 host signatures, AES-128/192/256-CTR with HMAC-SHA-256/512 transport
+(including OpenSSH Encrypt-then-MAC), password and keyboard-interactive
+authentication (plus up to 16 configured Ed25519 public keys),
+and basic shell/exec channels. To configure a key, set
+`ZXFUSION_SSH_PUBLIC_KEYS` to newline-separated OpenSSH `.pub` lines during
+`make image` (`ZXFUSION_SSH_PUBLIC_KEY` remains available for one key).
+The development account is
+`zx` with password `zx`; set `ZXFUSION_SSH_PASSWORD` when rebuilding to change
+it. Run `python3 scripts/sshd-check.py` to exercise OpenSSH and the legacy
+text diagnostics through the host-forwarded port. See
+[Networking](docs/NETWORKING.md) for algorithm and shell details.
 
 See [CHANGELOG.md](CHANGELOG.md) for the major development milestones.
 
@@ -172,15 +198,16 @@ work can be reviewed and built without that listing.
 ## Project status / Статус проекта
 
 ZX Fusion supports up to four scheduled user processes and a basic QEMU E1000
-network path with an early TCP API for up to four clients; general-purpose TCP/IP and
-SSH remain future work.
+network path with an early TCP API for up to four clients. General-purpose
+TCP/IP is still in development. SSH supports encrypted password sessions, with
+a remote shell limited to its built-in command set.
 Full Spectrum 48K/128K behavior and Z80 binary compatibility are future work.
 Storage is FAT16; `/MNT/VDISK` is currently read-only and recreated from the host
 folder for each QEMU launch.
 
 ZX Fusion запускает до четырёх пользовательских процессов по планировщику и
 имеет базовый сетевой путь E1000 для QEMU и ранний TCP API до четырёх клиентов;
-TCP/IP общего назначения и SSH остаются дальнейшей работой.
+TCP/IP общего назначения и расширение SSH shell остаются дальнейшей работой.
 Полная совместимость со Spectrum 48K/128K и запуск Z80-программ — дальнейшая работа.
 Файловая система — FAT16; `/MNT/VDISK` доступен только для чтения и заново
 формируется из каталога хоста при каждом запуске QEMU.

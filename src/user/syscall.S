@@ -58,6 +58,34 @@ zx_tcp_listen:
     int $0x80
     ret
 
+.global zx_tcp_listen_dynamic
+.type zx_tcp_listen_dynamic, @function
+zx_tcp_listen_dynamic:
+    movq $ZX_SYS_NET_LISTEN_DYNAMIC, %rax
+    int $0x80
+    ret
+
+.global zx_tcp_unlisten
+.type zx_tcp_unlisten, @function
+zx_tcp_unlisten:
+    movq $ZX_SYS_NET_UNLISTEN, %rax
+    int $0x80
+    ret
+
+.global zx_tcp_connect
+.type zx_tcp_connect, @function
+zx_tcp_connect:
+    movq $ZX_SYS_NET_CONNECT, %rax
+    int $0x80
+    ret
+
+.global zx_dns_resolve
+.type zx_dns_resolve, @function
+zx_dns_resolve:
+    movq $ZX_SYS_DNS_RESOLVE, %rax
+    int $0x80
+    ret
+
 .global zx_tcp_accept
 .type zx_tcp_accept, @function
 zx_tcp_accept:
@@ -93,6 +121,13 @@ zx_tcp_accept_connection:
     int $0x80
     ret
 
+.global zx_tcp_accept_connection_on
+.type zx_tcp_accept_connection_on, @function
+zx_tcp_accept_connection_on:
+    movq $ZX_SYS_NET_ACCEPT_CONNECTION_ON, %rax
+    int $0x80
+    ret
+
 .global zx_tcp_receive_connection
 .type zx_tcp_receive_connection, @function
 zx_tcp_receive_connection:
@@ -118,6 +153,27 @@ zx_tcp_close_connection:
 .type zx_random, @function
 zx_random:
     movq $ZX_SYS_RANDOM, %rax
+    int $0x80
+    ret
+
+.global zx_sshd_hostkey
+.type zx_sshd_hostkey, @function
+zx_sshd_hostkey:
+    movq $ZX_SYS_SSH_HOSTKEY, %rax
+    int $0x80
+    ret
+
+.global zx_sshd_password
+.type zx_sshd_password, @function
+zx_sshd_password:
+    movq $ZX_SYS_SSH_PASSWORD, %rax
+    int $0x80
+    ret
+
+.global zx_sshd_authorized_key
+.type zx_sshd_authorized_key, @function
+zx_sshd_authorized_key:
+    movq $ZX_SYS_SSH_AUTHORIZED_KEY, %rax
     int $0x80
     ret
 
@@ -167,6 +223,20 @@ zx_read_file:
 .type zx_write_file, @function
 zx_write_file:
     movq $ZX_SYS_WRITE_FILE, %rax
+    int $0x80
+    ret
+
+.global zx_replace_file
+.type zx_replace_file, @function
+zx_replace_file:
+    movq $ZX_SYS_REPLACE_FILE, %rax
+    int $0x80
+    ret
+
+.global zx_set_file_metadata
+.type zx_set_file_metadata, @function
+zx_set_file_metadata:
+    movq $ZX_SYS_SET_FILE_METADATA, %rax
     int $0x80
     ret
 

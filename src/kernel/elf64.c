@@ -10,7 +10,8 @@ typedef struct {
     zx_u64 physical_address;
 } loaded_page;
 
-static loaded_page loaded_pages[512];
+/* The 8–12 MiB user window contains 1024 4 KiB pages. */
+static loaded_page loaded_pages[1024];
 static unsigned int loaded_page_count;
 
 typedef struct __attribute__((packed)) {
@@ -88,8 +89,8 @@ int elf64_load(const void *image, zx_u64 image_size, zx_u64 *entry) {
     for (zx_u16 i = 0; i < header->program_count; ++i) {
         const elf64_program *program = &programs[i];
         if (program->type != 1 || program->memory_size == 0) continue;
-        if (program->virtual_address < 0x800000ULL || program->virtual_address >= 0xa00000ULL ||
-            program->memory_size > 0xa00000ULL - program->virtual_address)
+        if (program->virtual_address < 0x800000ULL || program->virtual_address >= 0xc00000ULL ||
+            program->memory_size > 0xc00000ULL - program->virtual_address)
             return 0;
         zx_u64 first = program->virtual_address & ~4095ULL;
         zx_u64 last = (program->virtual_address + program->memory_size + 4095ULL) & ~4095ULL;

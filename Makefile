@@ -31,8 +31,12 @@ USER_SSH_PACKET_OBJ := $(BUILD_DIR)/ssh-packet-user.o
 USER_SSH_TRANSPORT_OBJ := $(BUILD_DIR)/ssh-transport-user.o
 USER_X25519_OBJ := $(BUILD_DIR)/x25519-user.o
 USER_SSH_KEX_OBJ := $(BUILD_DIR)/ssh-kex-user.o
+USER_AES_OBJ := $(BUILD_DIR)/aes128-user.o
+USER_SHA512_OBJ := $(BUILD_DIR)/sha512-user.o
+USER_ED25519_OBJ := $(BUILD_DIR)/ed25519-user.o
+USER_CHACHAPOLY_OBJ := $(BUILD_DIR)/ssh-chachapoly-user.o
 
-.PHONY: all image run crypto test-crypto clean
+.PHONY: all image run crypto test-crypto test-sshd clean
 
 all: image
 
@@ -40,7 +44,7 @@ image: crypto $(EFI_APP) $(KERNEL_BIN) $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(A
 	./scripts/build-image.sh
 
 # Build the freestanding SSH crypto and transport components for user-space apps.
-crypto: $(USER_SHA256_OBJ) $(USER_DRBG_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ)
+crypto: $(USER_SHA256_OBJ) $(USER_SHA512_OBJ) $(USER_ED25519_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ)
 
 test-crypto:
 	@mkdir -p $(BUILD_DIR)
@@ -49,6 +53,44 @@ test-crypto:
 		src/user/crypto/x25519.c src/user/crypto/sha256.c \
 		src/user/crypto/hmac_drbg.c -o $(BUILD_DIR)/test-crypto-ssh-kex
 	$(BUILD_DIR)/test-crypto-ssh-kex
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user/crypto \
+		tests/crypto-ssh-packet.c src/user/crypto/aes128.c \
+		src/user/crypto/ssh_packet.c src/user/crypto/hmac_drbg.c \
+		src/user/crypto/sha256.c src/user/crypto/sha512.c \
+		-o $(BUILD_DIR)/test-crypto-ssh-packet
+	$(BUILD_DIR)/test-crypto-ssh-packet
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user/crypto \
+		tests/crypto-sha512.c src/user/crypto/sha512.c -o $(BUILD_DIR)/test-sha512
+	$(BUILD_DIR)/test-sha512
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user/crypto \
+		tests/crypto-ed25519.c src/user/crypto/ed25519.c \
+		src/user/crypto/sha512.c -o $(BUILD_DIR)/test-ed25519
+	$(BUILD_DIR)/test-ed25519
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user/crypto \
+		tests/ssh-transport.c src/user/crypto/aes128.c \
+		src/user/crypto/ssh_transport.c \
+		src/user/crypto/ssh_packet.c src/user/crypto/hmac_drbg.c \
+		src/user/crypto/sha256.c src/user/crypto/sha512.c \
+		-o $(BUILD_DIR)/test-ssh-transport
+	$(BUILD_DIR)/test-ssh-transport
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user/crypto \
+		tests/crypto-ssh-chachapoly.c src/user/crypto/ssh_chachapoly.c \
+		src/user/crypto/hmac_drbg.c src/user/crypto/sha256.c \
+		-o $(BUILD_DIR)/test-crypto-ssh-chachapoly
+	$(BUILD_DIR)/test-crypto-ssh-chachapoly
+
+test-sshd:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror \
+		-Isrc/user/include -Isrc/user/crypto tests/sshd-protocol.c \
+		src/user/sshd.c src/user/crypto/aes128.c \
+		src/user/crypto/ssh_transport.c \
+		src/user/crypto/ssh_kex.c src/user/crypto/x25519.c \
+		src/user/crypto/ssh_packet.c src/user/crypto/hmac_drbg.c \
+		src/user/crypto/sha256.c src/user/crypto/ed25519.c \
+		src/user/crypto/sha512.c src/user/crypto/ssh_chachapoly.c \
+		-o $(BUILD_DIR)/test-sshd-protocol
+	$(BUILD_DIR)/test-sshd-protocol
 
 $(BUILD_DIR)/uefi.obj: src/boot/uefi.c src/boot/bootinfo.h
 	@mkdir -p $(BUILD_DIR)
@@ -124,13 +166,37 @@ $(USER_SHA256_OBJ): src/user/crypto/sha256.c src/user/crypto/sha256.h
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/crypto -c $< -o $@
 
+$(USER_SHA512_OBJ): src/user/crypto/sha512.c src/user/crypto/sha512.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/crypto -c $< -o $@
+
+$(USER_ED25519_OBJ): src/user/crypto/ed25519.c src/user/crypto/ed25519.h src/user/crypto/sha512.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/crypto -c $< -o $@
+
+$(USER_CHACHAPOLY_OBJ): src/user/crypto/ssh_chachapoly.c src/user/crypto/ssh_chachapoly.h src/user/crypto/ssh_packet.h src/user/crypto/hmac_drbg.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/crypto -c $< -o $@
+
 $(USER_DRBG_OBJ): src/user/crypto/hmac_drbg.c src/user/crypto/hmac_drbg.h src/user/crypto/sha256.h src/user/include/zxos.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/crypto -Isrc/user/include -c $< -o $@
 
-$(USER_SSH_PACKET_OBJ): src/user/crypto/ssh_packet.c src/user/crypto/ssh_packet.h src/user/crypto/hmac_drbg.h src/user/crypto/sha256.h
+$(USER_AES_OBJ): src/user/crypto/aes128.c src/user/crypto/aes128.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/crypto -c $< -o $@
+
+$(USER_SSH_PACKET_OBJ): src/user/crypto/ssh_packet.c src/user/crypto/ssh_packet.h src/user/crypto/aes128.h src/user/crypto/hmac_drbg.h src/user/crypto/sha256.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
@@ -172,14 +238,14 @@ $(APP_PROTECT): $(BUILD_DIR)/protect-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_O
 $(APP_PROCESS_DEMO): $(BUILD_DIR)/process-demo-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) src/user/app.ld
 	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/process-demo-user.o
 
-$(BUILD_DIR)/sshd-user.o: src/user/sshd.c src/user/include/zxos.h src/abi/syscall.h
+$(BUILD_DIR)/sshd-user.o: src/user/sshd.c src/user/include/zxos.h src/abi/syscall.h src/user/crypto/ssh_chachapoly.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
-$(APP_SSHD): $(BUILD_DIR)/sshd-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/sshd-user.o
+$(APP_SSHD): $(BUILD_DIR)/sshd-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(USER_SHA256_OBJ) $(USER_SHA512_OBJ) $(USER_ED25519_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(USER_SHA256_OBJ) $(USER_SHA512_OBJ) $(USER_ED25519_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) $(BUILD_DIR)/sshd-user.o
 
 $(KERNEL_ENTRY_OBJ): src/kernel/entry.S
 	@mkdir -p $(BUILD_DIR)
@@ -228,4 +294,4 @@ run: image
 
 clean:
 	rm -f $(BUILD_DIR)/uefi.obj $(KERNEL_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(BUILD_DIR)/hello-user.o $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/draw-user.o $(BUILD_DIR)/mc-user.o $(BUILD_DIR)/MC.ELF $(BUILD_DIR)/zxfm-user.o $(BUILD_DIR)/protect-user.o $(BUILD_DIR)/process-demo-user.o $(BUILD_DIR)/sshd-user.o $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_SSHD) $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_FAT_OBJ) \
-		$(KERNEL_ELF) $(KERNEL_BIN) $(EFI_APP) $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(USER_SHA256_OBJ) $(USER_DRBG_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) $(KERNEL_NET_OBJ) $(DISK_IMAGE)
+		$(KERNEL_ELF) $(KERNEL_BIN) $(EFI_APP) $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(USER_SHA256_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) $(KERNEL_NET_OBJ) $(DISK_IMAGE)

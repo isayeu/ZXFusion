@@ -8,6 +8,7 @@ typedef struct {
     zx_u64 *pdpt;
     zx_u64 *directory;
     zx_u64 *user_table;
+    zx_u64 *user_table_high;
 } zx_address_space;
 
 void paging_init(void);
