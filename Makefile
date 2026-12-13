@@ -36,7 +36,7 @@ USER_SHA512_OBJ := $(BUILD_DIR)/sha512-user.o
 USER_ED25519_OBJ := $(BUILD_DIR)/ed25519-user.o
 USER_CHACHAPOLY_OBJ := $(BUILD_DIR)/ssh-chachapoly-user.o
 
-.PHONY: all image run crypto test-crypto test-sshd clean
+.PHONY: all image run crypto test-crypto test-sshd test-basic-numeric clean
 
 all: image
 
@@ -91,6 +91,13 @@ test-sshd:
 		src/user/crypto/sha512.c src/user/crypto/ssh_chachapoly.c \
 		-o $(BUILD_DIR)/test-sshd-protocol
 	$(BUILD_DIR)/test-sshd-protocol
+
+test-basic-numeric:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections \
+		-fdata-sections -Isrc/user/include tests/basic-numeric.c \
+		-Wl,--gc-sections -o $(BUILD_DIR)/test-basic-numeric
+	$(BUILD_DIR)/test-basic-numeric
 
 $(BUILD_DIR)/uefi.obj: src/boot/uefi.c src/boot/bootinfo.h
 	@mkdir -p $(BUILD_DIR)

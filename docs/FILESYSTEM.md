@@ -14,6 +14,7 @@ filesystem, not a Linux filesystem or POSIX environment.
 | `/MNT/VDISK` | Read-only FAT16 snapshot of the host `vdisk/` directory in QEMU |
 | `/TMP` | Reserved for temporary files |
 | `/VAR/LOG/SHELL.HST` | Persistent shell command history |
+| `/VAR/LOG/SSHD.LOG` | Persistent SSH protocol and client activity log; created on first SSHD event |
 | `/VAR/LIB/ZXFM/DELTEST` | Disposable ZXFM file-operation fixtures |
 
 The system disk is FAT16. Names are case-insensitive and limited to the FAT

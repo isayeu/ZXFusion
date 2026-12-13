@@ -7,6 +7,7 @@
 .extern scheduler_syscall_exit
 .extern scheduler_syscall_switch
 .extern scheduler_has_live_processes
+.extern scheduler_idle_safe
 
 .macro ISR_NO_ERROR vector
 .global isr\vector
@@ -123,6 +124,8 @@ isr_schedule_fault:
     movq %r12, %rdi
     andq $-16, %rsp
     call scheduler_fault
+    cmpq $1, %rax
+    je user_return_from_ring3
     testq %rax, %rax
     jz scheduler_wait_idle
     movq %rax, %rsp
@@ -267,6 +270,8 @@ syscall_schedule_exit:
     movq %rsp, %rdi
     andq $-16, %rsp
     call scheduler_syscall_exit
+    cmpq $1, %rax
+    je user_return_from_ring3
     testq %rax, %rax
     jz scheduler_wait_idle
     movq %rax, %rsp
@@ -289,9 +294,11 @@ scheduler_wait_idle:
     testq %rax, %rax
     jz user_return_from_ring3
 1:
+    movb $1, scheduler_idle_safe(%rip)
     sti
     hlt
     cli
+    movb $0, scheduler_idle_safe(%rip)
     andq $-16, %rsp
     call scheduler_has_live_processes
     testq %rax, %rax

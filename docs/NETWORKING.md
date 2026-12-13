@@ -16,7 +16,8 @@ ping 10.0.2.2
 ```
 
 `net` prints the E1000 MAC address. `ping` uses ARP to resolve the local target
-or gateway and sends an IPv4 ICMP echo request. The current implementation does
+or gateway and sends an IPv4 ICMP echo request. The SSH shell exposes the same
+connectivity check as `ping A.B.C.D` and reports the reply time in milliseconds. The current implementation does
 not provide DHCP or a general routing table. A basic IPv4 DNS resolver is
 available for SSH forwarding. The TCP API supports one
 listener with up to four simultaneous clients and bounded nonblocking I/O.
@@ -50,9 +51,11 @@ completed connection in TIME_WAIT for two seconds. If an owning app exits or a
 connection expires, the kernel sends RST|ACK and releases its slot. Established
 connections idle for ten minutes are reclaimed. The original single-connection
 calls remain available for older applications. Apps must call `zx_net_poll()` or
-`zx_yield()` cooperatively while waiting. `/USR/BIN/SSHD.ELF` runs on guest port
-2322. It starts automatically during boot for development access, and can
-also be started from any directory with `sshd`. It supports SSH-2.0 with
+`zx_yield()` cooperatively while waiting. `/USR/BIN/SSHD.ELF` runs as a
+background user process on guest port 2322 and starts automatically when the
+disk is ready. The kernel time-slices it with the local shell's idle context, so
+SSH does not consume local keyboard input. Use `sshd status`, `sshd stop`,
+`sshd start`, or `sshd restart` in the local shell. SSHD supports SSH-2.0 with
 `curve25519-sha256` and its `@libssh.org` alias, Ed25519 host keys,
 `chacha20-poly1305@openssh.com`, `aes128-ctr`, `aes192-ctr`, and
 `aes256-ctr`, plus
@@ -83,12 +86,25 @@ and orderly disconnects. The initial exchange advertises Ed25519 through
 sizes and handles window adjustments. The PTY reads terminal echo,
 canonical-input, and signal modes; it supports character echo, Backspace,
 Ctrl+C, and Ctrl+D. Resize requests are accepted, though the ZX text console
-still has a fixed layout. The remote shell provides `help`, per-session `pwd`
-and `cd`, filesystem-backed `ls` and text `cat` (files up to 1400 bytes),
-whitelisted per-session `TERM`, `LANG`, and `LC_*` variables through `env`,
-`status`, `ping`, `echo TEXT`, and `exit`.
-It is not yet a general-purpose command interpreter and does not launch BASIC
-or native apps. The server supports up to four simultaneous clients. The QEMU
+still has a fixed layout. The account `zx` has administrator access to the
+filesystem through SSH shell and SFTP. Its initial working directory is
+`/HOME`; `cd /` exposes the full system tree. The shell provides `help`,
+`clear`, `pwd`, `ls`, `cd`, `cat`, `mkdir`, `rm`, `cp`, `mv`, `df`, `hostname`,
+`uptime`, `basic`, `run`, `ping`, `env`, `status`, `echo`, and `exit`. ELF
+applications in `/USR/BIN` can also be started by name (for example, `HELLO` or
+`BASIC`) or by path, with interactive text I/O attached to the SSH channel;
+application arguments are not supported yet. `cat` is limited
+to text files up to 1400 bytes; SFTP handles larger files and binary transfers.
+The kernel continues to protect the SSH private host key and password from file
+reads. `basic` and `run ELF` start native processes attached to a kernel-managed SSH
+PTY, so text input/output, line editing, Ctrl+C, and Ctrl+D travel through the
+SSH channel. ANSI clear-screen and cursor-editing sequences are used for text
+apps. ZX bitmap graphics and ZXFM's full-screen drawing API are not streamed to
+a text terminal; those calls fail for PTY-attached apps instead of changing the
+local VM display. Arbitrary POSIX commands and pipelines are not implemented.
+The kernel currently has four process slots, one occupied by SSHD while it is
+running, so at most three children can run alongside it. The server supports
+up to four simultaneous clients. The QEMU
 launcher forwards to host `127.0.0.1:2322` by default; host ports can be
 overridden with `ZXFUSION_SSH_HOST_PORT` and `ZXFUSION_NET_HOST_PORT`.
 OpenSSH checks can be run with:
@@ -119,9 +135,12 @@ ECHO text  return the text after ECHO
 QUIT       return BYE and close this client
 ```
 
-The guest terminal logs client connections and SSH protocol milestones.
-Diagnostic commands are matched without regard to case. Non-text and overlong
-requests receive an error. Press `Q` or Escape in the guest to stop the service.
+SSHD protocol milestones are persisted in `/VAR/LOG/SSHD.LOG` (the newest
+roughly 4 KiB are retained); each line begins with uptime in PIT ticks. SSHD
+messages are no longer printed over the local console. View the log with
+`cat /VAR/LOG/SSHD.LOG`. Diagnostic commands are matched without regard to
+case. Non-text and overlong
+requests receive an error. Stop the service from the local shell with `sshd stop`.
 A peer FIN reports EOF for receive, while the app may still send queued
 response data before closing its side.
 
@@ -158,12 +177,9 @@ SSH `exec` requests return only the command's output and an `exit-status`; an
 unknown command returns 127. The interactive shell keeps its own banner and
 prompt.
 
-Current SSH limitations: the only account is `zx`; the built-in shell has a
-fixed command set; and it cannot launch other ZX Fusion programs or forward an
-arbitrary terminal to the kernel shell. An authenticated SSH session is confined
-to `/HOME`: its initial working directory is `/HOME`, and shell and SFTP path
-operations reject paths that normalize outside that tree. SFTP can list the
-home directory itself but cannot replace or remove it. Each SSH transport supports up to four
+Current SSH limitations: the only account is `zx`; the shell supports a fixed
+set of ZX Fusion commands rather than POSIX shell syntax; ELF applications do
+not yet receive command-line arguments. Each SSH transport supports up to four
 simultaneous channels with isolated session and SFTP state. The kernel maps a
 4 MiB user region from 8 to 12 MiB and reserves the top 32 KiB for the user
 stack; SSHD's larger per-channel state fits below that stack. OpenSSH local `-L`
@@ -188,8 +204,11 @@ HTTP endpoint, pass `--dns-forward-host example.com` (and optionally
 `--dns-forward-port`).
 SFTP v3 supports path resolution,
 metadata, directory listing, downloads, uploads, file/directory removal,
-directory creation, and rename within `/HOME`. File writes are committed on
-handle close through a staged FAT16 replacement; files are limited to 32 KiB
+directory creation, and rename across the system filesystem. The `zx` SSH
+account is an administrator; only the root directory itself cannot be replaced
+or removed, and the SSH host key and login password remain protected from file
+reads. File writes are committed on handle close through a staged FAT16
+replacement; files are limited to 32 KiB
 per file. OpenSSH's current `scp` client is verified in its default SFTP mode,
 including `scp -p` metadata preservation. The legacy SCP protocol selected by
 `scp -O` and additional algorithm families are not implemented. OpenSSH tests

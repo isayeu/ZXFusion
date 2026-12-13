@@ -452,10 +452,10 @@ def check_openssh(host: str, port: int, timeout: float, password: str,
     if result.returncode != 0:
         raise RuntimeError(f"OpenSSH command failed ({result.returncode}): {result.stderr.strip()}")
     if "ZX Fusion remote command" in result.stdout or \
-       "Commands: help, pwd, ls [PATH], cd [PATH], cat FILE, env, status, ping, echo TEXT, exit" not in result.stdout:
+       "ZX Fusion system shell (zx administrator)" not in result.stdout:
         raise RuntimeError(f"unexpected OpenSSH command output: {result.stdout!r}")
     print("SSHD OpenSSH AES-128-CTR session OK")
-    with tempfile.TemporaryDirectory(prefix="zxfusion-sshd-home-guard-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="zxfusion-sshd-system-access-") as temporary:
         askpass = pathlib.Path(temporary) / "askpass"
         askpass.write_text("#!/bin/sh\nprintf '%s\\n' \"$ZXFUSION_SSH_PASSWORD\"\n")
         askpass.chmod(0o700)
@@ -474,14 +474,14 @@ def check_openssh(host: str, port: int, timeout: float, password: str,
             env=guard_environment, check=False,
         )
     if private_file_probe.returncode != 1 or \
-       "cat: invalid path" not in private_file_probe.stdout or \
-       "zx" in private_file_probe.stdout:
+       "cat: file missing, binary, or over 1400 bytes" not in private_file_probe.stdout or \
+       "zx" in private_file_probe.stdout.lower():
         raise RuntimeError(
-            "SSH shell did not deny a path outside /HOME: "
+            "SSH shell exposed protected SSH credentials: "
             f"{private_file_probe.returncode}, {private_file_probe.stdout!r}, "
             f"{private_file_probe.stderr!r}"
         )
-    print("SSHD filesystem access confined to /HOME")
+    print("SSHD system tree accessible; SSH credentials remain protected")
     if aes192_result.returncode != 0 or "Commands: help" not in aes192_result.stdout:
         raise RuntimeError(
             "OpenSSH AES-192-CTR/HMAC-SHA-512 session failed: "
@@ -707,7 +707,7 @@ def check_openssh(host: str, port: int, timeout: float, password: str,
             f"{interactive_result.stderr.strip()}"
         )
     for expected in ("ZX Fusion remote shell", "\n/HOME\n", "/HOME", "PROGRAM.BAS",
-                     "cat: invalid path"):
+                     "ZXFUSION" ):
         if expected not in interactive_result.stdout:
             raise RuntimeError(
                 f"interactive shell output omitted {expected!r}: "
@@ -778,11 +778,11 @@ def check_openssh(host: str, port: int, timeout: float, password: str,
             input="ls /ETC/SSH\nquit\n", capture_output=True, text=True,
             timeout=timeout + 10, env=sftp_environment, check=False,
         )
-        private_dir_error = (private_dir_probe.stdout + private_dir_probe.stderr).lower()
-        if "not found" not in private_dir_error and \
-           "permission denied" not in private_dir_error:
+        private_dir_output = private_dir_probe.stdout + private_dir_probe.stderr
+        private_dir_error = private_dir_output.lower()
+        if "hostkey" not in private_dir_error or "password" not in private_dir_error:
             raise RuntimeError(
-                "OpenSSH SFTP listed a directory outside /HOME: "
+                "OpenSSH SFTP could not list the system SSH configuration directory: "
                 f"{private_dir_probe.stdout!r} {private_dir_probe.stderr!r}"
             )
         upload_source = pathlib.Path(temporary) / "upload.txt"
@@ -876,7 +876,7 @@ def check_openssh(host: str, port: int, timeout: float, password: str,
                 f"OpenSSH public-key command failed ({key_result.returncode}): "
                 f"{key_result.stderr.strip()}"
             )
-        if "Commands: help, pwd, ls [PATH], cd [PATH], cat FILE, env, status, ping, echo TEXT, exit" not in key_result.stdout:
+        if "ZX Fusion system shell (zx administrator)" not in key_result.stdout:
             raise RuntimeError(f"unexpected public-key command output: {key_result.stdout!r}")
         keygen = shutil.which("ssh-keygen")
         if not keygen:

@@ -12,8 +12,7 @@
 #define HISTORY_FILE_SIZE 4096u
 #define HISTORY_SLOT_SIZE 2048u
 #define HISTORY_SLOT_CHECKSUM 2044u
-/* Temporary remote-debug access; remove when SSH daemon support is complete. */
-#define ZX_TEMP_SSHD_AUTOSTART 1
+#define SSHD_LOG_CAPACITY 4096u
 
 typedef unsigned short zx_u16;
 
@@ -89,26 +88,60 @@ typedef struct {
     zx_u64 kernel_stack_top;
     zx_u64 wake_tick;
     zx_u32 pid;
+    zx_u32 terminal_handle;
     unsigned char state;
     unsigned char faulted;
+    unsigned char foreground;
+    unsigned char foreground_root;
     char name[32];
 } zx_process;
+
+enum { ZX_PTY_LIMIT = 4 };
+typedef struct {
+    zx_u32 handle, owner_pid, child_pid;
+    unsigned int child_slot;
+    unsigned int input_head, input_count, output_head, output_count;
+    unsigned short input[ZX_SYS_PTY_BUFFER_MAX];
+    unsigned char output[ZX_SYS_PTY_BUFFER_MAX];
+    unsigned char active, input_closed, last_output_cr;
+    unsigned char editor_active;
+    unsigned int editor_length, editor_cursor;
+    unsigned char editor_buffer[96];
+} zx_pty;
 static zx_process processes[ZX_PROCESS_LIMIT];
+static zx_pty process_terminals[ZX_PTY_LIMIT];
+static zx_u32 next_terminal_handle = 1;
 static unsigned char process_kernel_stacks[ZX_PROCESS_LIMIT][ZX_PROCESS_STACK_SIZE]
     __attribute__((aligned(16)));
 static int current_process = -1;
+static zx_u64 scheduler_idle_frame;
+volatile unsigned char scheduler_idle_safe;
+static unsigned char scheduler_idle_turn;
+static int scheduler_last_process = -1;
 static unsigned char sshd_host_seed[32];
 static int sshd_host_seed_ready;
 static unsigned char sshd_password[32];
 static int sshd_password_ready;
 static unsigned char sshd_authorized_key[32];
 static int sshd_authorized_key_ready;
+static char sshd_log_buffer[SSHD_LOG_CAPACITY];
+static unsigned int sshd_log_length;
+static int sshd_log_loaded;
 static zx_u32 next_process_pid = 1;
 zx_u64 scheduler_syscall_exit(zx_u64 frame_pointer);
 zx_u64 scheduler_fault(zx_u64 frame_pointer);
 zx_u64 scheduler_syscall_switch(zx_u64 frame_pointer);
 int scheduler_has_live_processes(void);
 static int process_spawn(const char *path);
+static zx_pty *terminal_owned(unsigned int handle, unsigned int owner_pid);
+
+static int current_process_is_sshd(void) {
+    static const char name[] = "/USR/BIN/SSHD.ELF";
+    if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT) return 0;
+    for (unsigned int i = 0; i < sizeof(name); ++i)
+        if (processes[current_process].name[i] != name[i]) return 0;
+    return 1;
+}
 
 static int cpu_has_rdrand(void) {
     zx_u32 eax = 1, ebx, ecx = 0, edx;
@@ -238,6 +271,56 @@ static void copy_kernel_string(char *destination, unsigned int capacity,
     destination[i] = '\0';
 }
 
+static void sshd_log_append(const char *message, unsigned int length) {
+    static const char path[] = "/VAR/LOG/SSHD.LOG";
+    if (!disk_ready || message == 0 || length == 0) return;
+    if (!sshd_log_loaded) {
+        zx_u32 stored = 0;
+        if (fat16_read_file(path, sshd_log_buffer,
+                            sizeof(sshd_log_buffer), &stored))
+            sshd_log_length = stored;
+        sshd_log_loaded = 1;
+    }
+
+    char record[128];
+    unsigned int used = 0;
+    record[used++] = '[';
+    zx_u64 ticks = timer_ticks();
+    char digits[20];
+    unsigned int digit_count = 0;
+    do {
+        digits[digit_count++] = (char)('0' + ticks % 10);
+        ticks /= 10;
+    } while (ticks && digit_count < sizeof(digits));
+    while (digit_count) record[used++] = digits[--digit_count];
+    record[used++] = ']';
+    record[used++] = ' ';
+    for (unsigned int i = 0; i < length && used + 2 < sizeof(record); ++i) {
+        unsigned char ch = (unsigned char)message[i];
+        if (ch == '\r' || ch == '\n') continue;
+        record[used++] = ch >= 32 && ch < 127 ? (char)ch : '?';
+    }
+    record[used++] = '\r';
+    record[used++] = '\n';
+
+    if (used > sizeof(sshd_log_buffer)) return;
+    if (sshd_log_length + used > sizeof(sshd_log_buffer)) {
+        unsigned int remove = sshd_log_length + used - sizeof(sshd_log_buffer);
+        while (remove < sshd_log_length && sshd_log_buffer[remove - 1] != '\n')
+            ++remove;
+        if (remove >= sshd_log_length) {
+            sshd_log_length = 0;
+        } else {
+            sshd_log_length -= remove;
+            for (unsigned int i = 0; i < sshd_log_length; ++i)
+                sshd_log_buffer[i] = sshd_log_buffer[i + remove];
+        }
+    }
+    for (unsigned int i = 0; i < used; ++i)
+        sshd_log_buffer[sshd_log_length++] = record[i];
+    (void)fat16_replace_file(path, sshd_log_buffer, sshd_log_length);
+}
+
 static void process_reap(unsigned int index) {
     if (index >= ZX_PROCESS_LIMIT || processes[index].state == ZX_PROCESS_FREE) return;
     paging_address_space_destroy(&processes[index].address_space);
@@ -249,7 +332,9 @@ static void process_reap(unsigned int index) {
 /* Load a process into an independent CR3 and prepare the same interrupt frame
    used by the PIT path. The image buffer is only a staging area; ELF pages are
    owned by the new address space after this function returns. */
-static int process_create(const char *path, unsigned int *slot_out) {
+static int process_create(const char *path, unsigned int *slot_out,
+                          unsigned int terminal_handle, int foreground,
+                          int foreground_root) {
     unsigned int slot = ZX_PROCESS_LIMIT;
     for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i)
         if (processes[i].state == ZX_PROCESS_FREE) { slot = i; break; }
@@ -270,6 +355,9 @@ static int process_create(const char *path, unsigned int *slot_out) {
     process->saved_frame = 0;
     process->faulted = 0;
     process->wake_tick = 0;
+    process->terminal_handle = terminal_handle;
+    process->foreground = foreground != 0;
+    process->foreground_root = foreground_root != 0;
     if (!paging_address_space_create(&process->address_space)) {
         debug_write("ZX Fusion: process address space allocation failed\r\n");
         return -1;
@@ -320,10 +408,191 @@ static int process_create(const char *path, unsigned int *slot_out) {
 
 static int process_spawn(const char *path) {
     unsigned int slot;
-    if (process_create(path, &slot) < 0) return -1;
+    int foreground = current_process >= 0 && current_process < ZX_PROCESS_LIMIT &&
+        processes[current_process].foreground;
+    if (process_create(path, &slot, 0, foreground, 0) < 0) return -1;
     if (current_process >= 0 && current_process < ZX_PROCESS_LIMIT)
         paging_address_space_activate(&processes[current_process].address_space);
     return (int)processes[slot].pid;
+}
+
+static int process_spawn_terminal(const char *path, unsigned int handle) {
+    if (!current_process_is_sshd() || current_process < 0 ||
+        current_process >= ZX_PROCESS_LIMIT) return -1;
+    zx_pty *terminal = terminal_owned(handle, processes[current_process].pid);
+    if (!terminal || terminal->child_pid) return -1;
+    unsigned int slot;
+    if (process_create(path, &slot, handle, 0, 0) < 0) return -1;
+    terminal->child_slot = slot;
+    terminal->child_pid = processes[slot].pid;
+    paging_address_space_activate(&processes[current_process].address_space);
+    return (int)terminal->child_pid;
+}
+
+static zx_pty *terminal_find(unsigned int handle) {
+    if (!handle) return 0;
+    for (unsigned int i = 0; i < ZX_PTY_LIMIT; ++i)
+        if (process_terminals[i].active && process_terminals[i].handle == handle)
+            return &process_terminals[i];
+    return 0;
+}
+
+static zx_pty *terminal_owned(unsigned int handle, unsigned int owner_pid) {
+    zx_pty *terminal = terminal_find(handle);
+    return terminal && terminal->owner_pid == owner_pid ? terminal : 0;
+}
+
+static int terminal_child_alive(const zx_pty *terminal) {
+    if (!terminal || !terminal->child_pid || terminal->child_slot >= ZX_PROCESS_LIMIT)
+        return 0;
+    const zx_process *child = &processes[terminal->child_slot];
+    return child->pid == terminal->child_pid && child->state != ZX_PROCESS_FREE &&
+           child->state != ZX_PROCESS_ZOMBIE;
+}
+
+static void terminal_owner_cleanup(unsigned int owner_pid) {
+    for (unsigned int i = 0; i < ZX_PTY_LIMIT; ++i) {
+        zx_pty *terminal = &process_terminals[i];
+        if (!terminal->active || terminal->owner_pid != owner_pid) continue;
+        terminal->input_closed = 1;
+        if (terminal->child_pid && terminal_child_alive(terminal))
+            processes[terminal->child_slot].state = ZX_PROCESS_ZOMBIE;
+        terminal->active = 0;
+    }
+}
+
+static int terminal_put(unsigned char *buffer, unsigned int *head,
+                        unsigned int *count, unsigned char byte) {
+    if (*count >= ZX_SYS_PTY_BUFFER_MAX) return 0;
+    unsigned int tail = (*head + *count) % ZX_SYS_PTY_BUFFER_MAX;
+    buffer[tail] = byte;
+    ++*count;
+    return 1;
+}
+
+static int terminal_get(unsigned char *buffer, unsigned int *head,
+                        unsigned int *count) {
+    if (!*count) return -1;
+    unsigned char byte = buffer[*head];
+    *head = (*head + 1) % ZX_SYS_PTY_BUFFER_MAX;
+    --*count;
+    return byte;
+}
+
+static int terminal_input_put(zx_pty *terminal, unsigned short key) {
+    if (!terminal || terminal->input_closed ||
+        terminal->input_count >= ZX_SYS_PTY_BUFFER_MAX) return 0;
+    unsigned int tail = (terminal->input_head + terminal->input_count) %
+                        ZX_SYS_PTY_BUFFER_MAX;
+    terminal->input[tail] = key;
+    ++terminal->input_count;
+    return 1;
+}
+
+static int terminal_input_get(zx_pty *terminal) {
+    if (!terminal || !terminal->input_count) return -1;
+    unsigned short key = terminal->input[terminal->input_head];
+    terminal->input_head = (terminal->input_head + 1) % ZX_SYS_PTY_BUFFER_MAX;
+    --terminal->input_count;
+    return key;
+}
+
+static int terminal_write_output(zx_pty *terminal, const unsigned char *data,
+                                 unsigned int length) {
+    if (!terminal || terminal->input_closed) return 0;
+    for (unsigned int i = 0; i < length; ++i) {
+        unsigned char ch = data[i];
+        if (ch == '\n' && !terminal->last_output_cr &&
+            !terminal_put(terminal->output, &terminal->output_head,
+                          &terminal->output_count, '\r')) return 0;
+        if (!terminal_put(terminal->output, &terminal->output_head,
+                          &terminal->output_count, ch)) return 0;
+        terminal->last_output_cr = ch == '\r';
+    }
+    return 1;
+}
+
+static int terminal_put_char(zx_pty *terminal, int ch) {
+    if (!terminal) return 0;
+    if (ch == ZX_INPUT_START) {
+        terminal->editor_active = 1;
+        terminal->editor_length = terminal->editor_cursor = 0;
+        return 1;
+    }
+    if (!terminal->editor_active) {
+        if (ch == ZX_KEY_LEFT) return terminal_write_output(terminal,
+            (const unsigned char *)"\033[D", 3);
+        if (ch == ZX_KEY_RIGHT) return terminal_write_output(terminal,
+            (const unsigned char *)"\033[C", 3);
+        if (ch == ZX_KEY_HOME) return terminal_write_output(terminal,
+            (const unsigned char *)"\033[H", 3);
+        if (ch == ZX_KEY_END) return terminal_write_output(terminal,
+            (const unsigned char *)"\033[F", 3);
+        if (ch == ZX_KEY_DELETE) return terminal_write_output(terminal,
+            (const unsigned char *)"\033[P", 3);
+        if (ch < 0 || ch > 255) return 0;
+        unsigned char byte = (unsigned char)ch;
+        return terminal_write_output(terminal, &byte, 1);
+    }
+    unsigned char echo[512];
+    unsigned int used = 0;
+    if (ch == '\n') {
+        terminal->editor_active = 0;
+        return terminal_write_output(terminal, (const unsigned char *)"\r\n", 2);
+    }
+    if (ch == '\b' && terminal->editor_cursor) {
+        --terminal->editor_cursor;
+        for (unsigned int i = terminal->editor_cursor; i + 1 < terminal->editor_length; ++i)
+            terminal->editor_buffer[i] = terminal->editor_buffer[i + 1];
+        --terminal->editor_length;
+        echo[used++] = '\b';
+        for (unsigned int i = terminal->editor_cursor; i < terminal->editor_length; ++i)
+            echo[used++] = terminal->editor_buffer[i];
+        echo[used++] = ' ';
+        for (unsigned int i = terminal->editor_cursor; i <= terminal->editor_length; ++i)
+            echo[used++] = '\b';
+    } else if (ch == ZX_KEY_LEFT) {
+        if (terminal->editor_cursor) {
+            --terminal->editor_cursor;
+            echo[used++] = '\b';
+        }
+    } else if (ch == ZX_KEY_RIGHT) {
+        if (terminal->editor_cursor < terminal->editor_length) {
+            ++terminal->editor_cursor;
+            echo[used++] = 0x1b; echo[used++] = '['; echo[used++] = 'C';
+        }
+    } else if (ch == ZX_KEY_HOME) {
+        while (terminal->editor_cursor) {
+            --terminal->editor_cursor;
+            echo[used++] = '\b';
+        }
+    } else if (ch == ZX_KEY_END) {
+        while (terminal->editor_cursor < terminal->editor_length) {
+            ++terminal->editor_cursor;
+            echo[used++] = 0x1b; echo[used++] = '['; echo[used++] = 'C';
+        }
+    } else if (ch == ZX_KEY_DELETE && terminal->editor_cursor < terminal->editor_length) {
+        for (unsigned int i = terminal->editor_cursor; i + 1 < terminal->editor_length; ++i)
+            terminal->editor_buffer[i] = terminal->editor_buffer[i + 1];
+        --terminal->editor_length;
+        for (unsigned int i = terminal->editor_cursor; i < terminal->editor_length; ++i)
+            echo[used++] = terminal->editor_buffer[i];
+        echo[used++] = ' ';
+        for (unsigned int i = terminal->editor_cursor; i <= terminal->editor_length; ++i)
+            echo[used++] = '\b';
+    } else if (ch >= 32 && ch <= 126 && terminal->editor_length + 1 <
+               sizeof(terminal->editor_buffer)) {
+        for (unsigned int i = terminal->editor_length; i > terminal->editor_cursor; --i)
+            terminal->editor_buffer[i] = terminal->editor_buffer[i - 1];
+        terminal->editor_buffer[terminal->editor_cursor++] = (unsigned char)ch;
+        ++terminal->editor_length;
+        echo[used++] = (unsigned char)ch;
+        for (unsigned int i = terminal->editor_cursor; i < terminal->editor_length; ++i)
+            echo[used++] = terminal->editor_buffer[i];
+        for (unsigned int i = terminal->editor_cursor; i < terminal->editor_length; ++i)
+            echo[used++] = '\b';
+    }
+    return used == 0 || terminal_write_output(terminal, echo, used);
 }
 
 static int scheduler_pick_next(int from) {
@@ -346,11 +615,18 @@ static zx_u64 scheduler_select(int old_index) {
         tss.rsp0 = 0x5e0000ULL;
         for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i)
             if (processes[i].state == ZX_PROCESS_ZOMBIE) process_reap(i);
+        if (scheduler_idle_frame) {
+            zx_u64 idle = scheduler_idle_frame;
+            scheduler_idle_frame = 0;
+            scheduler_idle_turn = 0;
+            return idle;
+        }
         return 0;
     }
     zx_process *process = &processes[next];
     process->state = ZX_PROCESS_RUNNING;
     current_process = next;
+    scheduler_last_process = next;
     app_active = 1;
     tss.rsp0 = process->kernel_stack_top;
     paging_address_space_activate(&process->address_space);
@@ -368,11 +644,18 @@ zx_u64 scheduler_tick(zx_u64 frame_pointer) {
             processes[i].state = ZX_PROCESS_READY;
 
     if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT) {
-        int next = scheduler_pick_next(-1);
+        zx_interrupt_frame *idle = (zx_interrupt_frame *)frame_pointer;
+        if ((idle->cs & 3u) == 0) {
+            if (!scheduler_idle_safe) return 0;
+            scheduler_idle_frame = frame_pointer;
+        }
+        int next = scheduler_pick_next(scheduler_last_process);
         if (next < 0) return 0;
         processes[next].state = ZX_PROCESS_RUNNING;
         current_process = next;
+        scheduler_last_process = next;
         app_active = 1;
+        scheduler_idle_turn = 1;
         tss.rsp0 = processes[next].kernel_stack_top;
         paging_address_space_activate(&processes[next].address_space);
         return processes[next].saved_frame;
@@ -386,19 +669,42 @@ zx_u64 scheduler_tick(zx_u64 frame_pointer) {
     if ((frame->cs & 3u) != 3u) return 0;
     process->saved_frame = frame_pointer;
     if (process->state == ZX_PROCESS_RUNNING) process->state = ZX_PROCESS_READY;
+    if (scheduler_idle_frame && scheduler_idle_safe && scheduler_idle_turn) {
+        zx_u64 idle = scheduler_idle_frame;
+        scheduler_idle_frame = 0;
+        scheduler_idle_turn = 0;
+        current_process = -1;
+        app_active = 0;
+        paging_address_space_deactivate();
+        tss.rsp0 = 0x5e0000ULL;
+        return idle;
+    }
     int next = scheduler_pick_next(old);
     if (next < 0) {
+        if (scheduler_idle_frame) {
+            zx_u64 idle = scheduler_idle_frame;
+            scheduler_idle_frame = 0;
+            scheduler_idle_turn = 0;
+            current_process = -1;
+            app_active = 0;
+            paging_address_space_deactivate();
+            tss.rsp0 = 0x5e0000ULL;
+            return idle;
+        }
         if (process->state == ZX_PROCESS_READY) process->state = ZX_PROCESS_RUNNING;
         return 0;
     }
     if (next == old) {
         process->state = ZX_PROCESS_RUNNING;
+        scheduler_idle_turn = scheduler_idle_frame != 0;
         return 0;
     }
     (void)frame;
     processes[next].state = ZX_PROCESS_RUNNING;
     current_process = next;
+    scheduler_last_process = next;
     app_active = 1;
+    scheduler_idle_turn = scheduler_idle_frame != 0;
     tss.rsp0 = processes[next].kernel_stack_top;
     paging_address_space_activate(&processes[next].address_space);
     return processes[next].saved_frame;
@@ -409,6 +715,25 @@ zx_u64 scheduler_syscall_switch(zx_u64 frame_pointer) {
     int old = current_process;
     processes[old].saved_frame = frame_pointer;
     return scheduler_select(old);
+}
+
+static int process_is_foreground_root(unsigned int slot) {
+    return slot < ZX_PROCESS_LIMIT && processes[slot].state != ZX_PROCESS_FREE &&
+           processes[slot].foreground_root;
+}
+
+static zx_u64 return_to_shell_from_foreground(void) {
+    for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i) {
+        if (!processes[i].foreground) continue;
+        terminal_owner_cleanup(processes[i].pid);
+        net_tcp_close_owner(processes[i].pid);
+        processes[i].state = ZX_PROCESS_ZOMBIE;
+    }
+    current_process = -1;
+    app_active = 0;
+    paging_address_space_deactivate();
+    tss.rsp0 = 0x5e0000ULL;
+    return 1;
 }
 
 int scheduler_has_live_processes(void) {
@@ -424,19 +749,25 @@ zx_u64 scheduler_syscall_exit(zx_u64 frame_pointer) {
     (void)frame_pointer;
     if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT) return 0;
     int old = current_process;
+    int foreground_root = process_is_foreground_root((unsigned int)old);
+    terminal_owner_cleanup(processes[old].pid);
     net_tcp_close_owner(processes[old].pid);
     processes[old].state = ZX_PROCESS_ZOMBIE;
+    if (foreground_root) return return_to_shell_from_foreground();
     return scheduler_select(old);
 }
 
 zx_u64 scheduler_fault(zx_u64 frame_pointer) {
     if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT) return 0;
     int old = current_process;
+    int foreground_root = process_is_foreground_root((unsigned int)old);
     processes[old].saved_frame = frame_pointer;
+    terminal_owner_cleanup(processes[old].pid);
     net_tcp_close_owner(processes[old].pid);
     processes[old].faulted = 1;
-    if (old == 0) app_faulted = 1;
+    if (foreground_root) app_faulted = 1;
     processes[old].state = ZX_PROCESS_ZOMBIE;
+    if (foreground_root) return return_to_shell_from_foreground();
     return scheduler_select(old);
 }
 
@@ -944,6 +1275,23 @@ static void app_update_input_cursor(void) {
 
 zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
                         zx_u64 argument3, zx_u64 argument4) {
+    if (current_process >= 0 && current_process < ZX_PROCESS_LIMIT &&
+        processes[current_process].terminal_handle) {
+        if (number == ZX_SYS_CONSOLE_CLEAR) {
+            static const unsigned char clear_sequence[] = "\033[2J\033[H";
+            zx_pty *terminal = terminal_find(processes[current_process].terminal_handle);
+            return terminal_write_output(terminal, clear_sequence,
+                                         sizeof(clear_sequence) - 1) ? 0 : (zx_u64)-1;
+        }
+        if (number == ZX_SYS_GFX_MODE || number == ZX_SYS_GFX_SET_UDG ||
+            number == ZX_SYS_GFX_STYLE || number == ZX_SYS_GFX_TEXT_AT ||
+            number == ZX_SYS_GFX_CLEAR || number == ZX_SYS_GFX_PLOT ||
+            number == ZX_SYS_GFX_POINT || number == ZX_SYS_GFX_COLORS ||
+            number == ZX_SYS_GFX_BORDER || number == ZX_SYS_GFX_CURSOR ||
+            number == ZX_SYS_GFX_SCROLL || number == ZX_SYS_CONSOLE_SCROLL ||
+            number == ZX_SYS_CONSOLE_ROWS || number == ZX_SYS_CONSOLE_DRAW_AT)
+            return (zx_u64)-1;
+    }
     if (number == ZX_SYS_SSH_PASSWORD) {
         static const char sshd_path[] = "/USR/BIN/SSHD.ELF";
         static const char password_path[] = "/ETC/SSH/PASSWORD";
@@ -1090,6 +1438,16 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
             address[i] = ((const unsigned char *)argument1)[i];
         return (zx_u64)net_tcp_connect(address, (unsigned short)argument2,
                                        processes[current_process].pid);
+    }
+    if (number == ZX_SYS_NET_PING) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || !paging_user_range_mapped(argument1, 4) ||
+            !net_is_ready()) return (zx_u64)-1;
+        unsigned char address[4];
+        for (unsigned int i = 0; i < sizeof(address); ++i)
+            address[i] = ((const unsigned char *)argument1)[i];
+        zx_u64 elapsed = 0;
+        return net_ping(address, &elapsed) ? elapsed : (zx_u64)-1;
     }
     if (number == ZX_SYS_DNS_RESOLVE) {
         if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
@@ -1240,29 +1598,114 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
             !normalize_path(path, resolved_path)) return (zx_u64)-1;
         return (zx_u64)process_spawn(resolved_path);
     }
+    if (number == ZX_SYS_PTY_CREATE) {
+        if (!current_process_is_sshd() || current_process < 0 ||
+            current_process >= ZX_PROCESS_LIMIT) return (zx_u64)-1;
+        for (unsigned int i = 0; i < ZX_PTY_LIMIT; ++i) {
+            zx_pty *terminal = &process_terminals[i];
+            if (terminal->active) continue;
+            for (unsigned int j = 0; j < sizeof(*terminal); ++j)
+                ((unsigned char *)terminal)[j] = 0;
+            terminal->active = 1;
+            terminal->owner_pid = processes[current_process].pid;
+            terminal->handle = next_terminal_handle++;
+            if (!terminal->handle) terminal->handle = next_terminal_handle++;
+            return terminal->handle;
+        }
+        return (zx_u64)-1;
+    }
+    if (number == ZX_SYS_SPAWN_PTY) {
+        if (argument1 == 0 || argument2 == 0 || argument2 > 0x7fffffffULL ||
+            current_process < 0 || current_process >= ZX_PROCESS_LIMIT)
+            return (zx_u64)-1;
+        char path[64], resolved_path[64];
+        unsigned int i = 0;
+        for (; i + 1 < sizeof(path); ++i) {
+            if (!paging_user_range_mapped(argument1 + i, 1)) return (zx_u64)-1;
+            path[i] = ((const char *)argument1)[i];
+            if (!path[i]) break;
+        }
+        if (i + 1 >= sizeof(path) || path[i] ||
+            !normalize_path(path, resolved_path)) return (zx_u64)-1;
+        return (zx_u64)process_spawn_terminal(resolved_path, (unsigned int)argument2);
+    }
+    if (number == ZX_SYS_PTY_WRITE || number == ZX_SYS_PTY_READ) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || argument1 > 0x7fffffffULL || argument2 == 0 ||
+            argument3 == 0 || argument3 > ZX_SYS_PTY_BUFFER_MAX) return (zx_u64)-1;
+        zx_u32 owner_pid = processes[current_process].pid;
+        zx_pty *terminal = terminal_owned((unsigned int)argument1, owner_pid);
+        if (number == ZX_SYS_PTY_WRITE) {
+            if (!current_process_is_sshd() || !terminal || terminal->input_closed ||
+                !paging_user_range_mapped(argument2, argument3)) return (zx_u64)-1;
+            unsigned int written = 0;
+            const unsigned char *input = (const unsigned char *)argument2;
+            while (written < argument3 && terminal_input_put(terminal, input[written]))
+                ++written;
+            return written;
+        }
+        if (!current_process_is_sshd() || !terminal ||
+            !paging_user_range_writable(argument2, argument3)) return (zx_u64)-1;
+        unsigned int read = 0;
+        unsigned char *output = (unsigned char *)argument2;
+        while (read < argument3) {
+            int byte = terminal_get(terminal->output, &terminal->output_head,
+                                    &terminal->output_count);
+            if (byte < 0) break;
+            output[read++] = (unsigned char)byte;
+        }
+        if (read) return read;
+        return terminal_child_alive(terminal) ? 0 : (zx_u64)-2;
+    }
+    if (number == ZX_SYS_PTY_CLOSE) {
+        if (!current_process_is_sshd() || current_process < 0 ||
+            current_process >= ZX_PROCESS_LIMIT || argument1 == 0 ||
+            argument1 > 0x7fffffffULL) return (zx_u64)-1;
+        zx_pty *terminal = terminal_owned((unsigned int)argument1,
+                                          processes[current_process].pid);
+        if (!terminal) return (zx_u64)-1;
+        terminal->input_closed = 1;
+        if (terminal_child_alive(terminal))
+            processes[terminal->child_slot].state = ZX_PROCESS_ZOMBIE;
+        terminal->active = 0;
+        return 0;
+    }
+    if (number == ZX_SYS_PTY_KEY) {
+        if (!current_process_is_sshd() || current_process < 0 ||
+            current_process >= ZX_PROCESS_LIMIT || argument1 == 0 ||
+            argument1 > 0x7fffffffULL || argument2 > 0x7fff) return (zx_u64)-1;
+        zx_pty *terminal = terminal_owned((unsigned int)argument1,
+                                          processes[current_process].pid);
+        return terminal_input_put(terminal, (unsigned short)argument2) ?
+            0 : (zx_u64)-1;
+    }
     if (number == ZX_SYS_WRITE) {
         if (argument2 == 0 || argument2 > ZX_SYS_WRITE_MAX ||
             !paging_user_range_mapped(argument1, argument2))
             return (zx_u64)-1;
-        debug_write("ZX Fusion: user write syscall\r\n");
         char message[96];
         const char *user = (const char *)argument1;
         for (zx_u64 i = 0; i < argument2; ++i) message[i] = user[i];
         message[argument2] = '\0';
+        if (current_process >= 0 && current_process < ZX_PROCESS_LIMIT &&
+            processes[current_process].terminal_handle) {
+            zx_pty *terminal = terminal_find(processes[current_process].terminal_handle);
+            return terminal_write_output(terminal, (const unsigned char *)message,
+                                         (unsigned int)argument2) ? 0 : (zx_u64)-1;
+        }
         /* Keep SSH transport diagnostics in QEMU's debug log. This is limited
            to fixed SSHD status strings; remote shell output is never mirrored. */
-        static const char sshd_name[] = "/USR/BIN/SSHD.ELF";
-        unsigned int sshd_name_match = current_process >= 0 &&
-            current_process < ZX_PROCESS_LIMIT;
-        for (unsigned int i = 0; sshd_name_match && i < sizeof(sshd_name); ++i)
-            if (processes[current_process].name[i] != sshd_name[i])
-                sshd_name_match = 0;
+        unsigned int sshd_name_match = current_process_is_sshd();
         if (sshd_name_match && argument2 >= 4 &&
             message[0] == 'S' && message[1] == 'S' &&
             message[2] == 'H' && message[3] == ' ') {
             debug_write("ZX Fusion SSHD: ");
             debug_write(message);
             debug_write("\r\n");
+        }
+        if (sshd_name_match) {
+            sshd_log_append(message, (unsigned int)argument2);
+            return 0;
         }
         if (zx_gfx_active) {
             for (zx_u64 i = 0; i < argument2; ++i) zx_graphics_character(message[i]);
@@ -1278,6 +1721,14 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         return 1;
     }
     if (number == ZX_SYS_GET_KEY) {
+        if (current_process >= 0 && current_process < ZX_PROCESS_LIMIT &&
+            processes[current_process].terminal_handle) {
+            zx_pty *terminal = terminal_find(processes[current_process].terminal_handle);
+            if (!terminal) return 4;
+            int byte = terminal_input_get(terminal);
+            if (byte >= 0) return (zx_u64)byte;
+            return terminal->input_closed ? 4 : 0;
+        }
         zx_graphics_cursor_blink();
         zx_graphics_flash_update();
         console_flash_update();
@@ -1290,6 +1741,13 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         return 0;
     }
     if (number == ZX_SYS_INKEY) {
+        if (current_process >= 0 && current_process < ZX_PROCESS_LIMIT &&
+            processes[current_process].terminal_handle) {
+            zx_pty *terminal = terminal_find(processes[current_process].terminal_handle);
+            if (!terminal) return 0;
+            int byte = terminal_input_get(terminal);
+            return byte < 0 ? 0 : (zx_u64)byte;
+        }
         zx_graphics_cursor_blink();
         zx_graphics_flash_update();
         console_flash_update();
@@ -1300,6 +1758,23 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         return (zx_u64)keyboard_current_character();
     }
     if (number == ZX_SYS_CHECK_BREAK) {
+        if (current_process >= 0 && current_process < ZX_PROCESS_LIMIT &&
+            processes[current_process].terminal_handle) {
+            zx_pty *terminal = terminal_find(processes[current_process].terminal_handle);
+            if (!terminal) return 0;
+            unsigned short retained[ZX_SYS_PTY_BUFFER_MAX];
+            unsigned int retained_count = 0;
+            int pressed = 0;
+            while (terminal->input_count) {
+                int byte = terminal_input_get(terminal);
+                if (byte == 3) pressed = 1;
+                else retained[retained_count++] = (unsigned short)byte;
+            }
+            terminal->input_head = 0;
+            for (unsigned int i = 0; i < retained_count; ++i)
+                (void)terminal_input_put(terminal, retained[i]);
+            return (zx_u64)pressed;
+        }
         unsigned char scan;
         int pressed = 0;
         while (keyboard_pop_scancode(&scan))
@@ -1314,6 +1789,11 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
     }
     if (number == ZX_SYS_PUT_CHAR) {
         int ch = (int)argument1;
+        if (current_process >= 0 && current_process < ZX_PROCESS_LIMIT &&
+            processes[current_process].terminal_handle) {
+            zx_pty *terminal = terminal_find(processes[current_process].terminal_handle);
+            return terminal_put_char(terminal, ch) ? 0 : (zx_u64)-1;
+        }
         if (!console_ready) return (zx_u64)-1;
         if (ch == ZX_INPUT_START) {
             app_input_editing = 1;
@@ -1788,11 +2268,12 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
             if (!path[i]) break;
         }
         if (i == sizeof(path) || !normalize_path(path, resolved_path)) return (zx_u64)-1;
-        for (i = 0; i < sizeof(home_prefix) - 1; ++i) {
-            char ch = resolved_path[i];
-            if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
-            if (ch != home_prefix[i]) return (zx_u64)-1;
-        }
+        if (!current_process_is_sshd())
+            for (i = 0; i < sizeof(home_prefix) - 1; ++i) {
+                char ch = resolved_path[i];
+                if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
+                if (ch != home_prefix[i]) return (zx_u64)-1;
+            }
         if (!disk_ready || !fat16_replace_file(resolved_path,
                 (const void *)argument2, (zx_u32)argument3)) return (zx_u64)-1;
         return 0;
@@ -1812,11 +2293,12 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
             if (!path[i]) break;
         }
         if (i == sizeof(path) || !normalize_path(path, resolved_path)) return (zx_u64)-1;
-        for (i = 0; i < sizeof(home_prefix) - 1; ++i) {
-            char ch = resolved_path[i];
-            if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
-            if (ch != home_prefix[i]) return (zx_u64)-1;
-        }
+        if (!current_process_is_sshd())
+            for (i = 0; i < sizeof(home_prefix) - 1; ++i) {
+                char ch = resolved_path[i];
+                if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
+                if (ch != home_prefix[i]) return (zx_u64)-1;
+            }
         unsigned int access_time = 0, modification_time = 0;
         if (argument2 & 8u) {
             access_time = ((const unsigned int *)argument4)[0];
@@ -1888,6 +2370,12 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
 }
 
 static void run_application(const char *name) {
+    for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i) {
+        if (processes[i].state != ZX_PROCESS_FREE && processes[i].foreground_root) {
+            console_error("FOREGROUND APPLICATION ALREADY RUNNING");
+            return;
+        }
+    }
     char next_application[64];
     unsigned int name_length = 0;
     while (name[name_length] && name_length + 1 < sizeof(next_application)) {
@@ -1897,7 +2385,7 @@ static void run_application(const char *name) {
     next_application[name_length] = '\0';
     for (;;) {
         unsigned int root_slot;
-        int created = process_create(next_application, &root_slot);
+        int created = process_create(next_application, &root_slot, 0, 1, 1);
         if (created < 0) {
             console_error("USER APPLICATION LOAD FAILED");
             return;
@@ -1926,7 +2414,8 @@ static void run_application(const char *name) {
         }
         paging_address_space_deactivate();
         for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i)
-            if (processes[i].state != ZX_PROCESS_FREE) process_reap(i);
+            if (processes[i].foreground && processes[i].state != ZX_PROCESS_FREE)
+                process_reap(i);
         current_process = -1;
         if (app_faulted) {
             console_error("USER APP FAULTED - KERNEL RECOVERED");
@@ -2255,6 +2744,52 @@ static int shell_command_prefix(const char *name) {
     return input_line[i] == '\0' || input_line[i] == ' ';
 }
 
+static int shell_word_is(const char *actual, const char *expected) {
+    unsigned int i = 0;
+    while (actual[i] && expected[i]) {
+        char ch = actual[i];
+        if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + ('a' - 'A'));
+        if (ch != expected[i]) return 0;
+        ++i;
+    }
+    return actual[i] == 0 && expected[i] == 0;
+}
+
+static int sshd_process_slot(void) {
+    static const char name[] = "/USR/BIN/SSHD.ELF";
+    for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i) {
+        if (processes[i].state == ZX_PROCESS_FREE || processes[i].state == ZX_PROCESS_ZOMBIE)
+            continue;
+        unsigned int j = 0;
+        while (j < sizeof(name) && processes[i].name[j] == name[j]) ++j;
+        if (j == sizeof(name)) return (int)i;
+    }
+    return -1;
+}
+
+static int sshd_service_start(void) {
+    if (sshd_process_slot() >= 0) return 1;
+    static const char path[] = "/USR/BIN/SSHD.ELF";
+    unsigned int slot;
+    if (process_create(path, &slot, 0, 0, 0) < 0) return 0;
+    console_ok("SSHD BACKGROUND SERVICE STARTED ON PORT 2322");
+    return 1;
+}
+
+static void sshd_service_stop(void) {
+    int slot = sshd_process_slot();
+    if (slot < 0) {
+        console_text("SSHD IS NOT RUNNING");
+        return;
+    }
+    unsigned int pid = processes[slot].pid;
+    terminal_owner_cleanup(pid);
+    net_tcp_close_owner(pid);
+    processes[slot].state = ZX_PROCESS_ZOMBIE;
+    process_reap((unsigned int)slot);
+    console_ok("SSHD STOPPED");
+}
+
 static int shell_parse_paths(const char *arguments, char first[64], char second[64]) {
     char *outputs[2] = {first, second};
     unsigned int count = 0;
@@ -2559,7 +3094,22 @@ static void run_command(void) {
                 input_line[2] == 'F' && input_line[3] == 'M')) {
         run_application("/USR/BIN/ZXFM.ELF");
     } else if (shell_command_prefix("sshd")) {
-        run_application("/USR/BIN/SSHD.ELF");
+        const char *action = input_line + 4;
+        while (*action == ' ') ++action;
+        if (*action == 0 || shell_word_is(action, "status")) {
+            console_text(sshd_process_slot() >= 0 ?
+                         "SSHD RUNNING ON PORT 2322" : "SSHD IS NOT RUNNING");
+        } else if (shell_word_is(action, "start")) {
+            if (sshd_service_start()) console_text("SSHD READY");
+            else console_error("SSHD START FAILED");
+        } else if (shell_word_is(action, "stop")) {
+            sshd_service_stop();
+        } else if (shell_word_is(action, "restart")) {
+            if (sshd_process_slot() >= 0) sshd_service_stop();
+            if (!sshd_service_start()) console_error("SSHD RESTART FAILED");
+        } else {
+            console_text("USAGE: SSHD [STATUS|START|STOP|RESTART]");
+        }
     } else if (input_length >= 3 && input_line[0] == 'r' && input_line[1] == 'u' &&
                input_line[2] == 'n' && (input_length == 3 || input_line[3] == ' ')) {
         const char *argument = input_line + 3;
@@ -3084,20 +3634,18 @@ void kernel_main(zx_boot_info *boot) {
         }
         if (history_load()) console_ok("SHELL HISTORY READY");
         else console_error("SHELL HISTORY UNAVAILABLE");
+        if (!sshd_service_start()) console_error("SSHD AUTOSTART FAILED");
     } else {
         debug_write("ZX Fusion: AHCI or FAT16 initialization failed\r\n");
         console_error("DISK NOT READY - SYSTEM APPS UNAVAILABLE");
     }
-#if ZX_TEMP_SSHD_AUTOSTART
-    if (disk_ready) {
-        console_ok("TEMPORARY SSHD AUTOSTART");
-        run_application("/USR/BIN/SSHD.ELF");
-    }
-#endif
     console_prompt();
     console_timer_indicator(0);
     for (;;) {
+        scheduler_idle_safe = 1;
         __asm__ __volatile__("sti; hlt" : : : "memory");
+        scheduler_idle_safe = 0;
+        scheduler_idle_frame = 0;
         unsigned char scan;
         while (keyboard_pop_scancode(&scan)) keyboard_handle(scan);
         net_poll();

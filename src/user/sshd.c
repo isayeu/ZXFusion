@@ -79,6 +79,9 @@ static unsigned char channel_close_sent[CHANNEL_LIMIT];
 static unsigned char pty_requested[CHANNEL_LIMIT], pty_echo[CHANNEL_LIMIT];
 static unsigned char pty_icanon[CHANNEL_LIMIT], pty_isig[CHANNEL_LIMIT];
 static unsigned char pty_last_cr[CHANNEL_LIMIT];
+static unsigned char pty_escape_state[CHANNEL_LIMIT];
+static unsigned int pty_terminal[CHANNEL_LIMIT];
+static unsigned char pty_attached[CHANNEL_LIMIT], pty_exec_mode[CHANNEL_LIMIT];
 static unsigned char sftp_active[CHANNEL_LIMIT];
 static unsigned char sftp_rx[CHANNEL_LIMIT][SFTP_PACKET_MAX];
 static unsigned int sftp_rx_length[CHANNEL_LIMIT];
@@ -143,6 +146,12 @@ static void flush_channel_pending(unsigned int slot,
     unsigned int output_length[CLIENT_LIMIT], zx_hmac_drbg_ctx random[CLIENT_LIMIT]);
 static int same_string(const unsigned char *value, unsigned int length,
                        const char *literal);
+static int launch_session_program(unsigned int slot, const char *path,
+    unsigned char output[CLIENT_LIMIT][RESPONSE_BUFFER_SIZE],
+    unsigned int output_length[CLIENT_LIMIT], zx_hmac_drbg_ctx random[CLIENT_LIMIT],
+    int interactive);
+static int resolve_session_program(const unsigned char *command, unsigned int length,
+                                   char path[64]);
 
 static unsigned int bounded_length(const char *text, unsigned int capacity)
 {
@@ -275,6 +284,8 @@ static int allocate_channel(unsigned int slot, unsigned int peer_id)
         session_ready[i] = 0;
         channel_finish_pending[i] = 0;
         channel_finish_status[i] = 0;
+        pty_terminal[i] = 0;
+        pty_attached[i] = pty_exec_mode[i] = 0;
         channel_close_sent[i] = 0;
         channel_pending_length[i] = channel_pending_offset[i] = 0;
         command_length[i] = 0;
@@ -288,13 +299,14 @@ static int allocate_channel(unsigned int slot, unsigned int peer_id)
         forwarded_port[i] = 0;
         pty_requested[i] = pty_echo[i] = 0;
         pty_icanon[i] = pty_isig[i] = pty_last_cr[i] = 0;
+        pty_escape_state[i] = 0;
         sftp_file_open[i] = sftp_dir_open[i] = 0;
         sftp_file_readable[i] = sftp_file_writable[i] = 0;
         sftp_file_append[i] = sftp_file_dirty[i] = 0;
         sftp_file_metadata_flags[i] = 0;
         sftp_dir_count[i] = sftp_dir_offset[i] = 0;
-        /* SSH users are confined to their home tree. Keep the kernel app's
-           launch directory from becoming the remote user's working root. */
+        /* Start remote sessions in the conventional home directory while
+           allowing the administrator to navigate the full system tree. */
         session_cwd[i][0] = '/';
         session_cwd[i][1] = 'H';
         session_cwd[i][2] = 'O';
@@ -321,6 +333,10 @@ static int select_channel(unsigned int slot, unsigned int local_id)
 
 static void release_channel(unsigned int index)
 {
+    if (pty_terminal[index]) (void)zx_pty_close(pty_terminal[index]);
+    pty_terminal[index] = 0;
+    pty_attached[index] = pty_exec_mode[index] = 0;
+    pty_escape_state[index] = pty_last_cr[index] = 0;
     if (direct_tcp_active[index] && direct_tcp_handle[index])
         (void)zx_tcp_close_connection(direct_tcp_handle[index]);
     direct_tcp_active[index] = direct_tcp_remote_eof[index] = 0;
@@ -332,6 +348,8 @@ static void release_channel(unsigned int index)
     forwarded_port[index] = 0;
     channel_open[index] = session_ready[index] = 0;
     channel_finish_pending[index] = 0;
+    pty_terminal[index] = 0;
+    pty_attached[index] = pty_exec_mode[index] = 0;
     channel_pending_length[index] = channel_pending_offset[index] = 0;
     command_length[index] = 0;
     session_env_count[index] = 0;
@@ -411,6 +429,73 @@ static int session_path(unsigned int slot, const char *argument,
             result[output_length++] = combined[start + j];
     }
     result[output_length] = 0;
+    return 1;
+}
+
+static int shell_parse_command(const unsigned char *command, unsigned int length,
+                               const char *name, char arguments[3][64],
+                               unsigned int *argument_count)
+{
+    unsigned int offset = 0, name_length = text_length(name), count = 0;
+    while (offset < length && command[offset] == ' ') ++offset;
+    unsigned int start = offset;
+    while (offset < length && command[offset] != ' ') ++offset;
+    if (offset - start != name_length) return 0;
+    for (unsigned int i = 0; i < name_length; ++i) {
+        unsigned char ch = command[start + i];
+        if (ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch + ('a' - 'A'));
+        if (ch != (unsigned char)name[i]) return 0;
+    }
+    while (offset < length) {
+        while (offset < length && command[offset] == ' ') ++offset;
+        if (offset == length) break;
+        if (count == 3) return -1;
+        unsigned char quote = 0;
+        if (command[offset] == '\'' || command[offset] == '"')
+            quote = command[offset++];
+        unsigned int out = 0;
+        while (offset < length &&
+               (quote ? command[offset] != quote : command[offset] != ' ')) {
+            unsigned char ch = command[offset++];
+            if (ch < 32 || ch == 127 || ch == 0 || out + 1 >= 64) return -1;
+            arguments[count][out++] = (char)ch;
+        }
+        if (quote) {
+            if (offset == length || command[offset++] != quote) return -1;
+            if (offset < length && command[offset] != ' ') return -1;
+        }
+        if (!out) return -1;
+        arguments[count][out] = 0;
+        ++count;
+    }
+    *argument_count = count;
+    return 1;
+}
+
+static unsigned int append_u32(char *buffer, unsigned int offset, unsigned int value)
+{
+    char digits[10];
+    unsigned int count = 0;
+    do { digits[count++] = (char)('0' + value % 10); value /= 10; }
+    while (value && count < sizeof(digits));
+    while (count) buffer[offset++] = digits[--count];
+    return offset;
+}
+
+static int parse_ipv4(const char *text, unsigned char address[4])
+{
+    for (unsigned int part = 0; part < 4; ++part) {
+        if (*text < '0' || *text > '9') return 0;
+        unsigned int value = 0, digits = 0;
+        while (*text >= '0' && *text <= '9') {
+            value = value * 10u + (unsigned int)(*text++ - '0');
+            if (value > 255 || ++digits > 3) return 0;
+        }
+        address[part] = (unsigned char)value;
+        if (part != 3) {
+            if (*text++ != '.') return 0;
+        } else if (*text) return 0;
+    }
     return 1;
 }
 
@@ -991,33 +1076,11 @@ static int sftp_resolve_path(unsigned int slot, const unsigned char *data,
     return session_path(slot, argument, length, path);
 }
 
-static int sftp_path_is_home(const char *path)
+static int sftp_path_is_mutable(const char *path)
 {
-    static const char home[] = "/HOME";
-    static const char prefix[] = "/HOME/";
-    unsigned int home_matches = 1;
-    for (unsigned int i = 0; i < sizeof(home) - 1; ++i) {
-        char ch = path[i];
-        if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
-        if (ch != home[i]) { home_matches = 0; break; }
-    }
-    if (home_matches && path[sizeof(home) - 1] == 0) return 1;
-    for (unsigned int i = 0; i < sizeof(prefix) - 1; ++i) {
-        char ch = path[i];
-        if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
-        if (ch != prefix[i]) return 0;
-    }
-    return path[sizeof(prefix) - 1] != 0;
-}
-
-static int sftp_path_is_home_child(const char *path)
-{
-    return sftp_path_is_home(path) &&
-           !((path[0] == '/' || path[0] == '\\') &&
-             (path[1] == 'H' || path[1] == 'h') &&
-             (path[2] == 'O' || path[2] == 'o') &&
-             (path[3] == 'M' || path[3] == 'm') &&
-             (path[4] == 'E' || path[4] == 'e') && path[5] == 0);
+    /* A logged-in zx account has administrator access. The namespace root
+       itself is never a valid file/directory operation target. */
+    return path && path[0] == '/' && path[1] != 0;
 }
 
 static int sftp_skip_attributes(const unsigned char *packet,
@@ -1094,7 +1157,7 @@ static void sftp_handle_request(unsigned int slot, const unsigned char *packet,
     if (type == 16 || type == 17 || type == 7 || type == 11) {
         if (!take_string(packet, length, &offset, &value, &value_length) ||
             offset != length || !sftp_resolve_path(slot, value, value_length, path) ||
-            !sftp_path_is_home(path)) {
+            !(path[0] == '/')) {
             sftp_send_status(slot, id, 2, "Invalid or missing path", output,
                              output_length, random);
             return;
@@ -1163,8 +1226,8 @@ static void sftp_handle_request(unsigned int slot, const unsigned char *packet,
         int want_write = (flags & 2u) != 0;
         int can_create = (flags & 8u) != 0;
         int exclusive = (flags & 32u) != 0;
-        if (sftp_file_open[channel_index(slot)] || !sftp_path_is_home(path) ||
-            (want_write && !sftp_path_is_home_child(path))) {
+        if (sftp_file_open[channel_index(slot)] || !(path[0] == '/') ||
+            (want_write && !sftp_path_is_mutable(path))) {
             sftp_send_status(slot, id, 3, "Permission denied", output,
                              output_length, random);
             return;
@@ -1453,7 +1516,7 @@ malformed_fsetstat:
     if (type == 13 || type == 14 || type == 15) { /* REMOVE / MKDIR / RMDIR */
         if (!take_string(packet, length, &offset, &value, &value_length) ||
             !sftp_resolve_path(slot, value, value_length, path) ||
-            !sftp_path_is_home_child(path)) {
+            !sftp_path_is_mutable(path)) {
             sftp_send_status(slot, id, 3, "Permission denied", output,
                              output_length, random);
             return;
@@ -1481,9 +1544,9 @@ malformed_fsetstat:
             !take_string(packet, length, &offset, &destination,
                          &destination_length) || offset != length ||
             !sftp_resolve_path(slot, destination, destination_length,
-                               destination_path) || !sftp_path_is_home(path) ||
-            !sftp_path_is_home_child(path) ||
-            !sftp_path_is_home_child(destination_path)) {
+                               destination_path) || !(path[0] == '/') ||
+            !sftp_path_is_mutable(path) ||
+            !sftp_path_is_mutable(destination_path)) {
             sftp_send_status(slot, id, 3, "Permission denied", output,
                              output_length, random);
             return;
@@ -1534,9 +1597,12 @@ static int execute_command(unsigned int slot, const unsigned char *command,
     int interactive)
 {
     static const unsigned char help[] =
-        "ZX Fusion remote shell\nCommands: help, pwd, ls [PATH], cd [PATH], cat FILE, env, status, ping, echo TEXT, exit\r\n";
+        "ZX Fusion system shell (zx administrator)\n"
+        "help clear pwd ls [PATH] cd [PATH] cat FILE mkdir PATH rm PATH\n"
+        "cp SOURCE DEST mv SOURCE DEST df [PATH] hostname uptime\n"
+        "basic run ELF status ping IPv4 echo TEXT env exit\n"
+        "ELF applications in /USR/BIN can also be started by name (no arguments)\r\n";
     static const unsigned char status[] = "ZX Fusion SSH session active\n";
-    static const unsigned char pong[] = "PONG\n";
     static const unsigned char unknown[] = "command not found\n";
     unsigned int exit_status = 0;
     while (length && (command[length - 1] == '\r' || command[length - 1] == '\n'))
@@ -1561,8 +1627,7 @@ static int execute_command(unsigned int slot, const unsigned char *command,
         char path[64];
         zx_dir_entry entries[SSH_SESSION_DIR_ENTRIES];
         if (!session_path(slot, (const char *)command + argument_start,
-                          length - argument_start, path) ||
-            !sftp_path_is_home(path)) {
+                          length - argument_start, path)) {
             static const unsigned char bad_path[] = "invalid path\r\n";
             send_bytes(slot, bad_path, sizeof(bad_path) - 1, output, output_length, random);
             exit_status = 1;
@@ -1601,7 +1666,6 @@ static int execute_command(unsigned int slot, const unsigned char *command,
         char path[64];
         zx_dir_entry first_entry[1];
         if (!session_path(slot, argument, argument_length, path) ||
-            !sftp_path_is_home(path) ||
             zx_list_directory(path, first_entry, 1) < 0) {
             static const unsigned char missing[] = "cd: directory not found\r\n";
             send_bytes(slot, missing, sizeof(missing) - 1, output, output_length, random);
@@ -1616,8 +1680,7 @@ static int execute_command(unsigned int slot, const unsigned char *command,
         char path[64];
         unsigned int argument_start = 4;
         if (!session_path(slot, (const char *)command + argument_start,
-                          length - argument_start, path) ||
-            !sftp_path_is_home(path)) {
+                          length - argument_start, path)) {
             static const unsigned char bad_path[] = "cat: invalid path\r\n";
             send_bytes(slot, bad_path, sizeof(bad_path) - 1, output, output_length, random);
             exit_status = 1;
@@ -1654,6 +1717,180 @@ static int execute_command(unsigned int slot, const unsigned char *command,
             }
         }
     }
+    else if (shell_parse_command(command, length, "mkdir", (char[3][64]){{0}},
+                                 &(unsigned int){0}) != 0 ||
+             shell_parse_command(command, length, "rm", (char[3][64]){{0}},
+                                 &(unsigned int){0}) != 0 ||
+             shell_parse_command(command, length, "cp", (char[3][64]){{0}},
+                                 &(unsigned int){0}) != 0 ||
+             shell_parse_command(command, length, "mv", (char[3][64]){{0}},
+                                 &(unsigned int){0}) != 0) {
+        char arguments[3][64];
+        unsigned int argument_count = 0;
+        int is_mkdir = shell_parse_command(command, length, "mkdir", arguments,
+                                           &argument_count);
+        int is_rm = shell_parse_command(command, length, "rm", arguments,
+                                        &argument_count);
+        int is_cp = shell_parse_command(command, length, "cp", arguments,
+                                        &argument_count);
+        int is_mv = shell_parse_command(command, length, "mv", arguments,
+                                        &argument_count);
+        int parsed = is_mkdir ? is_mkdir : is_rm ? is_rm : is_cp ? is_cp : is_mv;
+        unsigned int expected = (is_cp || is_mv) ? 2u : 1u;
+        if (parsed < 0 || argument_count != expected) {
+            static const unsigned char usage[] =
+                "usage: mkdir PATH | rm PATH | cp SOURCE DEST | mv SOURCE DEST\r\n";
+            send_bytes(slot, usage, sizeof(usage) - 1, output,
+                       output_length, random);
+            exit_status = 2;
+        } else {
+            char source[64], destination[64];
+            int valid = session_path(slot, arguments[0],
+                                     bounded_length(arguments[0], 64), source);
+            if (valid && expected == 2)
+                valid = session_path(slot, arguments[1],
+                                     bounded_length(arguments[1], 64), destination);
+            int success = 0;
+            if (valid) success = is_mkdir ? zx_make_directory(source) == 0 :
+                is_rm ? zx_delete_path(source) == 0 :
+                is_cp ? zx_copy_file(source, destination) == 0 :
+                        zx_move_file(source, destination) == 0;
+            if (!valid || !success) {
+                static const unsigned char failed[] = "filesystem operation failed\r\n";
+                send_bytes(slot, failed, sizeof(failed) - 1, output,
+                           output_length, random);
+                exit_status = 1;
+            } else {
+                static const unsigned char done[] = "done\r\n";
+                send_bytes(slot, done, sizeof(done) - 1, output,
+                           output_length, random);
+            }
+        }
+    }
+    else if (shell_parse_command(command, length, "df", (char[3][64]){{0}},
+                                 &(unsigned int){0}) != 0) {
+        char arguments[3][64];
+        unsigned int argument_count = 0;
+        int parsed = shell_parse_command(command, length, "df", arguments,
+                                         &argument_count);
+        char path[64];
+        zx_disk_space space;
+        int valid = parsed > 0 && argument_count <= 1 &&
+            (argument_count == 0 ?
+                session_path(slot, ".", 1, path) :
+                session_path(slot, arguments[0],
+                             bounded_length(arguments[0], 64), path));
+        if (!valid || zx_get_disk_space(path, &space) != 0) {
+            static const unsigned char failed[] = "df: cannot read volume\r\n";
+            send_bytes(slot, failed, sizeof(failed) - 1, output,
+                       output_length, random);
+            exit_status = 1;
+        } else {
+            char line[96] = "free bytes: ";
+            unsigned int used = append_u32(line, 12, space.free_bytes);
+            static const char middle[] = " / total: ";
+            for (unsigned int i = 0; i < sizeof(middle) - 1; ++i)
+                line[used++] = middle[i];
+            used = append_u32(line, used, space.total_bytes);
+            line[used++] = '\r'; line[used++] = '\n';
+            send_bytes(slot, (const unsigned char *)line, used,
+                       output, output_length, random);
+        }
+    }
+    else if (shell_parse_command(command, length, "uptime", (char[3][64]){{0}},
+                                 &(unsigned int){0}) != 0) {
+        char line[48] = "uptime seconds: ";
+        unsigned int used = append_u32(line, 16, (unsigned int)(zx_ticks() / 100));
+        line[used++] = '\r'; line[used++] = '\n';
+        send_bytes(slot, (const unsigned char *)line, used,
+                   output, output_length, random);
+    }
+    else if (shell_parse_command(command, length, "hostname", (char[3][64]){{0}},
+                                 &(unsigned int){0}) != 0) {
+        int size = zx_read_file("/ETC/HOSTNAME",
+            (char *)session_file[channel_index(slot)], SSH_SESSION_CAT_MAX);
+        if (size < 0) {
+            static const unsigned char missing[] = "hostname: unavailable\r\n";
+            send_bytes(slot, missing, sizeof(missing) - 1, output,
+                       output_length, random);
+            exit_status = 1;
+        } else {
+            while (size && (session_file[channel_index(slot)][size - 1] == '\n' ||
+                            session_file[channel_index(slot)][size - 1] == '\r')) --size;
+            session_file[channel_index(slot)][size++] = '\r';
+            session_file[channel_index(slot)][size++] = '\n';
+            send_bytes(slot, session_file[channel_index(slot)],
+                       (unsigned int)size, output, output_length, random);
+        }
+    }
+    else if (shell_parse_command(command, length, "clear", (char[3][64]){{0}},
+                                 &(unsigned int){0}) != 0) {
+        static const unsigned char clear_sequence[] = "\033[2J\033[H";
+        send_bytes(slot, clear_sequence, sizeof(clear_sequence) - 1,
+                   output, output_length, random);
+    }
+    else if (shell_parse_command(command, length, "basic", (char[3][64]){{0}},
+                                 &(unsigned int){0}) != 0 ||
+             shell_parse_command(command, length, "run", (char[3][64]){{0}},
+                                 &(unsigned int){0}) != 0) {
+        char arguments[3][64];
+        unsigned int argument_count = 0;
+        int is_basic = shell_parse_command(command, length, "basic", arguments,
+                                           &argument_count);
+        int is_run = shell_parse_command(command, length, "run", arguments,
+                                         &argument_count);
+        int parsed = is_basic ? is_basic : is_run;
+        char path[64];
+        int valid = parsed > 0 && (is_basic ? argument_count == 0 : argument_count == 1);
+        if (valid && is_basic) {
+            valid = session_path(slot, "/USR/BIN/BASIC.ELF", 18, path);
+        } else if (valid) {
+            valid = session_path(slot, arguments[0],
+                                 bounded_length(arguments[0], 64), path);
+            unsigned int has_slash = 0;
+            for (unsigned int i = 0; arguments[0][i]; ++i)
+                if (arguments[0][i] == '/') has_slash = 1;
+            if (valid && !has_slash) {
+                zx_dir_entry entry;
+                if (zx_list_directory(path, &entry, 1) < 0) {
+                    static const char prefix[] = "/USR/BIN/";
+                    unsigned int used = sizeof(prefix) - 1;
+                    for (unsigned int i = 0; i < used; ++i) path[i] = prefix[i];
+                    unsigned int i = 0;
+                    while (arguments[0][i] && used + i + 1 < sizeof(path)) {
+                        path[used + i] = arguments[0][i]; ++i;
+                    }
+                    if (arguments[0][i]) valid = 0;
+                    else path[used + i] = 0;
+                }
+            }
+        }
+        unsigned int terminal = 0;
+        int pid = -1;
+        if (valid) {
+            int allocated = zx_pty_create();
+            if (allocated > 0) {
+                terminal = (unsigned int)allocated;
+                pid = zx_spawn_pty(path, terminal);
+                if (pid < 0) (void)zx_pty_close(terminal);
+            }
+        }
+        if (pid < 0) {
+            static const unsigned char failed[] = "run: launch failed (try an ELF path)\r\n";
+            send_bytes(slot, failed, sizeof(failed) - 1, output,
+                       output_length, random);
+            exit_status = 1;
+        } else {
+            unsigned int channel = channel_index(slot);
+            pty_terminal[channel] = terminal;
+            pty_attached[channel] = 1;
+            pty_exec_mode[channel] = interactive ? 0 : 1;
+            static const unsigned char started[] = "\r\n";
+            send_bytes(slot, started, sizeof(started) - 1,
+                       output, output_length, random);
+            return -3;
+        }
+    }
     else if (same_string(command, length, "env")) {
         for (unsigned int i = 0; i < session_env_count[channel_index(slot)]; ++i) {
             unsigned char line[SSH_SESSION_ENV_NAME_MAX +
@@ -1671,8 +1908,35 @@ static int execute_command(unsigned int slot, const unsigned char *command,
     }
     else if (same_string(command, length, "status"))
         send_bytes(slot, status, sizeof(status) - 1, output, output_length, random);
-    else if (same_string(command, length, "ping"))
-        send_bytes(slot, pong, sizeof(pong) - 1, output, output_length, random);
+    else if (shell_parse_command(command, length, "ping", (char[3][64]){{0}},
+                                 &(unsigned int){0}) != 0) {
+        char arguments[3][64];
+        unsigned int argument_count = 0;
+        int parsed = shell_parse_command(command, length, "ping", arguments,
+                                         &argument_count);
+        unsigned char address[4];
+        if (parsed < 0 || argument_count != 1 ||
+            !parse_ipv4(arguments[0], address)) {
+            static const unsigned char usage[] = "usage: ping A.B.C.D\r\n";
+            send_bytes(slot, usage, sizeof(usage) - 1, output,
+                       output_length, random);
+            exit_status = 2;
+        } else {
+            int elapsed = zx_ping(address);
+            if (elapsed < 0) {
+                static const unsigned char failed[] = "ping: no reply\r\n";
+                send_bytes(slot, failed, sizeof(failed) - 1, output,
+                           output_length, random);
+                exit_status = 1;
+            } else {
+                char line[64] = "PING REPLY RTT MS: ";
+                unsigned int used = append_u32(line, 19, (unsigned int)elapsed * 10u);
+                line[used++] = '\r'; line[used++] = '\n';
+                send_bytes(slot, (const unsigned char *)line, used,
+                           output, output_length, random);
+            }
+        }
+    }
     else if (length >= 5 && command[0] == 'e' && command[1] == 'c' &&
              command[2] == 'h' && command[3] == 'o' && command[4] == ' ')
         send_bytes(slot, command + 5, length - 5, output, output_length, random);
@@ -1683,8 +1947,29 @@ static int execute_command(unsigned int slot, const unsigned char *command,
         session_ready[channel_index(slot)] = 0;
         return 1;
     } else if (length) {
-        send_bytes(slot, unknown, sizeof(unknown) - 1, output, output_length, random);
-        exit_status = 127;
+        char path[64];
+        unsigned int token_length = 0;
+        while (token_length < length && command[token_length] != ' ') ++token_length;
+        int resolved = resolve_session_program(command, length, path);
+        int has_slash = 0;
+        for (unsigned int i = 0; i < token_length; ++i)
+            if (command[i] == '/') has_slash = 1;
+        if (resolved && has_slash)
+            resolved = session_path(slot, (const char *)command, token_length, path);
+        if (resolved && token_length == length &&
+            launch_session_program(slot, path, output, output_length, random,
+                                   interactive))
+            return -3;
+        if (resolved && token_length < length) {
+            static const unsigned char arguments[] =
+                "application arguments are not supported yet\r\n";
+            send_bytes(slot, arguments, sizeof(arguments) - 1,
+                       output, output_length, random);
+            exit_status = 2;
+        } else {
+            send_bytes(slot, unknown, sizeof(unknown) - 1, output, output_length, random);
+            exit_status = 127;
+        }
     }
     if (!interactive) {
         return (int)exit_status;
@@ -1692,6 +1977,120 @@ static int execute_command(unsigned int slot, const unsigned char *command,
     static const unsigned char prompt[] = "zx> ";
     send_bytes(slot, prompt, sizeof(prompt) - 1, output, output_length, random);
     return 0;
+}
+
+static int terminal_send_input(unsigned int terminal, const unsigned char *data,
+                               unsigned int length)
+{
+    unsigned int offset = 0;
+    while (offset < length) {
+        unsigned int chunk = length - offset;
+        if (chunk > ZX_SYS_PTY_BUFFER_MAX) chunk = ZX_SYS_PTY_BUFFER_MAX;
+        int accepted = zx_pty_write(terminal, data + offset, chunk);
+        if (accepted <= 0) return 0;
+        offset += (unsigned int)accepted;
+    }
+    return 1;
+}
+
+static int launch_session_program(unsigned int slot, const char *path,
+    unsigned char output[CLIENT_LIMIT][RESPONSE_BUFFER_SIZE],
+    unsigned int output_length[CLIENT_LIMIT], zx_hmac_drbg_ctx random[CLIENT_LIMIT],
+    int interactive)
+{
+    unsigned int terminal = 0;
+    int pid = -1;
+    int allocated = zx_pty_create();
+    if (allocated > 0) {
+        terminal = (unsigned int)allocated;
+        pid = zx_spawn_pty(path, terminal);
+        if (pid < 0) (void)zx_pty_close(terminal);
+    }
+    if (pid < 0) return 0;
+
+    unsigned int channel = channel_index(slot);
+    pty_terminal[channel] = terminal;
+    pty_attached[channel] = 1;
+    pty_exec_mode[channel] = interactive ? 0 : 1;
+    static const unsigned char started[] = "\r\n";
+    send_bytes(slot, started, sizeof(started) - 1,
+               output, output_length, random);
+    return 1;
+}
+
+/* Resolve a command name through the system application directory. This is
+   the ZX shell's small PATH lookup: applications currently receive no argv,
+   but their interactive stdio is a real SSH PTY. */
+static int resolve_session_program(const unsigned char *command, unsigned int length,
+                                   char path[64])
+{
+    unsigned int end = 0;
+    while (end < length && command[end] != ' ') ++end;
+    if (!end || end >= 48) return 0;
+    unsigned char has_slash = 0, has_extension = 0;
+    for (unsigned int i = 0; i < end; ++i) {
+        if (command[i] == '/') has_slash = 1;
+        if (command[i] == '.') has_extension = 1;
+        if (command[i] < 32 || command[i] == 127) return 0;
+    }
+    unsigned int out = 0;
+    if (!has_slash) {
+        static const char prefix[] = "/USR/BIN/";
+        for (unsigned int i = 0; i < sizeof(prefix) - 1; ++i) path[out++] = prefix[i];
+    }
+    for (unsigned int i = 0; i < end; ++i) {
+        unsigned char ch = command[i];
+        if (ch >= 'a' && ch <= 'z') ch = (unsigned char)(ch - ('a' - 'A'));
+        path[out++] = (char)ch;
+    }
+    if (!has_extension) {
+        static const char suffix[] = ".ELF";
+        for (unsigned int i = 0; i < sizeof(suffix) - 1; ++i) path[out++] = suffix[i];
+    }
+    path[out] = 0;
+    return 1;
+}
+
+static void service_terminal(unsigned int slot,
+    unsigned char output[CLIENT_LIMIT][RESPONSE_BUFFER_SIZE],
+    unsigned int output_length[CLIENT_LIMIT], zx_hmac_drbg_ctx random[CLIENT_LIMIT])
+{
+    unsigned char data[ZX_SYS_PTY_BUFFER_MAX];
+    for (unsigned int channel = 0; channel < CHANNEL_LIMIT; ++channel) {
+        if (channel_owner[channel] != slot + 1 || !channel_open[channel] ||
+            !pty_attached[channel] || !pty_terminal[channel]) continue;
+        active_channel[slot] = channel;
+        for (unsigned int pass = 0; pass < 4; ++pass) {
+            unsigned int queued = channel_pending_length[channel] -
+                                  channel_pending_offset[channel];
+            if (queued >= SSH_CHANNEL_PENDING_MAX) break;
+            unsigned int capacity = SSH_CHANNEL_PENDING_MAX - queued;
+            if (capacity > sizeof(data)) capacity = sizeof(data);
+            int amount = zx_pty_read(pty_terminal[channel], data, capacity);
+            if (amount > 0) {
+                send_bytes(slot, data, (unsigned int)amount,
+                           output, output_length, random);
+                continue;
+            }
+            if (amount == -2) {
+                unsigned int terminal = pty_terminal[channel];
+                pty_terminal[channel] = 0;
+                pty_attached[channel] = 0;
+                (void)zx_pty_close(terminal);
+                if (pty_exec_mode[channel]) {
+                    channel_finish_pending[channel] = 1;
+                    channel_finish_status[channel] = 0;
+                    session_ready[channel] = 0;
+                } else {
+                    static const unsigned char prompt[] = "\r\nzx> ";
+                    pty_exec_mode[channel] = 0;
+                    send_bytes(slot, prompt, sizeof(prompt) - 1,
+                               output, output_length, random);
+                }
+            }
+            break;
+        }
+    }
 }
 
 static void send_auth_failure(unsigned int slot,
@@ -2333,10 +2732,14 @@ static void handle_encrypted_payload(unsigned int slot,
             unsigned int signal_length;
             if (take_string(payload, length, &offset, &signal_name, &signal_length) &&
                 offset == length && same_string(signal_name, signal_length, "INT")) {
-                command_length[channel_index(slot)] = 0;
-                static const unsigned char interrupt[] = "^C\r\nzx> ";
-                send_bytes(slot, interrupt, sizeof(interrupt) - 1,
-                           output, output_length, random);
+                if (pty_attached[channel_index(slot)]) {
+                    (void)zx_pty_key(pty_terminal[channel_index(slot)], 3);
+                } else {
+                    command_length[channel_index(slot)] = 0;
+                    static const unsigned char interrupt[] = "^C\r\nzx> ";
+                    send_bytes(slot, interrupt, sizeof(interrupt) - 1,
+                               output, output_length, random);
+                }
                 accepted = 1;
             }
         }
@@ -2377,9 +2780,11 @@ static void handle_encrypted_payload(unsigned int slot,
         if (exec_requested) {
             int command_status = execute_command(slot, exec_command,
                 exec_command_size, output, output_length, random, 0);
-            channel_finish_pending[channel_index(slot)] = 1;
-            channel_finish_status[channel_index(slot)] = (unsigned int)command_status;
-            session_ready[channel_index(slot)] = 0;
+            if (command_status != -3) {
+                channel_finish_pending[channel_index(slot)] = 1;
+                channel_finish_status[channel_index(slot)] = (unsigned int)command_status;
+                session_ready[channel_index(slot)] = 0;
+            }
             write_text("SSH EXEC RESPONSE QUEUED");
         }
         if (same_string(request, request_length, "shell")) {
@@ -2414,6 +2819,86 @@ static void handle_encrypted_payload(unsigned int slot,
         if (sftp_active[channel_index(slot)]) {
             sftp_handle_stream(slot, data, data_length, output,
                                output_length, random);
+            if (session_ready[channel_index(slot)] &&
+                channel_rx_window[channel_index(slot)] < SSH_CHANNEL_RX_WINDOW / 2) {
+                unsigned int replenish = SSH_CHANNEL_RX_WINDOW -
+                                         channel_rx_window[channel_index(slot)];
+                unsigned char adjust[9] = {93, 0, 0, 0, 0, 0, 0, 0, 0};
+                put_u32(adjust + 1, client_channel[channel_index(slot)]);
+                put_u32(adjust + 5, replenish);
+                if (queue_encrypted(slot, adjust, sizeof(adjust), output,
+                                    output_length, random))
+                    channel_rx_window[channel_index(slot)] += replenish;
+                else close_after_send[slot] = 1;
+            }
+            return;
+        }
+        if (pty_attached[channel_index(slot)]) {
+            unsigned char input[ZX_SYS_PTY_BUFFER_MAX];
+            unsigned int input_length = 0;
+            int overflow = 0;
+            for (unsigned int i = 0; i < data_length; ++i) {
+                unsigned char ch = data[i];
+                unsigned char state = pty_escape_state[channel_index(slot)];
+                if (state == 1) {
+                    if (ch == '[') { pty_escape_state[channel_index(slot)] = 2; continue; }
+                    if (!terminal_send_input(pty_terminal[channel_index(slot)], input,
+                                             input_length) ||
+                        zx_pty_key(pty_terminal[channel_index(slot)], ZX_KEY_ESCAPE) != 0)
+                        overflow = 1;
+                    input_length = 0;
+                    pty_escape_state[channel_index(slot)] = 0;
+                } else if (state == 2 || state == 3) {
+                    int key = 0;
+                    if (state == 3 && ch == '~') key = ZX_KEY_DELETE;
+                    else if (state == 2) {
+                        if (ch == 'A') key = ZX_KEY_UP;
+                        else if (ch == 'B') key = ZX_KEY_DOWN;
+                        else if (ch == 'C') key = ZX_KEY_RIGHT;
+                        else if (ch == 'D') key = ZX_KEY_LEFT;
+                        else if (ch == 'H') key = ZX_KEY_HOME;
+                        else if (ch == 'F') key = ZX_KEY_END;
+                        else if (ch == '3') {
+                            pty_escape_state[channel_index(slot)] = 3;
+                            continue;
+                        }
+                    }
+                    pty_escape_state[channel_index(slot)] = 0;
+                    if (key) {
+                        if (!terminal_send_input(pty_terminal[channel_index(slot)], input,
+                                                 input_length) ||
+                            zx_pty_key(pty_terminal[channel_index(slot)], key) != 0)
+                            overflow = 1;
+                        input_length = 0;
+                        continue;
+                    }
+                    continue;
+                }
+                if (ch == 0x1b) {
+                    pty_escape_state[channel_index(slot)] = 1;
+                    continue;
+                }
+                if (pty_last_cr[channel_index(slot)] && ch == '\n') {
+                    pty_last_cr[channel_index(slot)] = 0;
+                    continue;
+                }
+                pty_last_cr[channel_index(slot)] = 0;
+                if (ch == '\r') {
+                    pty_last_cr[channel_index(slot)] = 1;
+                    ch = '\n';
+                } else if (ch == 127) ch = '\b';
+                if (input_length < sizeof(input)) input[input_length++] = ch;
+                else overflow = 1;
+            }
+            if (!terminal_send_input(pty_terminal[channel_index(slot)], input,
+                                     input_length)) overflow = 1;
+            if (overflow) {
+                static const unsigned char overflow[] = "\r\nPTY input queue full\r\n";
+                send_bytes(slot, overflow, sizeof(overflow) - 1,
+                           output, output_length, random);
+                close_after_send[slot] = 1;
+                return;
+            }
             if (session_ready[channel_index(slot)] &&
                 channel_rx_window[channel_index(slot)] < SSH_CHANNEL_RX_WINDOW / 2) {
                 unsigned int replenish = SSH_CHANNEL_RX_WINDOW -
@@ -2544,6 +3029,11 @@ static void handle_encrypted_payload(unsigned int slot,
         }
         session_ready[channel_index(slot)] = 0;
         if (payload[0] == 96) {
+            if (pty_attached[channel_index(slot)]) {
+                static const unsigned char eof = 4;
+                (void)zx_pty_write(pty_terminal[channel_index(slot)], &eof, 1);
+                return;
+            }
             /* OpenSSH normally half-closes stdin immediately after sending an
                exec request. The command's own deferred status must win over
                the shell's default successful EOF completion. */
@@ -3464,7 +3954,7 @@ void zx_main(void) {
         "SSH2: X25519, ED25519, AES-CTR, PUBLICKEY, PASSWORD, SHELL" :
         "SSH2: X25519, ED25519, AES-CTR, PASSWORD, SHELL");
     write_text("DIAGNOSTIC COMMANDS: HELP PING STATUS ECHO QUIT");
-    write_text("Q: STOP SERVICE");
+    write_text("MANAGE SERVICE WITH THE LOCAL SSHD COMMAND");
 
     if (zx_tcp_listen(2322) != 0) {
         write_text("TCP LISTEN FAILED");
@@ -3474,27 +3964,6 @@ void zx_main(void) {
 
     for (;;) {
         (void)zx_net_poll();
-        int key = zx_get_key();
-        if (key == 'q' || key == 'Q' || key == ZX_KEY_ESCAPE) {
-            write_text("STOPPING TCP SERVICE");
-            for (unsigned int i = 0; i < CLIENT_LIMIT; ++i) {
-                if (handles[i]) (void)zx_tcp_close_connection(handles[i]);
-                zx_hmac_drbg_clear(&random[i]);
-            }
-            for (unsigned int ci = 0; ci < CHANNEL_LIMIT; ++ci)
-                if (channel_owner[ci]) release_channel(ci);
-            for (unsigned int fi = 0; fi < SSH_REMOTE_FORWARD_LIMIT; ++fi)
-                if (remote_forwards[fi].active) {
-                    (void)zx_tcp_unlisten(remote_forwards[fi].port);
-                    remote_forwards[fi].active = 0;
-                }
-            secure_wipe(host_seed, sizeof(host_seed));
-            secure_wipe(auth_password, sizeof(auth_password));
-            secure_wipe(auth_public_keys, sizeof(auth_public_keys));
-            auth_public_key_count = 0;
-            return;
-        }
-
         for (unsigned int accepted = 0; accepted < CLIENT_LIMIT; ++accepted) {
             int handle = zx_tcp_accept_connection();
             if (handle <= 0) break;
@@ -3550,6 +4019,7 @@ void zx_main(void) {
                 service_direct_tcp(slot, responses, response_length, random,
                                    close_after_send);
             }
+            service_terminal(slot, responses, response_length, random);
 
             if (response_offset[slot] < response_length[slot]) {
                 unsigned int pending = response_length[slot] - response_offset[slot];

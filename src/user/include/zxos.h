@@ -29,6 +29,15 @@ __attribute__((noreturn)) void zx_exit(void);
 void zx_yield(void);
 int zx_sleep(unsigned long ticks);
 int zx_spawn(const char *path);
+/* SSHD-managed text terminal: attach a child process and exchange bytes. */
+int zx_pty_create(void);
+int zx_spawn_pty(const char *path, unsigned int terminal);
+int zx_pty_write(unsigned int terminal, const unsigned char *data,
+                 unsigned int length);
+int zx_pty_read(unsigned int terminal, unsigned char *data,
+                unsigned int capacity);
+int zx_pty_close(unsigned int terminal);
+int zx_pty_key(unsigned int terminal, int key);
 int zx_get_pid(void);
 
 /* Process up to four queued network frames; call from cooperative app loops. */
@@ -44,6 +53,8 @@ int zx_tcp_connect(const unsigned char address[4], unsigned short port);
 /* Resolve a DNS hostname to IPv4; names are length-delimited, max 253 bytes. */
 int zx_dns_resolve(const unsigned char *hostname, unsigned int hostname_length,
                    unsigned char address[4]);
+/* Send an ICMP echo request; return round-trip time in PIT ticks, or -1. */
+int zx_ping(const unsigned char address[4]);
 int zx_tcp_accept(void); /* 1 when accepted, 0 while pending, -1 on error */
 /* Returns 0 when empty, -2 at peer EOF, or a positive byte count. */
 int zx_tcp_receive(unsigned char *buffer, unsigned int capacity);
@@ -151,6 +162,8 @@ static inline int zx_readline_prompt(const char *prompt, char *buffer, zx_size_t
             __asm__ __volatile__("pause");
             continue;
         }
+        if (key == 3) return -3; /* PTY Ctrl+C / interrupt. */
+        if (key == 4) return -2; /* PTY Ctrl+D / end of input. */
         if (key == '\n') {
             zx_put_char('\n');
             buffer[length] = '\0';

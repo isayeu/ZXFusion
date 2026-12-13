@@ -1212,47 +1212,98 @@ static long long parse_primary(expression_parser *parser) {
     }
     if ((*parser->cursor >= '0' && *parser->cursor <= '9') ||
         (*parser->cursor == '.' && parser->cursor[1] >= '0' && parser->cursor[1] <= '9')) {
-        long long value = 0;
-        int has_digits = 0;
+        unsigned long long significand = 0;
+        unsigned int significant_digits = 0, fractional_digits = 0;
+        unsigned int dropped_integer_digits = 0, dropped_fraction_digits = 0;
+        int has_digits = 0, significant_started = 0;
         while (*parser->cursor >= '0' && *parser->cursor <= '9') {
-            long long scaled;
-            long long digit = *parser->cursor - '0';
-            if (__builtin_mul_overflow(value, 10LL, &scaled) ||
-                __builtin_add_overflow(scaled, digit, &value)) {
-                parser->error = BASIC_INTEGER_OVERFLOW;
-                return 0;
+            unsigned int digit = (unsigned int)(*parser->cursor++ - '0');
+            if (!significant_started && digit == 0) {
+                /* Ignore leading zeroes in the significand. */
+            } else if (significant_digits < 14) {
+                significant_started = 1;
+                if (significand > (unsigned long long)9223372036854775807LL / 10 ||
+                    significand * 10 > (unsigned long long)9223372036854775807LL - digit) {
+                    parser->error = BASIC_INTEGER_OVERFLOW;
+                    return 0;
+                }
+                significand = significand * 10 + digit;
+                ++significant_digits;
+            } else {
+                significant_started = 1;
+                ++dropped_integer_digits;
             }
-            ++parser->cursor;
             has_digits = 1;
         }
         if (*parser->cursor == '.') {
             ++parser->cursor;
-            unsigned int decimal_digits = 0;
-            unsigned long long fraction = 0, denominator = 1;
             while (*parser->cursor >= '0' && *parser->cursor <= '9') {
-                if (decimal_digits < 9) {
-                    fraction = fraction * 10 + (unsigned int)(*parser->cursor - '0');
-                    denominator *= 10;
+                unsigned int digit = (unsigned int)(*parser->cursor++ - '0');
+                ++fractional_digits;
+                if (!significant_started && digit == 0) {
+                    /* Leading fractional zeroes change scale, not precision. */
+                } else if (significant_digits < 14) {
+                    significant_started = 1;
+                    if (significand > (unsigned long long)9223372036854775807LL / 10 ||
+                        significand * 10 > (unsigned long long)9223372036854775807LL - digit) {
+                        parser->error = BASIC_INTEGER_OVERFLOW;
+                        return 0;
+                    }
+                    significand = significand * 10 + digit;
+                    ++significant_digits;
+                } else {
+                    significant_started = 1;
+                    ++dropped_fraction_digits;
                 }
-                ++decimal_digits;
+                has_digits = 1;
+            }
+        }
+        if (!has_digits) {
+            parser->error = BASIC_SYNTAX_ERROR;
+            return 0;
+        }
+        int decimal_exponent = 0;
+        if (*parser->cursor == 'E') {
+            ++parser->cursor;
+            int exponent_negative = 0;
+            if (*parser->cursor == '+' || *parser->cursor == '-') {
+                exponent_negative = *parser->cursor == '-';
                 ++parser->cursor;
             }
-            if (!has_digits && decimal_digits == 0) {
+            if (*parser->cursor < '0' || *parser->cursor > '9') {
                 parser->error = BASIC_SYNTAX_ERROR;
                 return 0;
             }
-            long long integer_part;
-            if (fixed_from_integer(value, &integer_part) != BASIC_OK) {
+            while (*parser->cursor >= '0' && *parser->cursor <= '9') {
+                unsigned int digit = (unsigned int)(*parser->cursor++ - '0');
+                if (decimal_exponent > 100) {
+                    parser->error = BASIC_INTEGER_OVERFLOW;
+                    return 0;
+                }
+                decimal_exponent = decimal_exponent * 10 + (int)digit;
+            }
+            if (exponent_negative) decimal_exponent = -decimal_exponent;
+        }
+        decimal_exponent += (int)dropped_integer_digits;
+        decimal_exponent -= (int)(fractional_digits - dropped_fraction_digits);
+        long long value;
+        if (fixed_from_integer((long long)significand, &value) != BASIC_OK) {
+            parser->error = BASIC_INTEGER_OVERFLOW;
+            return 0;
+        }
+        while (decimal_exponent > 0) {
+            if (fixed_multiply(value, 10 * BASIC_FIXED_ONE, &value) != BASIC_OK) {
                 parser->error = BASIC_INTEGER_OVERFLOW;
                 return 0;
             }
-            unsigned long long fractional_part = denominator
-                ? (fraction * BASIC_FIXED_ONE + denominator / 2) / denominator : 0;
-            return integer_part + (long long)fractional_part;
+            --decimal_exponent;
         }
-        if (fixed_from_integer(value, &value) != BASIC_OK) {
-            parser->error = BASIC_INTEGER_OVERFLOW;
-            return 0;
+        while (decimal_exponent < 0) {
+            if (fixed_divide(value, 10 * BASIC_FIXED_ONE, &value) != BASIC_OK) {
+                parser->error = BASIC_INTEGER_OVERFLOW;
+                return 0;
+            }
+            ++decimal_exponent;
         }
         return value;
     }
@@ -1309,8 +1360,20 @@ static long long parse_power(expression_parser *parser) {
     long long exponent_value = parse_unary(parser);
     if (parser->error) return 0;
     if (exponent_value % BASIC_FIXED_ONE != 0) {
-        parser->error = BASIC_ILLEGAL_ARGUMENT;
-        return 0;
+        if (base < 0) {
+            parser->error = BASIC_ILLEGAL_ARGUMENT;
+            return 0;
+        }
+        if (base == 0) {
+            if (exponent_value <= 0) parser->error = BASIC_ILLEGAL_ARGUMENT;
+            return 0;
+        }
+        long long logarithm, product = 0;
+        int error = fixed_math_function("LN", base, &logarithm);
+        if (error == BASIC_OK) error = fixed_multiply(logarithm, exponent_value, &product);
+        if (error == BASIC_OK) error = fixed_math_function("EXP", product, &product);
+        if (error != BASIC_OK) parser->error = error;
+        return product;
     }
     long long exponent = exponent_value / BASIC_FIXED_ONE;
     int reciprocal = exponent < 0;
@@ -2258,6 +2321,7 @@ static int execute_input(const char *argument) {
     if (*argument != '\0') return BASIC_SYNTAX_ERROR;
     char input[sizeof(string_variables[index])];
     int length = zx_readline_prompt(prompt, input, sizeof(input));
+    if (length == -3) return BASIC_BREAK;
     if (length < 0) return BASIC_INVALID_NUMBER;
     if (string_type) {
         if (string_array_target) {
@@ -3379,6 +3443,11 @@ void zx_main(void) {
     }
     for (;;) {
         int length = zx_readline_prompt("READY> ", line, sizeof(line));
+        if (length == -2) return;
+        if (length == -3) {
+            report_error(BASIC_BREAK, -1);
+            continue;
+        }
         if (length <= 0) continue;
         uppercase(line);
 

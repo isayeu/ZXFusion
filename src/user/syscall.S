@@ -37,6 +37,48 @@ zx_spawn:
     int $0x80
     ret
 
+.global zx_pty_create
+.type zx_pty_create, @function
+zx_pty_create:
+    movq $ZX_SYS_PTY_CREATE, %rax
+    int $0x80
+    ret
+
+.global zx_spawn_pty
+.type zx_spawn_pty, @function
+zx_spawn_pty:
+    movq $ZX_SYS_SPAWN_PTY, %rax
+    int $0x80
+    ret
+
+.global zx_pty_write
+.type zx_pty_write, @function
+zx_pty_write:
+    movq $ZX_SYS_PTY_WRITE, %rax
+    int $0x80
+    ret
+
+.global zx_pty_read
+.type zx_pty_read, @function
+zx_pty_read:
+    movq $ZX_SYS_PTY_READ, %rax
+    int $0x80
+    ret
+
+.global zx_pty_close
+.type zx_pty_close, @function
+zx_pty_close:
+    movq $ZX_SYS_PTY_CLOSE, %rax
+    int $0x80
+    ret
+
+.global zx_pty_key
+.type zx_pty_key, @function
+zx_pty_key:
+    movq $ZX_SYS_PTY_KEY, %rax
+    int $0x80
+    ret
+
 .global zx_get_pid
 .type zx_get_pid, @function
 zx_get_pid:
@@ -83,6 +125,13 @@ zx_tcp_connect:
 .type zx_dns_resolve, @function
 zx_dns_resolve:
     movq $ZX_SYS_DNS_RESOLVE, %rax
+    int $0x80
+    ret
+
+.global zx_ping
+.type zx_ping, @function
+zx_ping:
+    movq $ZX_SYS_NET_PING, %rax
     int $0x80
     ret
 
