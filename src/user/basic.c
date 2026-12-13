@@ -20,6 +20,8 @@
 #define BASIC_UDG_BASE 65368
 #define BASIC_UDG_BYTES 168
 #define BASIC_ARRAY_FILE_SIZE 16384
+#define BASIC_SCREEN_COLUMNS 32
+#define BASIC_SCREEN_ROWS 24
 
 enum {
     BASIC_OK = 0,
@@ -96,6 +98,7 @@ static int graphics_bright, graphics_inverse;
 static int graphics_x, graphics_y;
 static int graphics_over, graphics_flash;
 static unsigned int print_row, print_column;
+static unsigned char basic_screen[BASIC_SCREEN_ROWS][BASIC_SCREEN_COLUMNS];
 static unsigned int print_rows = 24;
 static int print_screen_ready;
 static unsigned int continuation_pc, continuation_steps;
@@ -117,6 +120,12 @@ static unsigned char array_file_buffer[BASIC_ARRAY_FILE_SIZE];
 static int set_graphics_colors(void);
 static int set_graphics_style(void);
 
+static void reset_basic_screen(void) {
+    for (unsigned int row = 0; row < BASIC_SCREEN_ROWS; ++row)
+        for (unsigned int column = 0; column < BASIC_SCREEN_COLUMNS; ++column)
+            basic_screen[row][column] = ' ';
+}
+
 static int print_clear_screen(void) {
     int error;
     if (graphics_enabled) {
@@ -127,6 +136,7 @@ static int print_clear_screen(void) {
     else
         error = zx_console_clear() < 0 ? BASIC_GRAPHICS_RANGE : BASIC_OK;
     if (error == BASIC_OK) {
+        reset_basic_screen();
         print_rows = graphics_enabled ? 24u : (unsigned int)zx_console_rows();
         if (print_rows == 0 || print_rows > 24) print_rows = 24;
         print_row = print_column = 0;
@@ -482,6 +492,7 @@ static int ensure_graphics(void) {
     graphics_x = graphics_y = 0;
     if (zx_gfx_colors(graphics_ink, graphics_paper) < 0 || zx_gfx_clear() < 0)
         return BASIC_GRAPHICS_RANGE;
+    reset_basic_screen();
     return BASIC_OK;
 }
 
@@ -747,7 +758,10 @@ static int parse_string_primary(const char **text, char *result, unsigned int ca
                !(cursor[0] == 'S' && cursor[1] == 'T' && cursor[2] == 'R' &&
                  cursor[3] == '$' && cursor[4] == '(') &&
                !(cursor[0] == 'I' && cursor[1] == 'N' && cursor[2] == 'K' &&
-                 cursor[3] == 'E' && cursor[4] == 'Y' && cursor[5] == '$')) {
+                 cursor[3] == 'E' && cursor[4] == 'Y' && cursor[5] == '$') &&
+               !(cursor[0] == 'S' && cursor[1] == 'C' && cursor[2] == 'R' &&
+                 cursor[3] == 'E' && cursor[4] == 'E' && cursor[5] == 'N' &&
+                 cursor[6] == '$' && cursor[7] == '(')) {
         int parsed_index = variable_index(&cursor);
         if (parsed_index < 0 || *cursor++ != '$') return BASIC_SYNTAX_ERROR;
         unsigned int index = (unsigned int)parsed_index;
@@ -798,6 +812,25 @@ static int parse_string_primary(const char **text, char *result, unsigned int ca
             if (capacity < 2) return BASIC_SYNTAX_ERROR;
             result[length++] = (char)key;
         }
+    } else if (cursor[0] == 'S' && cursor[1] == 'C' && cursor[2] == 'R' &&
+               cursor[3] == 'E' && cursor[4] == 'E' && cursor[5] == 'N' &&
+               cursor[6] == '$' && cursor[7] == '(') {
+        cursor += 8;
+        long long row, column;
+        int error = parse_expression_prefix(&cursor, &row);
+        if (error != BASIC_OK) return error;
+        while (*cursor == ' ') ++cursor;
+        if (*cursor++ != ',') return BASIC_SYNTAX_ERROR;
+        error = parse_expression_prefix(&cursor, &column);
+        if (error != BASIC_OK) return error;
+        while (*cursor == ' ') ++cursor;
+        if (*cursor++ != ')') return BASIC_SYNTAX_ERROR;
+        row = fixed_round(row);
+        column = fixed_round(column);
+        if (row < 0 || row >= BASIC_SCREEN_ROWS || column < 0 ||
+            column >= BASIC_SCREEN_COLUMNS) return BASIC_ILLEGAL_ARGUMENT;
+        if (capacity < 2) return BASIC_SYNTAX_ERROR;
+        result[length++] = (char)basic_screen[row][column];
     } else {
         return BASIC_SYNTAX_ERROR;
     }
@@ -1986,6 +2019,11 @@ static int print_scroll(void) {
         int error = print_ensure_screen();
         if (error != BASIC_OK || zx_console_scroll() < 0) return BASIC_GRAPHICS_RANGE;
     }
+    for (unsigned int row = 1; row < BASIC_SCREEN_ROWS; ++row)
+        for (unsigned int column = 0; column < BASIC_SCREEN_COLUMNS; ++column)
+            basic_screen[row - 1][column] = basic_screen[row][column];
+    for (unsigned int column = 0; column < BASIC_SCREEN_COLUMNS; ++column)
+        basic_screen[BASIC_SCREEN_ROWS - 1][column] = ' ';
     print_row = print_rows - 1;
     return BASIC_OK;
 }
@@ -2017,6 +2055,8 @@ static int print_character(unsigned char character, const basic_print_style *sty
                                1, attribute) < 0)
             return BASIC_GRAPHICS_RANGE;
     }
+    if (print_row < BASIC_SCREEN_ROWS && print_column < BASIC_SCREEN_COLUMNS)
+        basic_screen[print_row][print_column] = character;
     if (++print_column >= 32) return print_newline();
     return BASIC_OK;
 }

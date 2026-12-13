@@ -37,7 +37,7 @@ shell resumes after the last process exits or faults.
 | `int zx_write(const char *text, zx_size_t length)` | 1 | Writes one console record, up to 95 bytes. Returns `0` on success or `-1` for an invalid range/length. |
 | `void zx_exit(void)` | 2 | Terminates the current process; the shell resumes when all processes from the launch have ended. |
 | `int zx_get_key(void)` | 3 | Non-blocking key read. Returns ASCII, `\n`, `\b`, `ZX_KEY_UP`, `ZX_KEY_DOWN`, or `0` when the queue is empty. |
-| `int zx_inkey(void)` | 27 | Returns the currently held printable key without consuming it, or `0` when no printable key is held. |
+| `int zx_inkey(void)` | 27 | Returns a held printable key without consuming it only when exactly one non-modifier key is down; returns `0` when none, a non-printing key, or multiple keys are held. PC arrows are represented by Spectrum cursor digits `5`–`8`. |
 | `int zx_check_break(void)` | 28 | Consumes pending keyboard scans and reports whether Ctrl+C was pressed. |
 | `int zx_beep(unsigned int frequency_hz, unsigned int ticks)` | 26 | Plays a blocking PC-speaker tone; time is measured in 100 Hz PIT ticks. |
 | `void zx_yield(void)` | 38 | Gives up the current time slice at the next 100 Hz timer tick. |
@@ -112,7 +112,10 @@ source from either FAT16 volume, including the read-only `/MNT/VDISK` snapshot.
 Ready-to-run examples live in `/MNT/VDISK` and exercise loops, branching, input,
 and subroutines. Applications can poll
 `zx_get_key` directly when they need event-style input instead of a complete
-line.
+line. BASIC's `SCREEN$(row,column)` reads the tracked 32×24 text cells using
+zero-based Spectrum coordinates. It reflects BASIC text output, `CLS`, `PRINT
+AT`, and scrolling, but does not convert arbitrary bitmap art back into
+characters.
 
 Native applications can enumerate FAT16 directories with `zx_list_directory`.
 It returns up to 32 entries with 8.3 display names and a directory flag. The

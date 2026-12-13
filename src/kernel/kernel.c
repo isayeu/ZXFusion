@@ -33,8 +33,7 @@ static char command_history[SHELL_HISTORY_SIZE][96];
 static char history_draft[96];
 static unsigned int history_count, history_next, history_offset;
 static unsigned char keyboard_held_character[256];
-static unsigned long keyboard_held_order[256];
-static unsigned long keyboard_key_order;
+static unsigned char keyboard_held[256];
 static zx_u32 history_generation;
 static int history_file_ready;
 static char current_directory[64] = "/";
@@ -3236,8 +3235,8 @@ static int keyboard_translate_scancode(unsigned char scan) {
     }
     if (extended) {
         if (released) {
+            keyboard_held[key_index] = 0;
             keyboard_held_character[key_index] = 0;
-            keyboard_held_order[key_index] = 0;
             return '\0';
         }
         int key = '\0';
@@ -3250,10 +3249,11 @@ static int keyboard_translate_scancode(unsigned char scan) {
         else if (code == 0x47) key = ZX_KEY_HOME;
         else if (code == 0x4f) key = ZX_KEY_END;
         else if (code == 0x53) key = ZX_KEY_DELETE;
-        if (key >= 32 && key <= 126) {
-            keyboard_held_character[key_index] = (unsigned char)key;
-            keyboard_held_order[key_index] = ++keyboard_key_order;
-        }
+        keyboard_held[key_index] = 1;
+        keyboard_held_character[key_index] = (unsigned char)(
+            code == 0x48 ? '7' : code == 0x50 ? '6' :
+            code == 0x4b ? '5' : code == 0x4d ? '8' :
+            key >= 32 && key <= 126 ? key : 0);
         return key;
     }
     if (code == 0x2a || code == 0x36) {
@@ -3271,10 +3271,11 @@ static int keyboard_translate_scancode(unsigned char scan) {
         return '\0';
     }
     if (released) {
+        keyboard_held[key_index] = 0;
         keyboard_held_character[key_index] = 0;
-        keyboard_held_order[key_index] = 0;
         return '\0';
     }
+    keyboard_held[key_index] = 1;
     if (code == 0x3c) return ZX_KEY_F2;
     if (code == 0x3d) return ZX_KEY_F3;
     if (code == 0x3e) return ZX_KEY_F4;
@@ -3287,10 +3288,10 @@ static int keyboard_translate_scancode(unsigned char scan) {
         return ZX_KEY_BREAK; /* Ctrl+C */
     int shift_down = left_shift_down || right_shift_down;
     if (shift_down) {
-        if (code == 0x06) return ZX_KEY_LEFT;  /* Caps Shift + 5 */
-        if (code == 0x07) return ZX_KEY_DOWN;  /* Caps Shift + 6 */
-        if (code == 0x08) return ZX_KEY_UP;    /* Caps Shift + 7 */
-        if (code == 0x09) return ZX_KEY_RIGHT; /* Caps Shift + 8 */
+        if (code == 0x06) { keyboard_held_character[key_index] = '5'; return ZX_KEY_LEFT; }
+        if (code == 0x07) { keyboard_held_character[key_index] = '6'; return ZX_KEY_DOWN; }
+        if (code == 0x08) { keyboard_held_character[key_index] = '7'; return ZX_KEY_UP; }
+        if (code == 0x09) { keyboard_held_character[key_index] = '8'; return ZX_KEY_RIGHT; }
     }
     if (code == 0x01) return ZX_KEY_ESCAPE;
     if (code == 0x0f) return '\t';
@@ -3304,19 +3305,17 @@ static int keyboard_translate_scancode(unsigned char scan) {
         ch = (char)(ch - 'a' + 'A');
     if (ch >= 32 && ch <= 126) {
         keyboard_held_character[key_index] = (unsigned char)ch;
-        keyboard_held_order[key_index] = ++keyboard_key_order;
     }
     return ch;
 }
 
 static int keyboard_current_character(void) {
-    unsigned long latest = 0;
+    unsigned int down = 0;
     int character = 0;
     for (unsigned int i = 0; i < 256; ++i) {
-        if (keyboard_held_character[i] != 0 && keyboard_held_order[i] >= latest) {
-            latest = keyboard_held_order[i];
-            character = keyboard_held_character[i];
-        }
+        if (!keyboard_held[i]) continue;
+        if (++down > 1) return 0;
+        character = keyboard_held_character[i];
     }
     return character;
 }

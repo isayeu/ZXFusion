@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <setjmp.h>
 #include <string.h>
 
 #include "zxos.h"
@@ -17,6 +18,7 @@ static unsigned int loop_ticks;
 static unsigned int accept_calls;
 static unsigned int output_length;
 static unsigned char output[4096];
+static jmp_buf server_done;
 
 static int list_has(const zx_ssh_name_list *list, const char *name)
 {
@@ -91,7 +93,7 @@ int zx_net_poll(void) { return 0; }
 
 int zx_sleep(unsigned long ticks) {
     (void)ticks;
-    ++loop_ticks;
+    if (++loop_ticks >= 8) longjmp(server_done, 1);
     return 0;
 }
 
@@ -171,6 +173,36 @@ int zx_move_file(const char *source, const char *destination) {
     return -1;
 }
 
+int zx_pty_create(void) { return -1; }
+int zx_spawn_pty(const char *path, unsigned int terminal) {
+    (void)path; (void)terminal;
+    return -1;
+}
+int zx_pty_write(unsigned int terminal, const unsigned char *data,
+                 unsigned int length) {
+    (void)terminal; (void)data; (void)length;
+    return -1;
+}
+int zx_pty_read(unsigned int terminal, unsigned char *data,
+                unsigned int capacity) {
+    (void)terminal; (void)data; (void)capacity;
+    return 0;
+}
+int zx_pty_close(unsigned int terminal) { (void)terminal; return 0; }
+int zx_pty_key(unsigned int terminal, int key) {
+    (void)terminal; (void)key;
+    return -1;
+}
+int zx_copy_file(const char *source, const char *destination) {
+    (void)source; (void)destination;
+    return -1;
+}
+int zx_get_disk_space(const char *path, zx_disk_space *space) {
+    (void)path; (void)space;
+    return -1;
+}
+int zx_ping(const unsigned char address[4]) { (void)address; return -1; }
+
 static unsigned int read_u32(const unsigned char *bytes) {
     return ((unsigned int)bytes[0] << 24) |
            ((unsigned int)bytes[1] << 16) |
@@ -234,7 +266,9 @@ int main(void) {
                            (unsigned int)ecdh_frame_length +
                            (unsigned int)newkeys_frame_length;
 
-    zx_main();
+    /* SSHD is a daemon; stop the harness after enough loop iterations to
+       process the fragmented identification and KEX packets. */
+    if (setjmp(server_done) == 0) zx_main();
     if (output_length < identification_length + 4 ||
         memcmp(output, server_identification, identification_length) != 0) {
         fputs("SSHD did not send its server identification\n", stderr);
