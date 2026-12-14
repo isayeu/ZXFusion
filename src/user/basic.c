@@ -99,12 +99,14 @@ static int graphics_x, graphics_y;
 static int graphics_over, graphics_flash;
 static unsigned int print_row, print_column;
 static unsigned char basic_screen[BASIC_SCREEN_ROWS][BASIC_SCREEN_COLUMNS];
+static unsigned char basic_attributes[BASIC_SCREEN_ROWS][BASIC_SCREEN_COLUMNS];
 static unsigned int print_rows = 24;
 static int print_screen_ready;
 static unsigned int continuation_pc, continuation_steps;
 static basic_loop continuation_loops[BASIC_LOOP_DEPTH];
 static unsigned int continuation_loop_depth;
 static unsigned int continuation_returns[16], continuation_return_depth;
+static unsigned int continuation_return_loop_depths[16];
 static int continuation_valid;
 static char basic_function_expressions[26][BASIC_LINE_TEXT];
 static unsigned char basic_function_parameters[26][BASIC_FUNCTION_ARGUMENTS];
@@ -119,11 +121,37 @@ static unsigned char array_file_buffer[BASIC_ARRAY_FILE_SIZE];
 
 static int set_graphics_colors(void);
 static int set_graphics_style(void);
+static int print_contrast_color(int color);
+
+static unsigned char basic_spectrum_attribute(int ink, int paper, int bright,
+                                              int inverse, int flash,
+                                              unsigned char previous) {
+    unsigned int old_ink = previous & 7u;
+    unsigned int old_paper = (previous >> 3) & 7u;
+    unsigned int new_ink = ink == 8 ? old_ink :
+                           ink == 9 ? (unsigned int)print_contrast_color(paper) :
+                           (unsigned int)ink & 7u;
+    unsigned int new_paper = paper == 8 ? old_paper :
+                             paper == 9 ? (unsigned int)print_contrast_color(ink) :
+                             (unsigned int)paper & 7u;
+    if (inverse) {
+        unsigned int temporary = new_ink;
+        new_ink = new_paper;
+        new_paper = temporary;
+    }
+    return (unsigned char)(new_ink | (new_paper << 3) |
+                           ((bright != 0) << 6) | ((flash != 0) << 7));
+}
 
 static void reset_basic_screen(void) {
+    unsigned char attribute = basic_spectrum_attribute(
+        graphics_ink, graphics_paper, graphics_bright, graphics_inverse,
+        graphics_flash, 0);
     for (unsigned int row = 0; row < BASIC_SCREEN_ROWS; ++row)
-        for (unsigned int column = 0; column < BASIC_SCREEN_COLUMNS; ++column)
+        for (unsigned int column = 0; column < BASIC_SCREEN_COLUMNS; ++column) {
             basic_screen[row][column] = ' ';
+            basic_attributes[row][column] = attribute;
+        }
 }
 
 static int print_clear_screen(void) {
@@ -433,6 +461,7 @@ static const char *command_argument(const char *line, const char *command);
 static int parse_expression_prefix(const char **text, long long *result);
 static int evaluate_expression(const char *text, long long *result);
 static int parse_string_prefix(const char **text, char *result, unsigned int capacity);
+static int evaluate_string(const char *text, char *result, unsigned int capacity);
 static int parse_string_array_reference(const char **text, unsigned int variable,
                                        unsigned int *offset, unsigned int *length);
 static unsigned int format_integer(char *output, long long value);
@@ -752,6 +781,19 @@ static int parse_string_primary(const char **text, char *result, unsigned int ca
         }
         if (*cursor != '"') return BASIC_SYNTAX_ERROR;
         ++cursor;
+    } else if (cursor[0] == 'V' && cursor[1] == 'A' && cursor[2] == 'L' &&
+               cursor[3] == '$' && cursor[4] == '(') {
+        /* VAL$ evaluates a string expression stored in another string, e.g.
+         * A$ = CHR$(34) + "HELLO" + CHR$(34): PRINT VAL$(A$). */
+        cursor += 5;
+        char expression[BASIC_STRING_LENGTH];
+        int error = parse_string_prefix(&cursor, expression, sizeof(expression));
+        if (error != BASIC_OK) return error;
+        while (*cursor == ' ') ++cursor;
+        if (*cursor++ != ')') return BASIC_SYNTAX_ERROR;
+        error = evaluate_string(expression, result, capacity);
+        if (error != BASIC_OK) return error;
+        length = string_length(result);
     } else if (*cursor >= 'A' && *cursor <= 'Z' &&
                !(cursor[0] == 'C' && cursor[1] == 'H' && cursor[2] == 'R' &&
                  cursor[3] == '$' && cursor[4] == '(') &&
@@ -759,6 +801,8 @@ static int parse_string_primary(const char **text, char *result, unsigned int ca
                  cursor[3] == '$' && cursor[4] == '(') &&
                !(cursor[0] == 'I' && cursor[1] == 'N' && cursor[2] == 'K' &&
                  cursor[3] == 'E' && cursor[4] == 'Y' && cursor[5] == '$') &&
+               !(cursor[0] == 'V' && cursor[1] == 'A' && cursor[2] == 'L' &&
+                 cursor[3] == '$' && cursor[4] == '(') &&
                !(cursor[0] == 'S' && cursor[1] == 'C' && cursor[2] == 'R' &&
                  cursor[3] == 'E' && cursor[4] == 'E' && cursor[5] == 'N' &&
                  cursor[6] == '$' && cursor[7] == '(')) {
@@ -808,7 +852,9 @@ static int parse_string_primary(const char **text, char *result, unsigned int ca
                cursor[3] == 'E' && cursor[4] == 'Y' && cursor[5] == '$') {
         cursor += 6;
         int key = zx_inkey();
-        if (key >= 32 && key <= 126) {
+        /* Spectrum INKEY$ returns the character code, including common
+         * control keys represented by the PS/2 layer as ASCII controls. */
+        if ((key >= 32 && key <= 126) || key == '\n' || key == '\t' || key == '\b') {
             if (capacity < 2) return BASIC_SYNTAX_ERROR;
             result[length++] = (char)key;
         }
@@ -1018,6 +1064,7 @@ static void assign_fixed_string(char *target, unsigned int capacity,
 static long long parse_sum(expression_parser *parser);
 static long long parse_or(expression_parser *parser);
 static long long parse_power(expression_parser *parser);
+static long long parse_unary(expression_parser *parser);
 
 static long long parse_defined_function(expression_parser *parser) {
     parser->cursor += 2;
@@ -1100,12 +1147,121 @@ static long long parse_primary(expression_parser *parser) {
         else ++parser->cursor;
         return value;
     }
+    if (parser->cursor[0] == 'B' && parser->cursor[1] == 'I' &&
+        parser->cursor[2] == 'N' &&
+        (parser->cursor[3] == ' ' || parser->cursor[3] == '\0' ||
+         parser->cursor[3] == '0' || parser->cursor[3] == '1')) {
+        parser->cursor += 3;
+        skip_spaces(parser);
+        if (*parser->cursor != '0' && *parser->cursor != '1') {
+            parser->error = BASIC_INVALID_NUMBER;
+            return 0;
+        }
+        unsigned int value = 0;
+        do {
+            unsigned int bit = (unsigned int)(*parser->cursor++ - '0');
+            if (value > 65535u / 2u || (value == 65535u / 2u && bit > 1u)) {
+                parser->error = BASIC_INVALID_NUMBER;
+                return 0;
+            }
+            value = value * 2u + bit;
+        } while (*parser->cursor == '0' || *parser->cursor == '1');
+        if ((*parser->cursor >= '0' && *parser->cursor <= '9') ||
+            (*parser->cursor >= 'A' && *parser->cursor <= 'Z') ||
+            *parser->cursor == '$') {
+            parser->error = BASIC_INVALID_NUMBER;
+            return 0;
+        }
+        return (long long)value * BASIC_FIXED_ONE;
+    }
     if (parser->cursor[0] == 'P' && parser->cursor[1] == 'I' &&
         !((parser->cursor[2] >= 'A' && parser->cursor[2] <= 'Z') ||
           (parser->cursor[2] >= '0' && parser->cursor[2] <= '9') ||
           parser->cursor[2] == '$')) {
         parser->cursor += 2;
         return BASIC_PI;
+    }
+    if (parser->cursor[0] == 'P' && parser->cursor[1] == 'E' &&
+        parser->cursor[2] == 'E' && parser->cursor[3] == 'K' &&
+        !((parser->cursor[4] >= 'A' && parser->cursor[4] <= 'Z') ||
+          (parser->cursor[4] >= '0' && parser->cursor[4] <= '9') ||
+          parser->cursor[4] == '$')) {
+        parser->cursor += 4;
+        skip_spaces(parser);
+        long long address = parse_unary(parser);
+        if (parser->error) return 0;
+        address = fixed_round(address);
+        if (address >= BASIC_UDG_BASE &&
+            address < BASIC_UDG_BASE + BASIC_UDG_BYTES)
+            return (long long)basic_udg[address - BASIC_UDG_BASE] * BASIC_FIXED_ONE;
+        /* The kernel stores the bitmap in the same interleaved byte layout
+         * as a Spectrum display file. Read it without changing video mode. */
+        if (address >= 16384 && address < 16384 + 6144) {
+            int byte = zx_gfx_read_byte((unsigned int)address);
+            if (byte < 0) {
+                parser->error = BASIC_ILLEGAL_ARGUMENT;
+                return 0;
+            }
+            return (long long)byte * BASIC_FIXED_ONE;
+        }
+        /* Spectrum's 768-byte attribute area has a direct row/column
+         * equivalent in the tracked text screen. */
+        if (address >= 22528 && address < 22528 + BASIC_SCREEN_ROWS * BASIC_SCREEN_COLUMNS) {
+            unsigned int cell = (unsigned int)(address - 22528);
+            return (long long)basic_attributes[cell / BASIC_SCREEN_COLUMNS]
+                                                [cell % BASIC_SCREEN_COLUMNS] *
+                   BASIC_FIXED_ONE;
+        }
+        /* Model the Spectrum's 24-bit FRAMES counter at 50 Hz. The kernel
+         * clock runs at 100 Hz, so divide ticks before exposing its bytes. */
+        if (address >= 23672 && address <= 23674) {
+            unsigned long frames = zx_ticks() / 2;
+            unsigned int shift = (unsigned int)(address - 23672) * 8;
+            return (long long)((frames >> shift) & 0xffu) * BASIC_FIXED_ONE;
+        }
+        /* ATTR_P is the persistent attribute used by Spectrum PRINT. */
+        if (address == 23693) {
+            unsigned char attribute = basic_spectrum_attribute(
+                graphics_ink, graphics_paper, graphics_bright,
+                graphics_inverse, graphics_flash, 0);
+            return (long long)attribute * BASIC_FIXED_ONE;
+        }
+        parser->error = BASIC_ILLEGAL_ARGUMENT;
+        return 0;
+    }
+    if (parser->cursor[0] == 'A' && parser->cursor[1] == 'T' &&
+        parser->cursor[2] == 'T' && parser->cursor[3] == 'R' &&
+        !((parser->cursor[4] >= 'A' && parser->cursor[4] <= 'Z') ||
+          (parser->cursor[4] >= '0' && parser->cursor[4] <= '9') ||
+          parser->cursor[4] == '$')) {
+        parser->cursor += 4;
+        skip_spaces(parser);
+        if (*parser->cursor++ != '(') {
+            parser->error = BASIC_SYNTAX_ERROR;
+            return 0;
+        }
+        long long row = parse_or(parser);
+        skip_spaces(parser);
+        if (parser->error) return 0;
+        if (*parser->cursor++ != ',') {
+            parser->error = BASIC_SYNTAX_ERROR;
+            return 0;
+        }
+        long long column = parse_or(parser);
+        skip_spaces(parser);
+        if (parser->error) return 0;
+        if (*parser->cursor++ != ')') {
+            parser->error = BASIC_SYNTAX_ERROR;
+            return 0;
+        }
+        row = fixed_round(row);
+        column = fixed_round(column);
+        if (row < 0 || row >= BASIC_SCREEN_ROWS || column < 0 ||
+            column >= BASIC_SCREEN_COLUMNS) {
+            parser->error = BASIC_ILLEGAL_ARGUMENT;
+            return 0;
+        }
+        return (long long)basic_attributes[row][column] * BASIC_FIXED_ONE;
     }
     if (parser->cursor[0] == 'P' && parser->cursor[1] == 'O' &&
         parser->cursor[2] == 'I' && parser->cursor[3] == 'N' &&
@@ -1625,18 +1781,63 @@ static int evaluate_expression(const char *text, long long *result) {
 }
 
 static int parse_line_target(const char *text, unsigned int *target) {
-    while (*text == ' ') ++text;
-    if (*text < '0' || *text > '9') return BASIC_SYNTAX_ERROR;
-    unsigned int value = 0;
-    do {
-        unsigned int digit = (unsigned int)(*text - '0');
-        if (value > (9999 - digit) / 10) return BASIC_SYNTAX_ERROR;
-        value = value * 10 + digit;
-        ++text;
-    } while (*text >= '0' && *text <= '9');
-    while (*text == ' ') ++text;
-    if (*text != '\0' || value == 0) return BASIC_SYNTAX_ERROR;
-    *target = value;
+    long long value;
+    int error = evaluate_expression(text, &value);
+    if (error != BASIC_OK) return error;
+    value = fixed_round(value);
+    if (value <= 0 || value > 9999) return BASIC_SYNTAX_ERROR;
+    *target = (unsigned int)value;
+    return BASIC_OK;
+}
+
+static int consume_word(const char **text, const char *word);
+
+static int parse_on_branch(const char *argument, int *jump,
+                           unsigned int *target) {
+    long long selector_value;
+    int error = parse_expression_prefix(&argument, &selector_value);
+    if (error != BASIC_OK) return error;
+    long long selector = fixed_round(selector_value);
+    while (*argument == ' ') ++argument;
+
+    int gosub = 0;
+    if (consume_word(&argument, "GOTO")) {
+        /* GOTO is the compact spelling. */
+    } else if (consume_word(&argument, "GOSUB")) {
+        gosub = 1;
+    } else if (consume_word(&argument, "GO")) {
+        if (consume_word(&argument, "TO")) {
+            /* GO TO */
+        } else if (consume_word(&argument, "SUB")) {
+            gosub = 1;
+        } else {
+            return BASIC_SYNTAX_ERROR;
+        }
+    } else {
+        return BASIC_SYNTAX_ERROR;
+    }
+
+    unsigned int selected_target = 0;
+    unsigned int choice = 1;
+    for (;;) {
+        long long branch_value;
+        error = parse_expression_prefix(&argument, &branch_value);
+        if (error != BASIC_OK) return error;
+        long long rounded = fixed_round(branch_value);
+        if (rounded <= 0 || rounded > 9999) return BASIC_SYNTAX_ERROR;
+        if (selector == (long long)choice)
+            selected_target = (unsigned int)rounded;
+        ++choice;
+        while (*argument == ' ') ++argument;
+        if (*argument != ',') break;
+        ++argument;
+        if (*argument == '\0') return BASIC_SYNTAX_ERROR;
+    }
+    if (*argument != '\0') return BASIC_SYNTAX_ERROR;
+    if (selected_target != 0) {
+        *target = selected_target;
+        *jump = gosub ? 3 : 1;
+    }
     return BASIC_OK;
 }
 
@@ -1711,7 +1912,15 @@ static int execute_if(const char *argument, int *taken, unsigned int *target) {
     int error = evaluate_expression(condition, &condition_value);
     if (error != BASIC_OK) return error;
     if (*target_text != '\0') {
-        error = parse_line_target(target_text, target);
+        const char *line_target = target_text;
+        const char *go = command_argument(target_text, "GOTO");
+        if (go != 0) {
+            line_target = go;
+        } else {
+            go = command_argument(target_text, "GO");
+            if (go != 0 && consume_word(&go, "TO")) line_target = go;
+        }
+        error = parse_line_target(line_target, target);
         if (error != BASIC_OK) return error;
     } else {
         *target = 0;
@@ -1721,6 +1930,9 @@ static int execute_if(const char *argument, int *taken, unsigned int *target) {
 }
 
 static int looks_like_expression(const char *text) {
+    if (text[0] == 'B' && text[1] == 'I' && text[2] == 'N' &&
+        (text[3] == ' ' || text[3] == '\0' || text[3] == '0' || text[3] == '1'))
+        return 1;
     if ((text[0] == 'L' && text[1] == 'E' && text[2] == 'N' && text[3] == '(') ||
         (text[0] == 'C' && text[1] == 'O' && text[2] == 'D' && text[3] == 'E' && text[4] == '(') ||
         (text[0] == 'V' && text[1] == 'A' && text[2] == 'L' && text[3] == '(')) return 1;
@@ -2006,6 +2218,7 @@ typedef struct {
 static int print_ensure_screen(void) {
     if (graphics_enabled || print_screen_ready) return BASIC_OK;
     if (zx_console_clear() < 0) return BASIC_GRAPHICS_RANGE;
+    reset_basic_screen();
     print_rows = (unsigned int)zx_console_rows();
     if (print_rows == 0 || print_rows > 24) print_rows = 24;
     print_screen_ready = console_positioned_output = 1;
@@ -2020,10 +2233,17 @@ static int print_scroll(void) {
         if (error != BASIC_OK || zx_console_scroll() < 0) return BASIC_GRAPHICS_RANGE;
     }
     for (unsigned int row = 1; row < BASIC_SCREEN_ROWS; ++row)
-        for (unsigned int column = 0; column < BASIC_SCREEN_COLUMNS; ++column)
+        for (unsigned int column = 0; column < BASIC_SCREEN_COLUMNS; ++column) {
             basic_screen[row - 1][column] = basic_screen[row][column];
-    for (unsigned int column = 0; column < BASIC_SCREEN_COLUMNS; ++column)
+            basic_attributes[row - 1][column] = basic_attributes[row][column];
+        }
+    unsigned char attribute = basic_spectrum_attribute(
+        graphics_ink, graphics_paper, graphics_bright, graphics_inverse,
+        graphics_flash, 0);
+    for (unsigned int column = 0; column < BASIC_SCREEN_COLUMNS; ++column) {
         basic_screen[BASIC_SCREEN_ROWS - 1][column] = ' ';
+        basic_attributes[BASIC_SCREEN_ROWS - 1][column] = attribute;
+    }
     print_row = print_rows - 1;
     return BASIC_OK;
 }
@@ -2057,6 +2277,10 @@ static int print_character(unsigned char character, const basic_print_style *sty
     }
     if (print_row < BASIC_SCREEN_ROWS && print_column < BASIC_SCREEN_COLUMNS)
         basic_screen[print_row][print_column] = character;
+    if (print_row < BASIC_SCREEN_ROWS && print_column < BASIC_SCREEN_COLUMNS)
+        basic_attributes[print_row][print_column] = basic_spectrum_attribute(
+            style->ink, style->paper, style->bright, style->inverse, style->flash,
+            basic_attributes[print_row][print_column]);
     if (++print_column >= 32) return print_newline();
     return BASIC_OK;
 }
@@ -2661,6 +2885,8 @@ static int execute_statement(const char *text, int *jump, unsigned int *target) 
         } else basic_random_seed((unsigned long long)seed);
         return BASIC_OK;
     }
+    argument = command_argument(text, "ON");
+    if (argument != 0) return parse_on_branch(argument, jump, target);
     if (command_argument(text, "DATA") != 0) return BASIC_OK;
     if (equal_text(text, "COPY")) return BASIC_OK;
     argument = command_argument(text, "GOTO");
@@ -2797,6 +3023,186 @@ static int parse_basic_filename(const char *argument, char path[64]) {
     return 1;
 }
 
+static const char *spectrum_token(unsigned char token) {
+    static const char *const tokens[91] = {
+        [0x00] = "RND", [0x01] = "INKEY$", [0x02] = "PI",
+        [0x03] = "FN", [0x04] = "POINT", [0x05] = "SCREEN$",
+        [0x06] = "ATTR", [0x07] = "AT", [0x08] = "TAB",
+        [0x09] = "VAL$", [0x0a] = "CODE", [0x0b] = "VAL",
+        [0x0c] = "LEN", [0x0d] = "SIN", [0x0e] = "COS",
+        [0x0f] = "TAN", [0x10] = "ASN", [0x11] = "ACS",
+        [0x12] = "ATN", [0x13] = "LN", [0x14] = "EXP",
+        [0x15] = "INT", [0x16] = "SQR", [0x17] = "SGN",
+        [0x18] = "ABS", [0x19] = "PEEK", [0x1a] = "IN",
+        [0x1b] = "USR", [0x1c] = "STR$", [0x1d] = "CHR$",
+        [0x1e] = "NOT", [0x1f] = "BIN", [0x20] = "OR",
+        [0x21] = "AND", [0x22] = "<=", [0x23] = ">=",
+        [0x24] = "<>", [0x25] = "LINE", [0x26] = "THEN",
+        [0x27] = "TO", [0x28] = "STEP", [0x29] = "DEF FN",
+        [0x2a] = "CAT", [0x2b] = "FORMAT", [0x2c] = "MOVE",
+        [0x2d] = "ERASE", [0x2e] = "OPEN #", [0x2f] = "CLOSE #",
+        [0x30] = "MERGE", [0x31] = "VERIFY", [0x32] = "BEEP",
+        [0x33] = "CIRCLE", [0x34] = "INK", [0x35] = "PAPER",
+        [0x36] = "FLASH", [0x37] = "BRIGHT", [0x38] = "INVERSE",
+        [0x39] = "OVER", [0x3a] = "OUT", [0x3b] = "LPRINT",
+        [0x3c] = "LLIST", [0x3d] = "STOP", [0x3e] = "READ",
+        [0x3f] = "DATA", [0x40] = "RESTORE", [0x41] = "NEW",
+        [0x42] = "BORDER", [0x43] = "CONTINUE", [0x44] = "DIM",
+        [0x45] = "REM", [0x46] = "FOR", [0x47] = "GO TO",
+        [0x48] = "GO SUB", [0x49] = "INPUT", [0x4a] = "LOAD",
+        [0x4b] = "LIST", [0x4c] = "LET", [0x4d] = "PAUSE",
+        [0x4e] = "NEXT", [0x4f] = "POKE", [0x50] = "PRINT",
+        [0x51] = "PLOT", [0x52] = "RUN", [0x53] = "SAVE",
+        [0x54] = "RANDOMIZE", [0x55] = "IF", [0x56] = "CLS",
+        [0x57] = "DRAW", [0x58] = "CLEAR", [0x59] = "RETURN",
+        [0x5a] = "COPY"
+    };
+    return token >= 0xa5 ? tokens[token - 0xa5] : 0;
+}
+
+static int decode_spectrum_line(const unsigned char *source, unsigned int source_length,
+                                char destination[BASIC_LINE_TEXT]) {
+    unsigned int output = 0;
+    int quoted = 0, remark = 0, data_literal = 0;
+    for (unsigned int i = 0; i < source_length; ++i) {
+        unsigned char ch = source[i];
+        if (ch == 0x0d) return i + 1 == source_length ? (int)output : -1;
+        /* Spectrum stores UDG A-U as 0x90-0xa4. The ZX Fusion text
+         * renderer addresses the same glyphs as 0x80-0x94. */
+        if (ch >= 0x90 && ch <= 0xa4) ch = (unsigned char)(ch - 0x10);
+        /* Reserve the following 16 renderer codes for Spectrum's 2x2
+         * block-graphics characters; these do not overlap ZX Fusion UDGs. */
+        else if (ch >= 0x80 && ch <= 0x8f) ch = (unsigned char)(0x95 + ch - 0x80);
+        if (!quoted && !remark && ch == 0x0e) {
+            if (source_length - i < 6) return -1;
+            i += 5; /* The preceding decimal spelling is executable text. */
+            continue;
+        }
+        if (data_literal && ch == ':') data_literal = 0;
+        const char *token = (!quoted && !remark && !data_literal)
+            ? spectrum_token(ch) : 0;
+        if (token) {
+            unsigned int length = string_length(token);
+            /* Spectrum tokenized lines do not require a space before THEN;
+             * e.g. IF INKEY$=""THEN GO TO 100. Keep a lexical boundary in
+             * the decoded text so the statement parser can find that token. */
+            unsigned int separator = ch == 0xcb && output != 0 &&
+                                     destination[output - 1] != ' ';
+            if (output + separator + length + 1 >= BASIC_LINE_TEXT) return -1;
+            if (separator) destination[output++] = ' ';
+            for (unsigned int j = 0; j < length; ++j)
+                destination[output++] = token[j];
+            destination[output++] = ' ';
+            if (ch == 0xea) remark = 1;
+            if (ch == 0xe4) data_literal = 1;
+            while (i + 1 < source_length && source[i + 1] == ' ') ++i;
+            continue;
+        }
+        if (ch == 0 || output + 1 >= BASIC_LINE_TEXT) return -1;
+        /* Spectrum BASIC is case-insensitive, while tokenized listings may
+         * contain lowercase ASCII identifiers (for example LET j=...).
+         * Normalize program text like interactive command input, preserving
+         * quoted text, DATA payloads, and REM comments exactly. */
+        if (!quoted && !remark && !data_literal && ch >= 'a' && ch <= 'z')
+            ch = (unsigned char)(ch - 'a' + 'A');
+        destination[output++] = (char)ch;
+        if (ch == '"') quoted = !quoted;
+    }
+    return -1; /* A tokenized line must include Spectrum's ENTER byte. */
+}
+
+static int stage_program_line(unsigned int number, const char *body,
+                              unsigned int *staged_count) {
+    unsigned int position = 0;
+    while (position < *staged_count && load_staging[position].number < number)
+        ++position;
+    int exists = position < *staged_count && load_staging[position].number == number;
+    if (!exists) {
+        if (*staged_count == BASIC_MAX_LINES) return BASIC_PROGRAM_FULL;
+        for (unsigned int i = *staged_count; i > position; --i)
+            load_staging[i] = load_staging[i - 1];
+        ++*staged_count;
+    }
+    load_staging[position].number = number;
+    unsigned int body_length = string_length(body);
+    if (body_length == 0 || body_length >= BASIC_LINE_TEXT)
+        return BASIC_BAD_FILE_FORMAT;
+    for (unsigned int i = 0; i <= body_length; ++i)
+        load_staging[position].text[i] = body[i];
+    return BASIC_OK;
+}
+
+static int load_tokenized_program(const unsigned char *data, unsigned int size,
+                                 unsigned int *staged_count) {
+    unsigned int offset = 0;
+    while (offset < size) {
+        if (size - offset == 1 && data[offset] == 0x80 && *staged_count != 0)
+            return BASIC_OK; /* Spectrum's end-of-program marker in TAP blocks. */
+        if (size - offset >= 2 && data[offset] == 0 && data[offset + 1] == 0) {
+            offset += 2;
+            while (offset < size && data[offset] == 0) ++offset;
+            return offset == size && *staged_count != 0 ? BASIC_OK : BASIC_BAD_FILE_FORMAT;
+        }
+        if (size - offset < 4) return BASIC_BAD_FILE_FORMAT;
+        unsigned int number = ((unsigned int)data[offset] << 8) | data[offset + 1];
+        unsigned int length = data[offset + 2] | ((unsigned int)data[offset + 3] << 8);
+        offset += 4;
+        if (number == 0 || number > 9999 || length == 0 || length > size - offset)
+            return BASIC_BAD_FILE_FORMAT;
+        char decoded[BASIC_LINE_TEXT];
+        int decoded_length = decode_spectrum_line(data + offset, length, decoded);
+        if (decoded_length <= 0) return BASIC_BAD_FILE_FORMAT;
+        decoded[decoded_length] = '\0';
+        int error = stage_program_line(number, decoded, staged_count);
+        if (error != BASIC_OK) return error;
+        offset += length;
+    }
+    return *staged_count != 0 ? BASIC_OK : BASIC_BAD_FILE_FORMAT;
+}
+
+static unsigned short read_le_word(const unsigned char *data) {
+    return (unsigned short)(data[0] | ((unsigned int)data[1] << 8));
+}
+
+static int spectrum_tap_checksum_valid(const unsigned char *block,
+                                       unsigned int block_length) {
+    unsigned char checksum = 0;
+    for (unsigned int i = 0; i < block_length; ++i) checksum ^= block[i];
+    return checksum == 0;
+}
+
+static int load_tap_program(unsigned int size, unsigned int *staged_count) {
+    unsigned int offset = 0;
+    unsigned int data_length = 0, program_length = 0;
+    int pending_program_header = 0;
+    while (offset < size) {
+        if (size - offset < 2) return BASIC_BAD_FILE_FORMAT;
+        unsigned int block_length = read_le_word(
+            (const unsigned char *)basic_file_buffer + offset);
+        offset += 2;
+        if (block_length < 2 || block_length > size - offset)
+            return BASIC_BAD_FILE_FORMAT;
+        const unsigned char *block = (const unsigned char *)basic_file_buffer + offset;
+        if (block[0] == 0 && block_length == 19 &&
+            spectrum_tap_checksum_valid(block, block_length) && block[1] == 0) {
+            data_length = read_le_word(block + 12);
+            program_length = read_le_word(block + 16);
+            pending_program_header = program_length != 0 &&
+                                     program_length <= data_length;
+        } else if (block[0] == 0xff && pending_program_header) {
+            pending_program_header = 0;
+            if (!spectrum_tap_checksum_valid(block, block_length) ||
+                block_length - 2 != data_length || program_length > data_length)
+                return BASIC_BAD_FILE_FORMAT;
+            return load_tokenized_program(block + 1, program_length, staged_count);
+        } else {
+            pending_program_header = 0;
+        }
+        offset += block_length;
+    }
+    return BASIC_BAD_FILE_FORMAT;
+}
+
 static int load_program(const char *argument) {
     char path[64];
     if (!parse_basic_filename(argument, path)) return BASIC_INVALID_FILENAME;
@@ -2805,6 +3211,31 @@ static int load_program(const char *argument) {
 
     unsigned int staged_count = 0;
     unsigned int offset = 0;
+    int has_utf8_bom = size >= 3 && (unsigned char)basic_file_buffer[0] == 0xef &&
+                       (unsigned char)basic_file_buffer[1] == 0xbb &&
+                       (unsigned char)basic_file_buffer[2] == 0xbf;
+    unsigned int first_content = has_utf8_bom ? 3u : 0u;
+    while (first_content < (unsigned int)size &&
+           (basic_file_buffer[first_content] == ' ' ||
+            basic_file_buffer[first_content] == '\t' ||
+            basic_file_buffer[first_content] == '\r' ||
+            basic_file_buffer[first_content] == '\n'))
+        ++first_content;
+    const unsigned char *file_bytes = (const unsigned char *)basic_file_buffer;
+    int looks_like_tap = size >= 21 && read_le_word(file_bytes) == 19 &&
+                         file_bytes[2] == 0 && file_bytes[3] == 0;
+    if (looks_like_tap) {
+        int error = load_tap_program((unsigned int)size, &staged_count);
+        if (error != BASIC_OK) return error;
+        goto loaded_program;
+    }
+    if (first_content < (unsigned int)size &&
+        (unsigned char)basic_file_buffer[first_content] < '0') {
+        int error = load_tokenized_program(file_bytes, (unsigned int)size,
+                                           &staged_count);
+        if (error != BASIC_OK) return error;
+        goto loaded_program;
+    }
     /* Accept UTF-8 text files exported by common editors (with or without BOM). */
     if (size >= 3 && (unsigned char)basic_file_buffer[0] == 0xef &&
         (unsigned char)basic_file_buffer[1] == 0xbb &&
@@ -2828,22 +3259,11 @@ static int load_program(const char *argument) {
         const char *body;
         if (parse_numbered_line(line, &number, &body) != 1 || *body == '\0')
             return BASIC_BAD_FILE_FORMAT;
-        unsigned int position = 0;
-        while (position < staged_count && load_staging[position].number < number) ++position;
-        int exists = position < staged_count && load_staging[position].number == number;
-        if (!exists) {
-            if (staged_count == BASIC_MAX_LINES) return BASIC_PROGRAM_FULL;
-            for (unsigned int i = staged_count; i > position; --i)
-                load_staging[i] = load_staging[i - 1];
-            ++staged_count;
-        }
-        load_staging[position].number = number;
-        unsigned int body_length = string_length(body);
-        if (body_length >= BASIC_LINE_TEXT) return BASIC_BAD_FILE_FORMAT;
-        for (unsigned int i = 0; i <= body_length; ++i)
-            load_staging[position].text[i] = body[i];
+        int error = stage_program_line(number, body, &staged_count);
+        if (error != BASIC_OK) return error;
     }
     if (staged_count == 0) return BASIC_BAD_FILE_FORMAT;
+loaded_program:
     program_count = staged_count;
     for (unsigned int i = 0; i < staged_count; ++i) program[i] = load_staging[i];
     continuation_valid = 0;
@@ -3043,6 +3463,29 @@ static int find_line(unsigned int number) {
     return (int)i;
 }
 
+static int starts_basic_statement(const char *text) {
+    static const char *const commands[] = {
+        "DEF", "LET", "DIM", "PRINT", "LPRINT", "INPUT", "READ",
+        "RESTORE", "PAUSE", "BEEP", "POKE", "LOAD", "SAVE", "VERIFY",
+        "ERASE", "RANDOMIZE", "DATA", "GOTO", "GOSUB", "GO", "IF", "ON",
+        "INK", "PAPER", "BRIGHT", "INVERSE", "BORDER", "OVER", "FLASH",
+        "PLOT", "CIRCLE", "DRAW", "FOR", "NEXT"
+    };
+    for (unsigned int i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i)
+        if (command_argument(text, commands[i]) != 0) return 1;
+    return equal_text(text, "CLS") || equal_text(text, "RETURN") ||
+           equal_text(text, "STOP") || equal_text(text, "END") ||
+           equal_text(text, "RUN") || equal_text(text, "COPY");
+}
+
+static int if_body_targets_line(const char *text) {
+    const char *argument = command_argument(text, "GOTO");
+    if (argument != 0) return 1;
+    argument = command_argument(text, "GO");
+    if (argument != 0 && consume_word(&argument, "TO")) return 1;
+    return !starts_basic_statement(text) && looks_like_expression(text);
+}
+
 static int append_execution_sequence(unsigned int line_number, const char *text,
                                      unsigned int depth);
 
@@ -3063,9 +3506,7 @@ static int append_execution_statement(unsigned int line_number, const char *text
             const char *condition_end, *then_body;
             if (find_then(argument, &condition_end, &then_body)) {
                 (void)condition_end;
-                int is_line_target = *then_body >= '0' && *then_body <= '9';
-                for (const char *p = then_body; is_line_target && *p; ++p)
-                    if (*p < '0' || *p > '9') is_line_target = 0;
+                int is_line_target = if_body_targets_line(then_body);
                 if (*then_body != '\0' && !is_line_target) {
                     unsigned int prefix_length = (unsigned int)(then_body - statement);
                     while (prefix_length && statement[prefix_length - 1] == ' ')
@@ -3276,6 +3717,9 @@ static void execute_program(void) {
     unsigned int return_depth = continuation_return_depth;
     for (unsigned int i = 0; i < loop_depth; ++i) loops[i] = continuation_loops[i];
     for (unsigned int i = 0; i < return_depth; ++i) returns[i] = continuation_returns[i];
+    unsigned int return_loop_depths[16];
+    for (unsigned int i = 0; i < return_depth; ++i)
+        return_loop_depths[i] = continuation_return_loop_depths[i];
     continuation_valid = 0;
     while (pc < execution_count) {
         if (zx_check_break()) {
@@ -3287,6 +3731,8 @@ static void execute_program(void) {
                 continuation_loops[i] = loops[i];
             for (unsigned int i = 0; i < return_depth; ++i)
                 continuation_returns[i] = returns[i];
+            for (unsigned int i = 0; i < return_depth; ++i)
+                continuation_return_loop_depths[i] = return_loop_depths[i];
             continuation_valid = 1;
             report_error(BASIC_BREAK, (int)execution[pc].number);
             return;
@@ -3388,6 +3834,7 @@ static void execute_program(void) {
                 return;
             }
             returns[return_depth++] = pc + 1;
+            return_loop_depths[return_depth - 1] = loop_depth;
             pc = (unsigned int)destination;
             continue;
         }
@@ -3396,7 +3843,11 @@ static void execute_program(void) {
                 report_error(BASIC_RETURN_WITHOUT_GOSUB, (int)execution[pc].number);
                 return;
             }
-            pc = returns[--return_depth];
+            --return_depth;
+            pc = returns[return_depth];
+            /* FOR loops opened by a subroutine must not leak into its caller;
+             * loops already active at the GOSUB site remain intact. */
+            loop_depth = return_loop_depths[return_depth];
             continue;
         }
         if (equal_text(execution[pc].text, "STOP")) {
@@ -3408,11 +3859,34 @@ static void execute_program(void) {
                 continuation_loops[i] = loops[i];
             for (unsigned int i = 0; i < return_depth; ++i)
                 continuation_returns[i] = returns[i];
+            for (unsigned int i = 0; i < return_depth; ++i)
+                continuation_return_loop_depths[i] = return_loop_depths[i];
             continuation_valid = 1;
             report_stop(execution[pc].number);
             return;
         }
-        if (equal_text(execution[pc].text, "RUN")) {
+        const char *run_argument = command_argument(execution[pc].text, "RUN");
+        if (run_argument != 0) {
+            unsigned int first_line = 0;
+            if (*run_argument != '\0') {
+                long long target_value;
+                int target_error = evaluate_expression(run_argument, &target_value);
+                if (target_error == BASIC_OK) {
+                    target_value = fixed_round(target_value);
+                    if (target_value < 0 || target_value > 9999)
+                        target_error = BASIC_ILLEGAL_ARGUMENT;
+                    else first_line = (unsigned int)target_value;
+                }
+                if (target_error != BASIC_OK) {
+                    report_error(target_error, (int)execution[pc].number);
+                    return;
+                }
+            }
+            int restart_pc = first_line == 0 ? 0 : find_execution_line(first_line);
+            if (restart_pc < 0 || (unsigned int)restart_pc >= execution_count) {
+                report_error(BASIC_NO_SUCH_LINE, (int)execution[pc].number);
+                return;
+            }
             for (unsigned int i = 0; i < BASIC_VARIABLES; ++i) {
                 variable_set[i] = string_variable_set[i] = 0;
                 string_array_set[i] = numeric_array_set[i] = 0;
@@ -3426,7 +3900,7 @@ static void execute_program(void) {
                 report_error(clear_error, (int)execution[pc].number);
                 return;
             }
-            pc = 0;
+            pc = (unsigned int)restart_pc;
             continue;
         }
         if (equal_text(execution[pc].text, "END")) return;
@@ -3440,6 +3914,22 @@ static void execute_program(void) {
         if (jump == 2) {
             unsigned int source_line = execution[pc].number;
             do { ++pc; } while (pc < execution_count && execution[pc].number == source_line);
+            continue;
+        }
+        if (jump == 3) {
+            int destination = find_execution_line(target);
+            if ((unsigned int)destination >= execution_count) {
+                report_error(BASIC_NO_SUCH_LINE, (int)execution[pc].number);
+                return;
+            }
+            if (return_depth == sizeof(returns) / sizeof(returns[0])) {
+                report_error(BASIC_GOSUB_STACK_FULL, (int)execution[pc].number);
+                return;
+            }
+            returns[return_depth] = pc + 1;
+            return_loop_depths[return_depth] = loop_depth;
+            ++return_depth;
+            pc = (unsigned int)destination;
             continue;
         }
         if (jump) {

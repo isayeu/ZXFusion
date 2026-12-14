@@ -440,6 +440,13 @@ zx_gfx_point:
     int $0x80
     ret
 
+.global zx_gfx_read_byte
+.type zx_gfx_read_byte, @function
+zx_gfx_read_byte:
+    movq $ZX_SYS_GFX_READ_BYTE, %rax
+    int $0x80
+    ret
+
 .global zx_gfx_colors
 .type zx_gfx_colors, @function
 zx_gfx_colors:

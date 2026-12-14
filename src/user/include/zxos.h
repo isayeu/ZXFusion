@@ -132,6 +132,8 @@ int zx_gfx_clear(void);
 int zx_gfx_scroll(void);
 int zx_gfx_plot(int x, int y);
 int zx_gfx_point(int x, int y);
+/* Read a byte from the virtual Spectrum bitmap/attribute/UDG memory regions. */
+int zx_gfx_read_byte(unsigned int address);
 int zx_gfx_colors(int ink, int paper);
 int zx_gfx_border(int color);
 /* Draw ASCII or UDG text at 32x24 Spectrum character coordinates. flags bit 0 is OVER and bit 1 is FLASH. */

@@ -915,13 +915,49 @@ static void draw_text(volatile zx_u32 *pixels, zx_u32 stride,
 
 static const zx_u32 zx_palette[16];
 
+static int zx_is_udg(unsigned char character) {
+    return character >= 0x80 && character < 0x80 + 21;
+}
+
+static int zx_is_mosaic(unsigned char character) {
+    return character >= 0x95 && character <= 0xa4;
+}
+
+/* Spectrum block-graphics codes use bit 1 for top-left, bit 0 for
+ * top-right, bit 3 for bottom-left, and bit 2 for bottom-right. */
+static int zx_mosaic_pixel(unsigned char character, unsigned int row,
+                           unsigned int column) {
+    unsigned int quadrant = (row >= 4 ? 2u : 0u) + (column >= 4 ? 1u : 0u);
+    static const unsigned char bits[4] = {1, 0, 3, 2};
+    unsigned int bit = bits[quadrant];
+    return ((character - 0x95u) & (1u << bit)) != 0;
+}
+
 static void console_draw_character(zx_u32 x, zx_u32 y, unsigned char character,
                                    unsigned int ink, unsigned int paper,
                                    int over) {
     zx_u32 foreground = zx_palette[ink & 15u];
     zx_u32 background = zx_palette[paper & 15u];
     if (!over) fill_rect(console_pixels, console_stride, x, y, 12, 18, background);
-    if (character >= 0x80 && character < 0x80 + 21) {
+    if (zx_is_mosaic(character)) {
+        for (unsigned int row = 0; row < 2; ++row)
+            for (unsigned int column = 0; column < 2; ++column)
+                if (zx_mosaic_pixel(character, row * 4, column * 4)) {
+                    zx_u32 px = x + 2 + column * 4;
+                    zx_u32 py = y + 1 + row * 8;
+                    if (over) {
+                        for (zx_u32 dy = 0; dy < 8; ++dy)
+                            for (zx_u32 dx = 0; dx < 4; ++dx) {
+                                zx_u32 offset = (py + dy) * console_stride + px + dx;
+                                console_pixels[offset] = console_pixels[offset] == foreground
+                                    ? background : foreground;
+                            }
+                    } else fill_rect(console_pixels, console_stride, px, py, 4, 8,
+                                    foreground);
+                }
+        return;
+    }
+    if (zx_is_udg(character)) {
         const unsigned char *rows = zx_udg + (character - 0x80) * 8;
         for (unsigned int row = 0; row < 8; ++row)
             for (unsigned int column = 0; column < 8; ++column)
@@ -1123,7 +1159,8 @@ static void zx_graphics_character(char ch) {
     if (zx_text_x >= 32) { zx_text_x = 0; ++zx_text_y; }
     if (zx_text_y >= 24) { zx_graphics_character('\n'); }
     unsigned char character = (unsigned char)ch;
-    int is_udg = character >= 0x80 && character < 0x80 + 21;
+    int is_udg = zx_is_udg(character);
+    int is_mosaic = zx_is_mosaic(character);
     const unsigned char *rows = is_udg
         ? zx_udg + (character - 0x80) * 8 : glyph(ch);
     unsigned int x0 = zx_text_x * 8, y0 = zx_text_y * 8;
@@ -1134,9 +1171,9 @@ static void zx_graphics_character(char ch) {
             unsigned int px = x0 + x, py = y0 + y;
             unsigned int offset = zx_bitmap_offset(px, py);
             unsigned char mask = (unsigned char)(0x80u >> (px & 7u));
-            int set = is_udg
-                ? (rows[y] & (0x80u >> x)) != 0
-                : (y < 7 && x < 5 && (rows[y] & (1u << (4 - x))) != 0);
+            int set = is_mosaic ? zx_mosaic_pixel(character, y, x) :
+                is_udg ? (rows[y] & (0x80u >> x)) != 0 :
+                (y < 7 && x < 5 && (rows[y] & (1u << (4 - x))) != 0);
             if (set) zx_bitmap[offset] |= mask;
             else zx_bitmap[offset] &= (unsigned char)~mask;
         }
@@ -1150,7 +1187,8 @@ static int zx_graphics_text_at(unsigned int column, unsigned int row,
         length > 32 - column) return 0;
     for (unsigned int i = 0; i < length; ++i) {
         unsigned char character = (unsigned char)text[i];
-        int is_udg = character >= 0x80 && character < 0x80 + 21;
+        int is_udg = zx_is_udg(character);
+        int is_mosaic = zx_is_mosaic(character);
         const unsigned char *rows = is_udg
             ? zx_udg + (character - 0x80) * 8 : glyph(text[i]);
         unsigned int cell_x = column + i;
@@ -1163,10 +1201,10 @@ static int zx_graphics_text_at(unsigned int column, unsigned int row,
                 unsigned int y = cell_y * 8 + dy;
                 unsigned int offset = zx_bitmap_offset(x, y);
                 unsigned char mask = (unsigned char)(0x80u >> (x & 7u));
-                int set = is_udg
-                    ? (rows[dy] & (0x80u >> dx)) != 0
-                    : (dy < 7 && dx < 5 &&
-                       (rows[dy] & (1u << (4 - dx))) != 0);
+                int set = is_mosaic ? zx_mosaic_pixel(character, dy, dx) :
+                    is_udg ? (rows[dy] & (0x80u >> dx)) != 0 :
+                    (dy < 7 && dx < 5 &&
+                     (rows[dy] & (1u << (4 - dx))) != 0);
                 if (set) {
                     if (flags & 1u) zx_bitmap[offset] ^= mask;
                     else zx_bitmap[offset] |= mask;
@@ -1285,7 +1323,8 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         if (number == ZX_SYS_GFX_MODE || number == ZX_SYS_GFX_SET_UDG ||
             number == ZX_SYS_GFX_STYLE || number == ZX_SYS_GFX_TEXT_AT ||
             number == ZX_SYS_GFX_CLEAR || number == ZX_SYS_GFX_PLOT ||
-            number == ZX_SYS_GFX_POINT || number == ZX_SYS_GFX_COLORS ||
+            number == ZX_SYS_GFX_POINT || number == ZX_SYS_GFX_READ_BYTE ||
+            number == ZX_SYS_GFX_COLORS ||
             number == ZX_SYS_GFX_BORDER || number == ZX_SYS_GFX_CURSOR ||
             number == ZX_SYS_GFX_SCROLL || number == ZX_SYS_CONSOLE_SCROLL ||
             number == ZX_SYS_CONSOLE_ROWS || number == ZX_SYS_CONSOLE_DRAW_AT)
@@ -1971,7 +2010,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         const char *user_text = (const char *)argument3;
         for (unsigned int i = 0; i < length; ++i) {
             unsigned char ch = (unsigned char)user_text[i];
-            if (ch < 32 || (ch > 126 && (ch < 0x80 || ch >= 0x80 + 21)))
+            if (ch < 32 || (ch > 126 && (ch < 0x80 || ch > 0xa4)))
                 return (zx_u64)-1;
             text[i] = (char)ch;
         }
@@ -1995,6 +2034,15 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         unsigned int offset = zx_bitmap_offset((unsigned int)argument1,
                                                (unsigned int)argument2);
         return (zx_bitmap[offset] & (0x80u >> (argument1 & 7u))) ? 1 : 0;
+    }
+    if (number == ZX_SYS_GFX_READ_BYTE) {
+        if (argument1 >= 16384 && argument1 < 16384 + sizeof(zx_bitmap))
+            return zx_bitmap[argument1 - 16384];
+        if (argument1 >= 22528 && argument1 < 22528 + sizeof(zx_attributes))
+            return zx_attributes[argument1 - 22528];
+        if (argument1 >= 65368 && argument1 < 65368 + sizeof(zx_udg))
+            return zx_udg[argument1 - 65368];
+        return (zx_u64)-1;
     }
     if (number == ZX_SYS_GFX_COLORS) {
         if (argument1 > 15 || argument2 > 15) return (zx_u64)-1;
@@ -2086,7 +2134,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         const char *user_text = (const char *)argument3;
         for (zx_u32 i = 0; i < length; ++i) {
             unsigned char ch = (unsigned char)user_text[i];
-            if (ch < 32 || (ch > 126 && (ch < 0x80 || ch >= 0x80 + 21)))
+            if (ch < 32 || (ch > 126 && (ch < 0x80 || ch > 0xa4)))
                 return (zx_u64)-1;
             text[i] = (char)ch;
         }
@@ -3253,6 +3301,7 @@ static int keyboard_translate_scancode(unsigned char scan) {
         keyboard_held_character[key_index] = (unsigned char)(
             code == 0x48 ? '7' : code == 0x50 ? '6' :
             code == 0x4b ? '5' : code == 0x4d ? '8' :
+            code == 0x1c ? '\n' :
             key >= 32 && key <= 126 ? key : 0);
         return key;
     }
@@ -3294,9 +3343,18 @@ static int keyboard_translate_scancode(unsigned char scan) {
         if (code == 0x09) { keyboard_held_character[key_index] = '8'; return ZX_KEY_RIGHT; }
     }
     if (code == 0x01) return ZX_KEY_ESCAPE;
-    if (code == 0x0f) return '\t';
-    if (code == 0x0e) return '\b';
-    if (code == 0x1c) return '\n';
+    if (code == 0x0f) {
+        keyboard_held_character[key_index] = '\t';
+        return '\t';
+    }
+    if (code == 0x0e) {
+        keyboard_held_character[key_index] = '\b';
+        return '\b';
+    }
+    if (code == 0x1c) {
+        keyboard_held_character[key_index] = '\n';
+        return '\n';
+    }
 
     char ch = keypad_digits[code];
     if (ch == '\0') ch = shift_down ? shifted_keys[code] : keys[code];
