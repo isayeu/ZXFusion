@@ -9,6 +9,14 @@
 .extern scheduler_has_live_processes
 .extern scheduler_idle_safe
 
+/* Keep the GPR frame layout stable for the scheduler. Its x87/SSE image lives
+   immediately below the frame, aligned to 16 bytes, above all C call frames. */
+.macro SAVE_INTERRUPT_FPU
+    andq $-16, %rsp
+    subq $512, %rsp
+    fxsave64 (%rsp)
+.endm
+
 .macro ISR_NO_ERROR vector
 .global isr\vector
 isr\vector:
@@ -109,10 +117,15 @@ isr_common:
     jne 1f
     movq %cr2, %rcx
 1:
-    andq $-16, %rsp
+    SAVE_INTERRUPT_FPU
     call exception_dispatch
     cmpq $2, %rax
     je isr_schedule_fault
+    cmpq $1, %rax
+    jne 3f
+    movq %r12, %rsp
+    jmp restore_interrupt_frame
+3:
     testq %rax, %rax
     jnz user_return_from_ring3
 2:
@@ -151,28 +164,12 @@ irq_common:
     movq %rsp, %r12
     movq 120(%rsp), %rdi
     movq %rsp, %rsi
-    andq $-16, %rsp
+    SAVE_INTERRUPT_FPU
     call irq_dispatch
     testq %rax, %rax
     cmovneq %rax, %r12
     movq %r12, %rsp
-    popq %r15
-    popq %r14
-    popq %r13
-    popq %r12
-    popq %r11
-    popq %r10
-    popq %r9
-    popq %r8
-    popq %rdi
-    popq %rsi
-    popq %rbp
-    popq %rbx
-    popq %rdx
-    popq %rcx
-    popq %rax
-    addq $16, %rsp
-    iretq
+    jmp restore_interrupt_frame
 
 .global gdt_load
 gdt_load:
@@ -197,6 +194,9 @@ user_enter:
     pushq %r14
     pushq %r15
     movq %rsp, user_saved_kernel_rsp(%rip)
+    SAVE_INTERRUPT_FPU
+    /* rdx points at the new process's normalized interrupt frame. */
+    fxrstor64 -512(%rdx)
     pushq $0x1b
     pushq %rsi
     pushfq
@@ -240,34 +240,21 @@ syscall_stub:
     movq 72(%rsp), %rdx
     movq 96(%rsp), %rcx
     movq 104(%rsp), %r8
+    movq %rsp, %r12
+    SAVE_INTERRUPT_FPU
     call syscall_dispatch
-    movq %rax, 112(%rsp) /* Save the syscall result in the interrupted user frame. */
+    movq %rax, 112(%r12) /* Save the syscall result in the interrupted user frame. */
     cmpq $ZX_SYS_EXIT, %r15
     je syscall_schedule_exit
     cmpq $ZX_SYS_YIELD, %r15
     je syscall_schedule_switch
     cmpq $ZX_SYS_SLEEP, %r15
     je syscall_schedule_switch
-    popq %r15
-    popq %r14
-    popq %r13
-    popq %r12
-    popq %r11
-    popq %r10
-    popq %r9
-    popq %r8
-    popq %rdi
-    popq %rsi
-    popq %rbp
-    popq %rbx
-    popq %rdx
-    popq %rcx
-    popq %rax
-    addq $16, %rsp
-    iretq
+    movq %r12, %rsp
+    jmp restore_interrupt_frame
 
 syscall_schedule_exit:
-    movq %rsp, %rdi
+    movq %r12, %rdi
     andq $-16, %rsp
     call scheduler_syscall_exit
     cmpq $1, %rax
@@ -278,7 +265,7 @@ syscall_schedule_exit:
     jmp restore_interrupt_frame
 
 syscall_schedule_switch:
-    movq %rsp, %rdi
+    movq %r12, %rdi
     andq $-16, %rsp
     call scheduler_syscall_switch
     testq %rax, %rax
@@ -289,7 +276,9 @@ syscall_schedule_switch:
 /* No runnable process remains. Sleep in the kernel until the PIT wakes a
    process; irq_common can then switch directly to its saved user frame. */
 scheduler_wait_idle:
-    andq $-16, %rsp
+    /* A sleeping process may resume and reuse its syscall stack before the
+       idle context is selected again. Keep idle frames on their own stack. */
+    leaq scheduler_wait_stack_top(%rip), %rsp
     call scheduler_has_live_processes
     testq %rax, %rax
     jz user_return_from_ring3
@@ -306,6 +295,9 @@ scheduler_wait_idle:
     jmp user_return_from_ring3
 
 restore_interrupt_frame:
+    movq %rsp, %rax
+    andq $-16, %rax
+    fxrstor64 -512(%rax)
     popq %r15
     popq %r14
     popq %r13
@@ -327,6 +319,9 @@ restore_interrupt_frame:
 user_return_from_ring3:
     cli
     movq user_saved_kernel_rsp(%rip), %rsp
+    movq %rsp, %rax
+    andq $-16, %rax
+    fxrstor64 -512(%rax)
     popq %r15
     popq %r14
     popq %r13
@@ -352,3 +347,7 @@ irq_stub_table:
 .align 8
 user_saved_kernel_rsp:
 .quad 0
+.balign 16
+scheduler_wait_stack:
+.skip 16384
+scheduler_wait_stack_top:

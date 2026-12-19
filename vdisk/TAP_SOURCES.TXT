@@ -1,0 +1,13 @@
+ZX Spectrum TAP samples downloaded for compatibility work
+
+SNAKE10.TAP — Snake! (ZX Spectrum), by mcphail; published by BASIC 10Liner.
+Source: https://bunsen.itch.io/snake-by-mcphail
+
+SPACE10.TAP — Space!, by ignacobo; published by BASIC 10Liner.
+Source: https://bunsen.itch.io/space-by-ignacobo
+
+ZZZNAKE.TAP — zzzNAKE, by azimov; published by BASIC 10Liner.
+Source: https://bunsen.itch.io/zzznake-sinclair-zx-spectrum-by-azimov
+
+These files are supplied by their respective authors for free download on their
+pages. Refer to the source pages for the original terms and instructions.

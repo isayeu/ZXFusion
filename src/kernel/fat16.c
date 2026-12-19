@@ -555,6 +555,7 @@ int fat16_write_fixed_file(const char *path, const void *buffer, zx_u32 size) {
 
 typedef struct { zx_u32 lba; u16 offset; } fat16_slot;
 #define FAT16_COPY_MAX 32768u
+#define FAT16_REPLACE_MAX 262144u
 static u8 copy_buffer[FAT16_COPY_MAX] __attribute__((aligned(16)));
 
 static int split_file_path(const char *path, char parent_path[64], u8 name[11]) {
@@ -788,11 +789,11 @@ static int create_copy(const char *destination, const u8 *contents, zx_u32 size,
         !split_file_path(relative, parent_path, wanted) ||
         !resolve_directory(parent_path, &parent)) return 0;
     if (find_entry_slot(parent, wanted, 0, 0) != 0 || !find_free_slot(parent, &target)) return 0;
-    if (size > sizeof(copy_buffer)) return 0;
+    if (size > FAT16_REPLACE_MAX) return 0;
     u32 cluster_bytes = (u32)sectors_per_cluster * 512;
     u32 needed = (size + cluster_bytes - 1) / cluster_bytes;
-    if (needed > sizeof(copy_buffer) / 512) return 0;
-    u16 chain[FAT16_COPY_MAX / 512];
+    if (needed > FAT16_REPLACE_MAX / 512) return 0;
+    u16 chain[FAT16_REPLACE_MAX / 512];
     u32 found = 0;
     for (u32 c = 2; c < data_clusters + 2 && found < needed; ++c) {
         u32 offset = c * 2;
@@ -849,7 +850,7 @@ int fat16_replace_file(const char *path, const void *buffer, zx_u32 size) {
     directory_ref parent;
     int existing;
 
-    if ((!buffer && size) || size > FAT16_COPY_MAX ||
+    if ((!buffer && size) || size > FAT16_REPLACE_MAX ||
         !select_path_volume(path, &relative) || active_disk != 0 ||
         !split_file_path(relative, parent_path, destination_name) ||
         !resolve_directory(parent_path, &parent)) return 0;

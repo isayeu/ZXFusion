@@ -317,6 +317,20 @@ zx_basic_take_path:
     int $0x80
     ret
 
+.global zx_spectrum_open
+.type zx_spectrum_open, @function
+zx_spectrum_open:
+    movq $ZX_SYS_SPECTRUM_OPEN, %rax
+    int $0x80
+    ret
+
+.global zx_spectrum_take_path
+.type zx_spectrum_take_path, @function
+zx_spectrum_take_path:
+    movq $ZX_SYS_SPECTRUM_TAKE_PATH, %rax
+    int $0x80
+    ret
+
 .global zx_file_manager_save
 .type zx_file_manager_save, @function
 zx_file_manager_save:
@@ -447,6 +461,41 @@ zx_gfx_read_byte:
     int $0x80
     ret
 
+.global zx_gfx_write_attribute
+.type zx_gfx_write_attribute, @function
+zx_gfx_write_attribute:
+    movq $ZX_SYS_GFX_WRITE_ATTRIBUTE, %rax
+    int $0x80
+    ret
+
+.global zx_gfx_write_byte
+.type zx_gfx_write_byte, @function
+zx_gfx_write_byte:
+    movq $ZX_SYS_GFX_WRITE_BYTE, %rax
+    int $0x80
+    ret
+
+.global zx_keyboard_state
+.type zx_keyboard_state, @function
+zx_keyboard_state:
+    movq $ZX_SYS_KEYBOARD_STATE, %rax
+    int $0x80
+    ret
+
+.global zx_game_controls
+.type zx_game_controls, @function
+zx_game_controls:
+    movq $ZX_SYS_GAME_CONTROLS, %rax
+    int $0x80
+    ret
+
+.global zx_gfx_load_screen
+.type zx_gfx_load_screen, @function
+zx_gfx_load_screen:
+    movq $ZX_SYS_GFX_LOAD_SCREEN, %rax
+    int $0x80
+    ret
+
 .global zx_gfx_colors
 .type zx_gfx_colors, @function
 zx_gfx_colors:
@@ -497,5 +546,12 @@ zx_gfx_style:
 .type zx_beep, @function
 zx_beep:
     movq $ZX_SYS_BEEP, %rax
+    int $0x80
+    ret
+
+.global zx_tone
+.type zx_tone, @function
+zx_tone:
+    movq $ZX_SYS_TONE, %rax
     int $0x80
     ret

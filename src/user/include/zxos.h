@@ -95,7 +95,7 @@ int zx_put_char(int character);
 /* Read an existing FAT16 file, or replace a preallocated file of equal size. */
 int zx_read_file(const char *path, char *buffer, zx_size_t capacity);
 int zx_write_file(const char *path, const char *buffer, zx_size_t length);
-/* Atomically create or replace a file in the user's home filesystem. */
+/* Atomically create or replace up to ZX_SYS_READ_MAX bytes in /HOME. */
 int zx_replace_file(const char *path, const char *buffer, zx_size_t length);
 int zx_set_file_metadata(const char *path, unsigned int flags,
                          unsigned int mode, const unsigned int times[2]);
@@ -106,7 +106,11 @@ int zx_get_disk_space(const char *path, zx_disk_space *space);
 int zx_basic_open(const char *path);
 /* Consume the path requested by the shell when BASIC starts. */
 int zx_basic_take_path(char *buffer, zx_size_t capacity);
-/* Preserve file-manager navigation across a BASIC program opened from ZXFM. */
+/* Open a Spectrum snapshot, screen, or ROM in ZX48 after exit. */
+int zx_spectrum_open(const char *path);
+/* Consume the Spectrum file path when ZX48 starts; zero for manual launch. */
+int zx_spectrum_take_path(char *buffer, zx_size_t capacity);
+/* Preserve file-manager navigation across an opened BASIC or Spectrum file. */
 int zx_file_manager_save(const void *state, zx_size_t length);
 int zx_file_manager_restore(void *state, zx_size_t capacity);
 int zx_copy_file(const char *source, const char *destination);
@@ -134,6 +138,16 @@ int zx_gfx_plot(int x, int y);
 int zx_gfx_point(int x, int y);
 /* Read a byte from the virtual Spectrum bitmap/attribute/UDG memory regions. */
 int zx_gfx_read_byte(unsigned int address);
+int zx_gfx_write_attribute(unsigned int address, unsigned int value);
+int zx_gfx_write_byte(unsigned int address, unsigned int value);
+/* Copy a 6912-byte ZX bitmap+attribute image and repaint changed cells. */
+int zx_gfx_load_screen(const unsigned char screen[6912]);
+/* Decode Spectrum keyboard and Kempston ports in the shared user-space module. */
+int zx_spectrum_in(unsigned int port);
+/* Snapshot the held PC set-1 scan codes as a 256-bit map. */
+int zx_keyboard_state(unsigned char state[ZX_KEYBOARD_STATE_BYTES]);
+/* Current local game controls: ZX_GAME_RIGHT/LEFT/DOWN/UP/FIRE. */
+int zx_game_controls(void);
 int zx_gfx_colors(int ink, int paper);
 int zx_gfx_border(int color);
 /* Draw ASCII or UDG text at 32x24 Spectrum character coordinates. flags bit 0 is OVER and bit 1 is FLASH. */
@@ -144,6 +158,8 @@ int zx_gfx_set_udg(unsigned int index, const unsigned char rows[8]);
 /* Set BRIGHT and INVERSE for subsequent graphics text. */
 int zx_gfx_style(int bright, int inverse);
 int zx_beep(unsigned int frequency_hz, unsigned int ticks);
+/* Set a continuous PC-speaker tone without blocking; 0 silences this process's tone. */
+int zx_tone(unsigned int frequency_hz);
 /* Show a crosshair overlay; use x=y=-1 to hide it. */
 int zx_gfx_cursor(int x, int y, int color);
 

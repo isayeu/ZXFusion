@@ -22,6 +22,7 @@
 #define BASIC_ARRAY_FILE_SIZE 16384
 #define BASIC_SCREEN_COLUMNS 32
 #define BASIC_SCREEN_ROWS 24
+#define BASIC_SPECTRUM_TEXT_ROWS 22
 
 enum {
     BASIC_OK = 0,
@@ -49,6 +50,7 @@ enum {
     BASIC_UNDEFINED_FUNCTION,
     BASIC_BAD_FILE_FORMAT,
     BASIC_INVALID_FILENAME,
+    BASIC_TAPE_NAME_NOT_FOUND,
     BASIC_BREAK
 };
 
@@ -74,7 +76,7 @@ static basic_line program[BASIC_MAX_LINES];
 static basic_line execution[BASIC_MAX_STATEMENTS];
 static unsigned int execution_count;
 static basic_line load_staging[BASIC_MAX_LINES];
-static char basic_file_buffer[ZX_SYS_FILE_MAX];
+static char basic_file_buffer[ZX_SYS_READ_MAX];
 static unsigned int program_count;
 static unsigned int data_line, data_offset;
 static long long variables[BASIC_VARIABLES];
@@ -92,8 +94,8 @@ static unsigned char string_array_set[BASIC_VARIABLES];
 static char variable_names[BASIC_VARIABLES][16];
 static unsigned int variable_name_count = 26;
 static int graphics_enabled;
-static int console_positioned_output;
-static int graphics_ink = 7, graphics_paper;
+static int graphics_ink, graphics_paper = 7;
+static unsigned char graphics_default_attribute = 56;
 static int graphics_bright, graphics_inverse;
 static int graphics_x, graphics_y;
 static int graphics_over, graphics_flash;
@@ -117,6 +119,9 @@ static long long basic_function_saved_values[BASIC_FUNCTION_DEPTH][BASIC_VARIABL
 static unsigned char basic_function_saved_masks[BASIC_FUNCTION_DEPTH][BASIC_VARIABLES];
 static unsigned int basic_random_state = 1;
 static unsigned char basic_udg[BASIC_UDG_BYTES];
+/* A Spectrum BASIC program may use ordinary RAM as scratch space. Keep that
+ * address space private to the interpreter; video bytes remain kernel-owned. */
+static unsigned char basic_ram[65536];
 static unsigned char array_file_buffer[BASIC_ARRAY_FILE_SIZE];
 
 static int set_graphics_colors(void);
@@ -129,10 +134,12 @@ static unsigned char basic_spectrum_attribute(int ink, int paper, int bright,
     unsigned int old_ink = previous & 7u;
     unsigned int old_paper = (previous >> 3) & 7u;
     unsigned int new_ink = ink == 8 ? old_ink :
-                           ink == 9 ? (unsigned int)print_contrast_color(paper) :
+                           ink == 9 ? (unsigned int)print_contrast_color(
+                               paper == 8 ? old_paper : (unsigned int)paper) :
                            (unsigned int)ink & 7u;
     unsigned int new_paper = paper == 8 ? old_paper :
-                             paper == 9 ? (unsigned int)print_contrast_color(ink) :
+                             paper == 9 ? (unsigned int)print_contrast_color(
+                                 ink == 8 ? old_ink : (unsigned int)ink) :
                              (unsigned int)paper & 7u;
     if (inverse) {
         unsigned int temporary = new_ink;
@@ -140,13 +147,35 @@ static unsigned char basic_spectrum_attribute(int ink, int paper, int bright,
         new_paper = temporary;
     }
     return (unsigned char)(new_ink | (new_paper << 3) |
-                           ((bright != 0) << 6) | ((flash != 0) << 7));
+                           (bright == 8 ? previous & 0x40u : (bright != 0) << 6) |
+                           (flash == 8 ? previous & 0x80u : (flash != 0) << 7));
+}
+
+static unsigned int console_attribute(unsigned char attribute) {
+    unsigned int bright = (attribute & 0x40u) ? 8u : 0u;
+    return (attribute & 7u) | bright |
+        ((((attribute >> 3) & 7u) | bright) << 4) |
+        ((attribute & 0x80u) ? ZX_CONSOLE_PRINT_FLASH : 0);
+}
+
+/* Transparent selectors are masks; they must not erase the last permanent
+   color used by CLS/RUN or ATTR_P. Inline PRINT attributes never change it. */
+static unsigned char permanent_attribute(void) {
+    graphics_default_attribute = basic_spectrum_attribute(
+        graphics_ink, graphics_paper, graphics_bright, 0,
+        graphics_flash, graphics_default_attribute);
+    return graphics_default_attribute;
+}
+
+static int paint_console_blank_row(unsigned int row) {
+    static const char blank[] = "                                ";
+    return zx_console_draw_at(0, row, blank, 32,
+        console_attribute(basic_attributes[row][0])) < 0
+        ? BASIC_GRAPHICS_RANGE : BASIC_OK;
 }
 
 static void reset_basic_screen(void) {
-    unsigned char attribute = basic_spectrum_attribute(
-        graphics_ink, graphics_paper, graphics_bright, graphics_inverse,
-        graphics_flash, 0);
+    unsigned char attribute = permanent_attribute();
     for (unsigned int row = 0; row < BASIC_SCREEN_ROWS; ++row)
         for (unsigned int column = 0; column < BASIC_SCREEN_COLUMNS; ++column) {
             basic_screen[row][column] = ' ';
@@ -157,8 +186,12 @@ static void reset_basic_screen(void) {
 static int print_clear_screen(void) {
     int error;
     if (graphics_enabled) {
-        if (set_graphics_colors() != BASIC_OK || set_graphics_style() != BASIC_OK ||
+        unsigned char attribute = permanent_attribute();
+        if (zx_gfx_colors(attribute & 7u, (attribute >> 3) & 7u) < 0 ||
+            zx_gfx_style((attribute >> 6) & 1u, 0) < 0 ||
             zx_gfx_clear() < 0) error = BASIC_GRAPHICS_RANGE;
+        else if (set_graphics_colors() != BASIC_OK || set_graphics_style() != BASIC_OK)
+            error = BASIC_GRAPHICS_RANGE;
         else error = BASIC_OK;
     }
     else
@@ -169,8 +202,11 @@ static int print_clear_screen(void) {
         if (print_rows == 0 || print_rows > 24) print_rows = 24;
         print_row = print_column = 0;
         print_screen_ready = 1;
-        console_positioned_output = !graphics_enabled;
         graphics_x = graphics_y = 0;
+        if (!graphics_enabled)
+            for (unsigned int row = 0; row < print_rows; ++row)
+                if (paint_console_blank_row(row) != BASIC_OK)
+                    return BASIC_GRAPHICS_RANGE;
     }
     return error;
 }
@@ -517,21 +553,19 @@ static int ensure_graphics(void) {
     if (zx_gfx_mode(1) < 0) return BASIC_GRAPHICS_RANGE;
     graphics_enabled = 1;
     print_rows = 24;
-    console_positioned_output = 0;
     graphics_x = graphics_y = 0;
-    if (zx_gfx_colors(graphics_ink, graphics_paper) < 0 || zx_gfx_clear() < 0)
-        return BASIC_GRAPHICS_RANGE;
-    reset_basic_screen();
-    return BASIC_OK;
+    return print_clear_screen();
 }
 
 static int set_graphics_colors(void) {
+    (void)permanent_attribute();
     if (!graphics_enabled) return BASIC_OK;
     return zx_gfx_colors(graphics_ink, graphics_paper) < 0
         ? BASIC_GRAPHICS_RANGE : BASIC_OK;
 }
 
 static int set_graphics_style(void) {
+    (void)permanent_attribute();
     if (!graphics_enabled) return BASIC_OK;
     return zx_gfx_style(graphics_bright, graphics_inverse) < 0
         ? BASIC_GRAPHICS_RANGE : BASIC_OK;
@@ -564,6 +598,32 @@ static int draw_circle(int center_x, int center_y, int radius) {
         }
     }
     return BASIC_OK;
+}
+
+static int parse_graphics_ink(const char **argument, int *ink) {
+    while (**argument == ' ') ++*argument;
+    *ink = graphics_ink;
+    if ((*argument)[0] != 'I' || (*argument)[1] != 'N' ||
+        (*argument)[2] != 'K' ||
+        ((*argument)[3] != ' ' && (*argument)[3] != '\0'))
+        return BASIC_OK;
+    *argument += 3;
+    long long value;
+    int error = parse_expression_prefix(argument, &value);
+    if (error != BASIC_OK) return error;
+    while (**argument == ' ') ++*argument;
+    if (*(*argument)++ != ';') return BASIC_SYNTAX_ERROR;
+    value = fixed_round(value);
+    if (value < 0 || value > 15) return BASIC_GRAPHICS_RANGE;
+    *ink = (int)value;
+    while (**argument == ' ') ++*argument;
+    return BASIC_OK;
+}
+
+static int set_graphics_statement_ink(int ink) {
+    if (!graphics_enabled) return BASIC_OK;
+    return zx_gfx_colors((unsigned int)ink, (unsigned int)graphics_paper) < 0
+        ? BASIC_GRAPHICS_RANGE : BASIC_OK;
 }
 
 static int parse_pair(const char *argument, long long *first, long long *second) {
@@ -657,22 +717,30 @@ static int execute_graphics_statement(const char *text, int *matched) {
     }
     argument = command_argument(text, "PLOT");
     if (argument != 0) {
+        int ink;
+        int error = parse_graphics_ink(&argument, &ink);
+        if (error != BASIC_OK) return error;
         long long x, y;
-        int error = parse_pair(argument, &x, &y);
+        error = parse_pair(argument, &x, &y);
         if (error != BASIC_OK) return error;
         if (x < 0 || x >= 256 || y < 0 || y >= 192) return BASIC_GRAPHICS_RANGE;
         error = ensure_graphics();
-        if (error != BASIC_OK || set_graphics_colors() != BASIC_OK) return BASIC_GRAPHICS_RANGE;
+        if (error != BASIC_OK || set_graphics_statement_ink(ink) != BASIC_OK)
+            return BASIC_GRAPHICS_RANGE;
         /* Spectrum BASIC coordinates start at the lower-left corner. */
         if (zx_gfx_plot((int)x, 191 - (int)y) < 0) return BASIC_GRAPHICS_RANGE;
+        if (set_graphics_colors() != BASIC_OK) return BASIC_GRAPHICS_RANGE;
         graphics_x = (int)x;
         graphics_y = (int)y;
         return BASIC_OK;
     }
     argument = command_argument(text, "CIRCLE");
     if (argument != 0) {
+        int ink;
+        int error = parse_graphics_ink(&argument, &ink);
+        if (error != BASIC_OK) return error;
         long long center_x, center_y, radius;
-        int error = parse_expression_prefix(&argument, &center_x);
+        error = parse_expression_prefix(&argument, &center_x);
         if (error != BASIC_OK) return error;
         center_x = fixed_round(center_x);
         while (*argument == ' ') ++argument;
@@ -688,21 +756,27 @@ static int execute_graphics_statement(const char *text, int *matched) {
         if (center_x < 0 || center_x >= 256 || center_y < 0 || center_y >= 192 ||
             radius < 0 || radius > 512) return BASIC_GRAPHICS_RANGE;
         error = ensure_graphics();
-        if (error != BASIC_OK || set_graphics_colors() != BASIC_OK)
+        if (error != BASIC_OK || set_graphics_statement_ink(ink) != BASIC_OK)
             return BASIC_GRAPHICS_RANGE;
-        return draw_circle((int)center_x, (int)center_y, (int)radius);
+        error = draw_circle((int)center_x, (int)center_y, (int)radius);
+        if (set_graphics_colors() != BASIC_OK) return BASIC_GRAPHICS_RANGE;
+        return error;
     }
     argument = command_argument(text, "DRAW");
     if (argument != 0) {
+        int ink;
+        int error = parse_graphics_ink(&argument, &ink);
+        if (error != BASIC_OK) return error;
         long long dx, dy;
-        int error = parse_pair(argument, &dx, &dy);
+        error = parse_pair(argument, &dx, &dy);
         if (error != BASIC_OK) return error;
         if (dx < -255 || dx > 255 || dy < -191 || dy > 191 ||
             graphics_x + dx < 0 || graphics_x + dx >= 256 ||
             graphics_y + dy < 0 || graphics_y + dy >= 192)
             return BASIC_GRAPHICS_RANGE;
         error = ensure_graphics();
-        if (error != BASIC_OK || set_graphics_colors() != BASIC_OK) return BASIC_GRAPHICS_RANGE;
+        if (error != BASIC_OK || set_graphics_statement_ink(ink) != BASIC_OK)
+            return BASIC_GRAPHICS_RANGE;
         int x0 = graphics_x, y0 = graphics_y;
         int x1 = x0 + (int)dx, y1 = y0 + (int)dy;
         int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
@@ -716,6 +790,7 @@ static int execute_graphics_statement(const char *text, int *matched) {
             if (twice > -ady) { err -= ady; x0 += sx; }
             if (twice < adx) { err += adx; y0 += sy; }
         }
+        if (set_graphics_colors() != BASIC_OK) return BASIC_GRAPHICS_RANGE;
         graphics_x = x1;
         graphics_y = y1;
         return BASIC_OK;
@@ -762,6 +837,24 @@ static void skip_spaces(expression_parser *parser) {
     while (*parser->cursor == ' ') ++parser->cursor;
 }
 
+static int starts_screen_string_function(const char *text) {
+    if (text[0] != 'S' || text[1] != 'C' || text[2] != 'R' ||
+        text[3] != 'E' || text[4] != 'E' || text[5] != 'N' ||
+        text[6] != '$') return 0;
+    text += 7;
+    while (*text == ' ') ++text;
+    return *text == '(';
+}
+
+static const char *string_function_open(const char *text, const char *name,
+                                        unsigned int length) {
+    for (unsigned int i = 0; i < length; ++i)
+        if (text[i] != name[i]) return 0;
+    text += length;
+    while (*text == ' ') ++text;
+    return *text == '(' ? text + 1 : 0;
+}
+
 static int parse_string_primary(const char **text, char *result, unsigned int capacity) {
     const char *cursor = *text;
     while (*cursor == ' ') ++cursor;
@@ -781,11 +874,10 @@ static int parse_string_primary(const char **text, char *result, unsigned int ca
         }
         if (*cursor != '"') return BASIC_SYNTAX_ERROR;
         ++cursor;
-    } else if (cursor[0] == 'V' && cursor[1] == 'A' && cursor[2] == 'L' &&
-               cursor[3] == '$' && cursor[4] == '(') {
+    } else if (string_function_open(cursor, "VAL$", 4) != 0) {
         /* VAL$ evaluates a string expression stored in another string, e.g.
          * A$ = CHR$(34) + "HELLO" + CHR$(34): PRINT VAL$(A$). */
-        cursor += 5;
+        cursor = string_function_open(cursor, "VAL$", 4);
         char expression[BASIC_STRING_LENGTH];
         int error = parse_string_prefix(&cursor, expression, sizeof(expression));
         if (error != BASIC_OK) return error;
@@ -795,17 +887,12 @@ static int parse_string_primary(const char **text, char *result, unsigned int ca
         if (error != BASIC_OK) return error;
         length = string_length(result);
     } else if (*cursor >= 'A' && *cursor <= 'Z' &&
-               !(cursor[0] == 'C' && cursor[1] == 'H' && cursor[2] == 'R' &&
-                 cursor[3] == '$' && cursor[4] == '(') &&
-               !(cursor[0] == 'S' && cursor[1] == 'T' && cursor[2] == 'R' &&
-                 cursor[3] == '$' && cursor[4] == '(') &&
+               !string_function_open(cursor, "CHR$", 4) &&
+               !string_function_open(cursor, "STR$", 4) &&
                !(cursor[0] == 'I' && cursor[1] == 'N' && cursor[2] == 'K' &&
                  cursor[3] == 'E' && cursor[4] == 'Y' && cursor[5] == '$') &&
-               !(cursor[0] == 'V' && cursor[1] == 'A' && cursor[2] == 'L' &&
-                 cursor[3] == '$' && cursor[4] == '(') &&
-               !(cursor[0] == 'S' && cursor[1] == 'C' && cursor[2] == 'R' &&
-                 cursor[3] == 'E' && cursor[4] == 'E' && cursor[5] == 'N' &&
-                 cursor[6] == '$' && cursor[7] == '(')) {
+               !string_function_open(cursor, "VAL$", 4) &&
+               !starts_screen_string_function(cursor)) {
         int parsed_index = variable_index(&cursor);
         if (parsed_index < 0 || *cursor++ != '$') return BASIC_SYNTAX_ERROR;
         unsigned int index = (unsigned int)parsed_index;
@@ -826,9 +913,8 @@ static int parse_string_primary(const char **text, char *result, unsigned int ca
                 ++length;
             }
         }
-    } else if (cursor[0] == 'C' && cursor[1] == 'H' && cursor[2] == 'R' &&
-               cursor[3] == '$' && cursor[4] == '(') {
-        cursor += 5;
+    } else if (string_function_open(cursor, "CHR$", 4) != 0) {
+        cursor = string_function_open(cursor, "CHR$", 4);
         long long value;
         int error = parse_expression_prefix(&cursor, &value);
         if (error != BASIC_OK) return error;
@@ -837,9 +923,8 @@ static int parse_string_primary(const char **text, char *result, unsigned int ca
         if (*cursor++ != ')' || value < 1 || value > 255) return BASIC_SYNTAX_ERROR;
         if (capacity < 2) return BASIC_SYNTAX_ERROR;
         result[length++] = (char)value;
-    } else if (cursor[0] == 'S' && cursor[1] == 'T' && cursor[2] == 'R' &&
-               cursor[3] == '$' && cursor[4] == '(') {
-        cursor += 5;
+    } else if (string_function_open(cursor, "STR$", 4) != 0) {
+        cursor = string_function_open(cursor, "STR$", 4);
         long long value;
         int error = parse_expression_prefix(&cursor, &value);
         if (error != BASIC_OK) return error;
@@ -860,8 +945,10 @@ static int parse_string_primary(const char **text, char *result, unsigned int ca
         }
     } else if (cursor[0] == 'S' && cursor[1] == 'C' && cursor[2] == 'R' &&
                cursor[3] == 'E' && cursor[4] == 'E' && cursor[5] == 'N' &&
-               cursor[6] == '$' && cursor[7] == '(') {
-        cursor += 8;
+               cursor[6] == '$') {
+        cursor += 7;
+        while (*cursor == ' ') ++cursor;
+        if (*cursor++ != '(') return BASIC_SYNTAX_ERROR;
         long long row, column;
         int error = parse_expression_prefix(&cursor, &row);
         if (error != BASIC_OK) return error;
@@ -916,7 +1003,7 @@ static int parse_string_prefix(const char **text, char *result, unsigned int cap
         while (*cursor == ' ') ++cursor;
         if (*cursor != '+') {
             *text = cursor;
-            return BASIC_OK;
+            break;
         }
         ++cursor;
         error = parse_string_primary(&cursor, part, sizeof(part));
@@ -927,6 +1014,19 @@ static int parse_string_prefix(const char **text, char *result, unsigned int cap
         result[length] = '\0';
         *text = cursor;
     }
+    /* Spectrum's string AND keeps the string when its numeric condition is
+     * true, and produces an empty string when it is false. */
+    const char *cursor = *text;
+    if (cursor[0] == 'A' && cursor[1] == 'N' && cursor[2] == 'D' &&
+        !((cursor[3] >= 'A' && cursor[3] <= 'Z') || cursor[3] == '$')) {
+        cursor += 3;
+        long long condition;
+        error = parse_expression_prefix(&cursor, &condition);
+        if (error != BASIC_OK) return error;
+        if (condition == 0) result[0] = '\0';
+        *text = cursor;
+    }
+    return BASIC_OK;
 }
 
 static int evaluate_string(const char *text, char *result, unsigned int capacity) {
@@ -1181,6 +1281,22 @@ static long long parse_primary(expression_parser *parser) {
         parser->cursor += 2;
         return BASIC_PI;
     }
+    if (parser->cursor[0] == 'I' && parser->cursor[1] == 'N' &&
+        !((parser->cursor[2] >= 'A' && parser->cursor[2] <= 'Z') ||
+          (parser->cursor[2] >= '0' && parser->cursor[2] <= '9') ||
+          parser->cursor[2] == '$')) {
+        parser->cursor += 2;
+        skip_spaces(parser);
+        long long port = fixed_round(parse_unary(parser));
+        if (parser->error) return 0;
+        if (port < 0 || port > 65535) {
+            parser->error = BASIC_ILLEGAL_ARGUMENT;
+            return 0;
+        }
+        int value = zx_spectrum_in((unsigned int)port);
+        if (value < 0) parser->error = BASIC_ILLEGAL_ARGUMENT;
+        return (long long)value * BASIC_FIXED_ONE;
+    }
     if (parser->cursor[0] == 'P' && parser->cursor[1] == 'E' &&
         parser->cursor[2] == 'E' && parser->cursor[3] == 'K' &&
         !((parser->cursor[4] >= 'A' && parser->cursor[4] <= 'Z') ||
@@ -1191,6 +1307,10 @@ static long long parse_primary(expression_parser *parser) {
         long long address = parse_unary(parser);
         if (parser->error) return 0;
         address = fixed_round(address);
+        if (address < 0 || address > 65535) {
+            parser->error = BASIC_ILLEGAL_ARGUMENT;
+            return 0;
+        }
         if (address >= BASIC_UDG_BASE &&
             address < BASIC_UDG_BASE + BASIC_UDG_BYTES)
             return (long long)basic_udg[address - BASIC_UDG_BASE] * BASIC_FIXED_ONE;
@@ -1207,10 +1327,12 @@ static long long parse_primary(expression_parser *parser) {
         /* Spectrum's 768-byte attribute area has a direct row/column
          * equivalent in the tracked text screen. */
         if (address >= 22528 && address < 22528 + BASIC_SCREEN_ROWS * BASIC_SCREEN_COLUMNS) {
-            unsigned int cell = (unsigned int)(address - 22528);
-            return (long long)basic_attributes[cell / BASIC_SCREEN_COLUMNS]
-                                                [cell % BASIC_SCREEN_COLUMNS] *
-                   BASIC_FIXED_ONE;
+            int byte = zx_gfx_read_byte((unsigned int)address);
+            if (byte < 0) {
+                parser->error = BASIC_ILLEGAL_ARGUMENT;
+                return 0;
+            }
+            return (long long)byte * BASIC_FIXED_ONE;
         }
         /* Model the Spectrum's 24-bit FRAMES counter at 50 Hz. The kernel
          * clock runs at 100 Hz, so divide ticks before exposing its bytes. */
@@ -1221,13 +1343,10 @@ static long long parse_primary(expression_parser *parser) {
         }
         /* ATTR_P is the persistent attribute used by Spectrum PRINT. */
         if (address == 23693) {
-            unsigned char attribute = basic_spectrum_attribute(
-                graphics_ink, graphics_paper, graphics_bright,
-                graphics_inverse, graphics_flash, 0);
+            unsigned char attribute = permanent_attribute();
             return (long long)attribute * BASIC_FIXED_ONE;
         }
-        parser->error = BASIC_ILLEGAL_ARGUMENT;
-        return 0;
+        return (long long)basic_ram[address] * BASIC_FIXED_ONE;
     }
     if (parser->cursor[0] == 'A' && parser->cursor[1] == 'T' &&
         parser->cursor[2] == 'T' && parser->cursor[3] == 'R' &&
@@ -1261,7 +1380,13 @@ static long long parse_primary(expression_parser *parser) {
             parser->error = BASIC_ILLEGAL_ARGUMENT;
             return 0;
         }
-        return (long long)basic_attributes[row][column] * BASIC_FIXED_ONE;
+        int attribute = zx_gfx_read_byte(22528u + (unsigned int)row * 32u +
+                                         (unsigned int)column);
+        if (attribute < 0) {
+            parser->error = BASIC_ILLEGAL_ARGUMENT;
+            return 0;
+        }
+        return (long long)attribute * BASIC_FIXED_ONE;
     }
     if (parser->cursor[0] == 'P' && parser->cursor[1] == 'O' &&
         parser->cursor[2] == 'I' && parser->cursor[3] == 'N' &&
@@ -1306,11 +1431,16 @@ static long long parse_primary(expression_parser *parser) {
           (parser->cursor[3] >= '0' && parser->cursor[3] <= '9'))) {
         parser->cursor += 3;
         char character[8];
-        int error = parse_string_prefix(&parser->cursor, character, sizeof(character));
+        /* USR's string operand binds tighter than arithmetic: programs use
+         * expressions such as POKE USR Q$+J,R. Parsing a full concatenated
+         * string expression here would incorrectly consume the numeric +J. */
+        int error = parse_string_primary(&parser->cursor, character, sizeof(character));
         if (error != BASIC_OK) {
             parser->error = error;
             return 0;
         }
+        if (character[0] >= 'a' && character[0] <= 'u')
+            character[0] = (char)(character[0] - 'a' + 'A');
         if (character[0] < 'A' || character[0] > 'U' || character[1] != '\0') {
             parser->error = BASIC_ILLEGAL_ARGUMENT;
             return 0;
@@ -1328,6 +1458,7 @@ static long long parse_primary(expression_parser *parser) {
     }
     const char *function = 0;
     unsigned int prefix_length = 0;
+    int function_parenthesized = 0;
     static const char *const function_names[] = {
         "LEN", "CODE", "VAL", "ABS", "INT", "SGN", "SQR",
         "SIN", "COS", "TAN", "ASN", "ACS", "ATN", "EXP", "LN"
@@ -1341,9 +1472,21 @@ static long long parse_primary(expression_parser *parser) {
         if (j != length) continue;
         unsigned int call_length = length;
         while (parser->cursor[call_length] == ' ') ++call_length;
-        if (parser->cursor[call_length] != '(') continue;
+        if (parser->cursor[call_length] == '(') {
+            function_parenthesized = 1;
+            prefix_length = call_length + 1;
+        } else {
+            /* Sinclair BASIC writes the string functions without required
+             * parentheses, e.g. CODE SCREEN$(row,column). */
+            if (i > 2 || (parser->cursor[length] >= 'A' &&
+                           parser->cursor[length] <= 'Z') ||
+                (parser->cursor[length] >= '0' &&
+                 parser->cursor[length] <= '9') ||
+                parser->cursor[length] == '$') continue;
+            function_parenthesized = 0;
+            prefix_length = length;
+        }
         function = name;
-        prefix_length = call_length + 1;
         break;
     }
     if (function != 0) {
@@ -1381,17 +1524,20 @@ static long long parse_primary(expression_parser *parser) {
             return value;
         }
         char text[BASIC_STRING_LENGTH];
+        while (*parser->cursor == ' ') ++parser->cursor;
         int error = parse_string_prefix(&parser->cursor, text, sizeof(text));
         if (error != BASIC_OK) {
             parser->error = error;
             return 0;
         }
         skip_spaces(parser);
-        if (*parser->cursor != ')') {
-            parser->error = BASIC_SYNTAX_ERROR;
-            return 0;
+        if (function_parenthesized) {
+            if (*parser->cursor != ')') {
+                parser->error = BASIC_SYNTAX_ERROR;
+                return 0;
+            }
+            ++parser->cursor;
         }
-        ++parser->cursor;
         if (function[0] == 'L') return (long long)string_length(text) * BASIC_FIXED_ONE;
         if (function[0] == 'C') return text[0] ? (unsigned char)text[0] * BASIC_FIXED_ONE : 0;
         long long value;
@@ -1718,12 +1864,14 @@ static long long parse_relation(expression_parser *parser) {
 
     long long left = parse_sum(parser);
     if (parser->error) return 0;
-    int relation = parse_relation_operator(&parser->cursor);
-    if (relation == REL_NONE) return left;
-    long long right = parse_sum(parser);
-    if (parser->error) return 0;
-    return relation_result(relation, left < right ? -1 : left > right ? 1 : 0)
-        ? BASIC_FIXED_ONE : 0;
+    for (;;) {
+        int relation = parse_relation_operator(&parser->cursor);
+        if (relation == REL_NONE) return left;
+        long long right = parse_sum(parser);
+        if (parser->error) return 0;
+        left = relation_result(relation, left < right ? -1 : left > right ? 1 : 0)
+            ? BASIC_FIXED_ONE : 0;
+    }
 }
 
 static long long parse_not(expression_parser *parser) {
@@ -1872,11 +2020,19 @@ static int parse_for(const char *argument, unsigned int *variable,
         error = evaluate_expression(argument, step);
         if (error != BASIC_OK) return error;
     }
-    return *step == 0 ? BASIC_SYNTAX_ERROR : BASIC_OK;
+    /* Sinclair BASIC permits STEP 0. The loop then repeats without changing
+     * its control variable until the program is interrupted. */
+    return BASIC_OK;
 }
 
 static int parse_next(const char *argument, unsigned int *variable) {
     while (*argument == ' ') ++argument;
+    /* Sinclair BASIC permits NEXT without a variable name.  The active
+     * FOR frame supplies the variable when the statement is executed. */
+    if (*argument == '\0') {
+        *variable = BASIC_VARIABLES;
+        return BASIC_OK;
+    }
     int parsed_variable = variable_index(&argument);
     if (parsed_variable < 0) return BASIC_SYNTAX_ERROR;
     *variable = (unsigned int)parsed_variable;
@@ -1885,8 +2041,14 @@ static int parse_next(const char *argument, unsigned int *variable) {
 }
 
 static int find_then(const char *text, const char **condition_end, const char **target_text) {
+    int quoted = 0;
     for (const char *p = text; p[0] && p[1] && p[2] && p[3]; ++p) {
-        if ((p == text || p[-1] == ' ') && p[0] == 'T' && p[1] == 'H' &&
+        if (*p == '"') {
+            quoted = !quoted;
+            continue;
+        }
+        if (!quoted && (p == text || p[-1] == ' ') &&
+            p[0] == 'T' && p[1] == 'H' &&
             p[2] == 'E' && p[3] == 'N' && (p[4] == '\0' || p[4] == ' ')) {
             *condition_end = p;
             *target_text = p + 4;
@@ -1930,6 +2092,20 @@ static int execute_if(const char *argument, int *taken, unsigned int *target) {
 }
 
 static int looks_like_expression(const char *text) {
+    static const char *const numeric_prefixes[] = {
+        "PI", "PEEK", "ATTR", "POINT", "USR", "FN", "RND",
+        "ABS", "INT", "SGN", "SQR", "SIN", "COS", "TAN",
+        "ASN", "ACS", "ATN", "EXP", "LN", "LEN", "CODE", "VAL"
+    };
+    for (unsigned int i = 0;
+         i < sizeof(numeric_prefixes) / sizeof(numeric_prefixes[0]); ++i) {
+        const char *name = numeric_prefixes[i];
+        unsigned int length = 0;
+        while (name[length] && text[length] == name[length]) ++length;
+        if (name[length] == '\0' &&
+            (text[length] == '\0' || text[length] == ' ' || text[length] == '('))
+            return 1;
+    }
     if (text[0] == 'B' && text[1] == 'I' && text[2] == 'N' &&
         (text[3] == ' ' || text[3] == '\0' || text[3] == '0' || text[3] == '1'))
         return 1;
@@ -2217,17 +2393,16 @@ typedef struct {
 
 static int print_ensure_screen(void) {
     if (graphics_enabled || print_screen_ready) return BASIC_OK;
-    if (zx_console_clear() < 0) return BASIC_GRAPHICS_RANGE;
-    reset_basic_screen();
-    print_rows = (unsigned int)zx_console_rows();
-    if (print_rows == 0 || print_rows > 24) print_rows = 24;
-    print_screen_ready = console_positioned_output = 1;
-    return BASIC_OK;
+    return print_clear_screen();
 }
 
 static int print_scroll(void) {
+    unsigned char attribute = permanent_attribute();
     if (graphics_enabled) {
-        if (zx_gfx_scroll() < 0) return BASIC_GRAPHICS_RANGE;
+        if (zx_gfx_colors(attribute & 7u, (attribute >> 3) & 7u) < 0 ||
+            zx_gfx_style((attribute >> 6) & 1u, 0) < 0 || zx_gfx_scroll() < 0 ||
+            set_graphics_colors() != BASIC_OK || set_graphics_style() != BASIC_OK)
+            return BASIC_GRAPHICS_RANGE;
     } else {
         int error = print_ensure_screen();
         if (error != BASIC_OK || zx_console_scroll() < 0) return BASIC_GRAPHICS_RANGE;
@@ -2237,14 +2412,12 @@ static int print_scroll(void) {
             basic_screen[row - 1][column] = basic_screen[row][column];
             basic_attributes[row - 1][column] = basic_attributes[row][column];
         }
-    unsigned char attribute = basic_spectrum_attribute(
-        graphics_ink, graphics_paper, graphics_bright, graphics_inverse,
-        graphics_flash, 0);
     for (unsigned int column = 0; column < BASIC_SCREEN_COLUMNS; ++column) {
         basic_screen[BASIC_SCREEN_ROWS - 1][column] = ' ';
         basic_attributes[BASIC_SCREEN_ROWS - 1][column] = attribute;
     }
     print_row = print_rows - 1;
+    if (!graphics_enabled) return paint_console_blank_row(print_row);
     return BASIC_OK;
 }
 
@@ -2257,30 +2430,28 @@ static int print_newline(void) {
 static int print_character(unsigned char character, const basic_print_style *style) {
     int error = print_ensure_screen();
     if (error != BASIC_OK) return error;
+    int previous = zx_gfx_read_byte(22528u + print_row * 32u + print_column);
+    if (previous < 0) return BASIC_GRAPHICS_RANGE;
+    unsigned char attribute = basic_spectrum_attribute(
+        style->ink, style->paper, style->bright, style->inverse, style->flash,
+        (unsigned char)previous);
     if (graphics_enabled) {
-        if (zx_gfx_colors((unsigned int)style->ink, (unsigned int)style->paper) < 0 ||
-            zx_gfx_style((unsigned int)style->bright, (unsigned int)style->inverse) < 0 ||
+        if (zx_gfx_colors(attribute & 7u, (attribute >> 3) & 7u) < 0 ||
+            zx_gfx_style((attribute >> 6) & 1u, 0) < 0 ||
             zx_gfx_text_at(print_column, print_row, (const char *)&character, 1,
-                           (unsigned int)(style->over | (style->flash << 1))) < 0)
+                           (unsigned int)(style->over | ((attribute >> 6) & 2u))) < 0)
             return BASIC_GRAPHICS_RANGE;
     } else {
-        unsigned int ink = (unsigned int)style->ink & 7u;
-        unsigned int paper = (unsigned int)style->paper & 7u;
-        if (style->bright) { ink |= 8u; paper |= 8u; }
-        if (style->inverse) { unsigned int swap = ink; ink = paper; paper = swap; }
-        unsigned int attribute = ink | (paper << 4);
-        if (style->over) attribute |= ZX_CONSOLE_PRINT_OVER;
-        if (style->flash) attribute |= ZX_CONSOLE_PRINT_FLASH;
+        unsigned int native_attribute = console_attribute(attribute);
+        if (style->over) native_attribute |= ZX_CONSOLE_PRINT_OVER;
         if (zx_console_draw_at(print_column, print_row, (const char *)&character,
-                               1, attribute) < 0)
+                               1, native_attribute) < 0)
             return BASIC_GRAPHICS_RANGE;
     }
     if (print_row < BASIC_SCREEN_ROWS && print_column < BASIC_SCREEN_COLUMNS)
         basic_screen[print_row][print_column] = character;
     if (print_row < BASIC_SCREEN_ROWS && print_column < BASIC_SCREEN_COLUMNS)
-        basic_attributes[print_row][print_column] = basic_spectrum_attribute(
-            style->ink, style->paper, style->bright, style->inverse, style->flash,
-            basic_attributes[print_row][print_column]);
+        basic_attributes[print_row][print_column] = attribute;
     if (++print_column >= 32) return print_newline();
     return BASIC_OK;
 }
@@ -2305,27 +2476,12 @@ static int print_tab(unsigned int target, const basic_print_style *style) {
 }
 
 static int print_comma(const basic_print_style *style) {
-    if (print_column >= 16) {
-        int error = print_newline();
-        if (error != BASIC_OK) return error;
-    }
-    while (print_column < 16) {
+    /* ROM PO-COMMA/PO-FILL writes spaces, including their attributes. */
+    unsigned int count = 16 - (print_column & 15u);
+    while (count--) {
         int error = print_character(' ', style);
         if (error != BASIC_OK) return error;
     }
-    return BASIC_OK;
-}
-
-static int print_apply_style(const basic_print_style *style) {
-    graphics_ink = style->ink;
-    graphics_paper = style->paper;
-    graphics_bright = style->bright;
-    graphics_inverse = style->inverse;
-    graphics_over = style->over;
-    graphics_flash = style->flash;
-    if (graphics_enabled && (set_graphics_colors() != BASIC_OK ||
-                             set_graphics_style() != BASIC_OK))
-        return BASIC_GRAPHICS_RANGE;
     return BASIC_OK;
 }
 
@@ -2335,12 +2491,7 @@ static int print_contrast_color(int color) {
 }
 
 static void print_set_color(basic_print_style *style, int ink, int color) {
-    if (color == 8) return; /* Spectrum transparent attribute: keep current value. */
-    if (color == 9) {
-        if (ink) style->ink = print_contrast_color(style->paper);
-        else style->paper = print_contrast_color(style->ink);
-        return;
-    }
+    /* Resolve transparent/contrast colors against each destination cell. */
     if (ink) style->ink = color;
     else style->paper = color;
 }
@@ -2359,9 +2510,9 @@ static int print_string_bytes(const char *text, unsigned int length,
             if (character == 16 && value <= 15) print_set_color(style, 1, value);
             else if (character == 17 && value <= 15) print_set_color(style, 0, value);
             else if (character == 18 && (value == 0 || value == 1 || value == 8))
-                style->flash = value == 8 ? style->flash : value;
+                style->flash = value;
             else if (character == 19 && (value == 0 || value == 1 || value == 8))
-                style->bright = value == 8 ? style->bright : value;
+                style->bright = value;
             else if (character == 20 && (value <= 1 || value == 8)) {
                 if (value != 8) style->inverse = value;
             } else if (character == 21 && (value <= 1 || value == 8)) {
@@ -2370,7 +2521,8 @@ static int print_string_bytes(const char *text, unsigned int length,
         } else if (character == 22 && i + 2 < length) {
             unsigned int row = (unsigned char)text[++i];
             unsigned int column = (unsigned char)text[++i];
-            if (row >= print_rows || column >= 32) return BASIC_GRAPHICS_RANGE;
+            if (row >= BASIC_SPECTRUM_TEXT_ROWS || column >= 32)
+                return BASIC_GRAPHICS_RANGE;
             print_row = row;
             print_column = column;
         } else if (character == 23 && i + 2 < length) {
@@ -2444,7 +2596,7 @@ static int execute_print(const char *argument) {
                 long long row, column;
                 int error = parse_pair(control, &row, &column);
                 if (error != BASIC_OK) return error;
-                if (row < 0 || row >= (long long)(graphics_enabled ? 24u : print_rows) ||
+                if (row < 0 || row >= BASIC_SPECTRUM_TEXT_ROWS ||
                     column < 0 || column >= 32)
                     return BASIC_GRAPHICS_RANGE;
                 print_row = (unsigned int)row;
@@ -2465,8 +2617,6 @@ static int execute_print(const char *argument) {
                 color = fixed_round(color);
                 if (color < 0 || color > 15) return BASIC_GRAPHICS_RANGE;
                 print_set_color(&style, item[0] != 'P' && item[0] != 'p', (int)color);
-                error = print_apply_style(&style);
-                if (error != BASIC_OK) return error;
             } else if ((control = command_argument(item, "OVER")) != 0 ||
                        (control = command_argument(item, "FLASH")) != 0 ||
                        (control = command_argument(item, "BRIGHT")) != 0 ||
@@ -2481,17 +2631,15 @@ static int execute_print(const char *argument) {
                     if (value != 8) style.over = (int)value;
                 } else if (item[0] == 'F' || item[0] == 'f') {
                     if (value != 0 && value != 1 && value != 8) return BASIC_GRAPHICS_RANGE;
-                    if (value != 8) style.flash = (int)value;
+                    style.flash = (int)value;
                 } else if (item[0] == 'B' || item[0] == 'b') {
                     if (value != 0 && value != 1 && value != 8) return BASIC_GRAPHICS_RANGE;
-                    if (value != 8) style.bright = (int)value;
+                    style.bright = (int)value;
                 } else {
                     if (value != 0 && value != 1 && value != 8)
                         return BASIC_GRAPHICS_RANGE;
                     if (value != 8) style.inverse = (int)value;
                 }
-                error = print_apply_style(&style);
-                if (error != BASIC_OK) return error;
             } else {
                 char text[BASIC_LINE_TEXT];
                 unsigned int text_length;
@@ -2530,8 +2678,10 @@ static int execute_print(const char *argument) {
         }
         part = cursor + 1;
     }
-    int style_error = print_apply_style(&style);
-    if (style_error != BASIC_OK) return style_error;
+    /* Inline PRINT attributes are temporary; standalone INK/PAPER persist. */
+    if (graphics_enabled && (set_graphics_colors() != BASIC_OK ||
+                             set_graphics_style() != BASIC_OK))
+        return BASIC_GRAPHICS_RANGE;
     if (final_separator != ';' && final_separator != ',' && final_separator != '\'')
         return print_newline();
     return BASIC_OK;
@@ -2545,9 +2695,13 @@ static int parse_input_number(const char *text, long long *value) {
 static int execute_input(const char *argument) {
     while (*argument == ' ') ++argument;
     char prompt[64] = "? ";
-    if (*argument == ';') {
-        ++argument;
-        while (*argument == ' ') ++argument;
+    /* Spectrum syntax is INPUT "prompt";variable. Accept the older local
+     * spelling INPUT ;"prompt";variable as well. */
+    if (*argument == ';' || *argument == '"') {
+        if (*argument == ';') {
+            ++argument;
+            while (*argument == ' ') ++argument;
+        }
         if (*argument++ != '"') return BASIC_SYNTAX_ERROR;
         unsigned int prompt_length = 0;
         while (*argument && *argument != '"') {
@@ -2681,7 +2835,7 @@ static int execute_read(const char *argument) {
             if (index_error != BASIC_OK) return index_error;
             array_target = 1;
         }
-        char item[64];
+        char item[BASIC_STRING_LENGTH];
         int error = read_data_item(item, sizeof(item));
         if (error != BASIC_OK) return error;
         if (string_type) {
@@ -2741,6 +2895,7 @@ static int execute_pause(const char *argument) {
 
     unsigned long start = zx_ticks() / 2;
     for (;;) {
+        if (zx_check_break()) return BASIC_BREAK;
         if (frames != 0 && zx_ticks() / 2 - start >= (unsigned long)frames) break;
         if (zx_get_key() != 0) break;
         __asm__ __volatile__("pause");
@@ -2779,9 +2934,36 @@ static int execute_poke(const char *argument) {
     long long address, value;
     int error = parse_pair(argument, &address, &value);
     if (error != BASIC_OK) return error;
-    if (address < BASIC_UDG_BASE ||
-        address >= BASIC_UDG_BASE + BASIC_UDG_BYTES || value < 0 || value > 255)
+    if (address < 0 || address > 65535 || value < 0 || value > 255)
         return BASIC_ILLEGAL_ARGUMENT;
+    if (address < 16384) return BASIC_OK; /* ROM is read-only. */
+    if (address < 22528) {
+        if (zx_gfx_write_byte((unsigned int)address, (unsigned int)value) < 0)
+            return BASIC_GRAPHICS_RANGE;
+        return BASIC_OK;
+    }
+    if (address >= 22528 && address < 22528 + BASIC_SCREEN_ROWS * BASIC_SCREEN_COLUMNS) {
+        if (zx_gfx_write_attribute((unsigned int)address, (unsigned int)value) < 0)
+            return BASIC_GRAPHICS_RANGE;
+        unsigned int cell = (unsigned int)(address - 22528);
+        basic_attributes[cell / BASIC_SCREEN_COLUMNS][cell % BASIC_SCREEN_COLUMNS] =
+            (unsigned char)value;
+        return BASIC_OK;
+    }
+    if (address == 23693) {
+        graphics_default_attribute = (unsigned char)value;
+        graphics_ink = (int)value & 7;
+        graphics_paper = ((int)value >> 3) & 7;
+        graphics_bright = ((int)value >> 6) & 1;
+        graphics_flash = ((int)value >> 7) & 1;
+        if (set_graphics_colors() != BASIC_OK ||
+            set_graphics_style() != BASIC_OK) return BASIC_GRAPHICS_RANGE;
+        return BASIC_OK;
+    }
+    if (address < BASIC_UDG_BASE) {
+        basic_ram[address] = (unsigned char)value;
+        return BASIC_OK;
+    }
     unsigned int offset = (unsigned int)address - BASIC_UDG_BASE;
     basic_udg[offset] = (unsigned char)value;
     unsigned int glyph = offset / 8;
@@ -2933,6 +3115,7 @@ static const char *error_message(int error) {
     if (error == BASIC_UNDEFINED_FUNCTION) return "?UNDEFINED FUNCTION";
     if (error == BASIC_BAD_FILE_FORMAT) return "?BAD BASIC FILE FORMAT";
     if (error == BASIC_INVALID_FILENAME) return "?INVALID BASIC FILE NAME";
+    if (error == BASIC_TAPE_NAME_NOT_FOUND) return "?TAPE PROGRAM NAME NOT FOUND";
     if (error == BASIC_BREAK) return "?BREAK - CONTINUE IN LINE";
     return "?SYNTAX ERROR";
 }
@@ -2949,8 +3132,8 @@ static void report_error(int error, int line_number) {
         output[length] = message[length];
         ++length;
     }
-    const char suffix[] = " IN LINE ";
-    for (unsigned int i = 0; i < sizeof(suffix) - 1; ++i) output[length++] = suffix[i];
+    const char *suffix = error == BASIC_BREAK ? " " : " IN LINE ";
+    for (unsigned int i = 0; suffix[i]; ++i) output[length++] = suffix[i];
     unsigned int number = (unsigned int)line_number;
     char digits[10];
     unsigned int count = 0;
@@ -3023,6 +3206,55 @@ static int parse_basic_filename(const char *argument, char path[64]) {
     return 1;
 }
 
+static int parse_basic_load_spec(const char *argument, char path[64],
+                                 char tape_name[11]) {
+    while (*argument == ' ') ++argument;
+    tape_name[0] = '\0';
+    if (*argument != '"') return parse_basic_filename(argument, path);
+    ++argument;
+    unsigned int path_length = 0;
+    while (*argument && *argument != '"') {
+        if (path_length + 1 >= 64 || *argument < '!' || *argument > '~') return 0;
+        path[path_length++] = *argument++;
+    }
+    if (path_length == 0 || *argument++ != '"') return 0;
+    path[path_length] = '\0';
+    while (*argument == ' ') ++argument;
+    if (*argument == '\0') return 1;
+    if (*argument++ != ';') return 0;
+    while (*argument == ' ') ++argument;
+    if (*argument++ != '"') return 0;
+    unsigned int name_length = 0;
+    while (*argument && *argument != '"') {
+        if (name_length == 10 || *argument < ' ' || *argument > '~') return 0;
+        char ch = *argument++;
+        tape_name[name_length++] = ch >= 'a' && ch <= 'z'
+            ? (char)(ch - 'a' + 'A') : ch;
+    }
+    if (*argument++ != '"' || name_length == 0) return 0;
+    while (*argument == ' ') ++argument;
+    if (*argument != '\0') return 0;
+    while (name_length && tape_name[name_length - 1] == ' ')
+        --name_length;
+    tape_name[name_length] = '\0';
+    return 1;
+}
+
+static int tap_header_name_matches(const unsigned char *header,
+                                   const char *selected_name) {
+    unsigned int length = string_length(selected_name);
+    unsigned int header_length = 10;
+    while (header_length && header[2 + header_length - 1] == ' ')
+        --header_length;
+    if (length != header_length) return 0;
+    for (unsigned int i = 0; i < length; ++i) {
+        unsigned char ch = header[2 + i];
+        if (ch >= 'a' && ch <= 'z') ch = (unsigned char)(ch - 'a' + 'A');
+        if (ch != (unsigned char)selected_name[i]) return 0;
+    }
+    return 1;
+}
+
 static const char *spectrum_token(unsigned char token) {
     static const char *const tokens[91] = {
         [0x00] = "RND", [0x01] = "INKEY$", [0x02] = "PI",
@@ -3078,7 +3310,26 @@ static int decode_spectrum_line(const unsigned char *source, unsigned int source
             i += 5; /* The preceding decimal spelling is executable text. */
             continue;
         }
+        /* Some Spectrum tape writers preserve the one-byte colour control
+         * codes (INK through OVER) in the tokenized line stream. They are
+         * display attributes, not BASIC syntax; tolerate them outside
+         * literals so a valid program can still be loaded. */
+        if (!quoted && !remark && !data_literal && ch >= 0x10 && ch <= 0x17 &&
+            i + 1 < source_length && source[i + 1] <= 7) {
+            ++i;
+            continue;
+        }
         if (data_literal && ch == ':') data_literal = 0;
+        /* Spectrum tokenized DATA can contain BIN as a real numeric prefix
+         * (e.g. DATA "a",BIN000000011). Preserve it as executable numeric
+         * syntax so READ can parse the following binary literal. */
+        if (data_literal && ch == 0xc4) {
+            static const char binary_prefix[] = "BIN ";
+            if (output + sizeof(binary_prefix) >= BASIC_LINE_TEXT) return -1;
+            for (unsigned int j = 0; j < sizeof(binary_prefix) - 1; ++j)
+                destination[output++] = binary_prefix[j];
+            continue;
+        }
         const char *token = (!quoted && !remark && !data_literal)
             ? spectrum_token(ch) : 0;
         if (token) {
@@ -3086,8 +3337,12 @@ static int decode_spectrum_line(const unsigned char *source, unsigned int source
             /* Spectrum tokenized lines do not require a space before THEN;
              * e.g. IF INKEY$=""THEN GO TO 100. Keep a lexical boundary in
              * the decoded text so the statement parser can find that token. */
-            unsigned int separator = ch == 0xcb && output != 0 &&
-                                     destination[output - 1] != ' ';
+            unsigned char previous = output ? (unsigned char)destination[output - 1] : 0;
+            unsigned int separator = output != 0 && previous != ' ' &&
+                (ch == 0xcb ||
+                 (((previous >= 'A' && previous <= 'Z') ||
+                   (previous >= '0' && previous <= '9') || previous == '$') &&
+                  token[0] >= 'A' && token[0] <= 'Z'));
             if (output + separator + length + 1 >= BASIC_LINE_TEXT) return -1;
             if (separator) destination[output++] = ' ';
             for (unsigned int j = 0; j < length; ++j)
@@ -3139,15 +3394,19 @@ static int load_tokenized_program(const unsigned char *data, unsigned int size,
         if (size - offset == 1 && data[offset] == 0x80 && *staged_count != 0)
             return BASIC_OK; /* Spectrum's end-of-program marker in TAP blocks. */
         if (size - offset >= 2 && data[offset] == 0 && data[offset + 1] == 0) {
-            offset += 2;
-            while (offset < size && data[offset] == 0) ++offset;
-            return offset == size && *staged_count != 0 ? BASIC_OK : BASIC_BAD_FILE_FORMAT;
+            /* A saved line numbered 0 starts with the same two bytes as the
+             * optional zero-filled end marker. Inspect the entire tail
+             * before treating it as padding. */
+            unsigned int end = offset + 2;
+            while (end < size && data[end] == 0) ++end;
+            if (end == size)
+                return *staged_count != 0 ? BASIC_OK : BASIC_BAD_FILE_FORMAT;
         }
         if (size - offset < 4) return BASIC_BAD_FILE_FORMAT;
         unsigned int number = ((unsigned int)data[offset] << 8) | data[offset + 1];
         unsigned int length = data[offset + 2] | ((unsigned int)data[offset + 3] << 8);
         offset += 4;
-        if (number == 0 || number > 9999 || length == 0 || length > size - offset)
+        if (number > 9999 || length == 0 || length > size - offset)
             return BASIC_BAD_FILE_FORMAT;
         char decoded[BASIC_LINE_TEXT];
         int decoded_length = decode_spectrum_line(data + offset, length, decoded);
@@ -3171,10 +3430,11 @@ static int spectrum_tap_checksum_valid(const unsigned char *block,
     return checksum == 0;
 }
 
-static int load_tap_program(unsigned int size, unsigned int *staged_count) {
+static int load_tap_program(unsigned int size, unsigned int *staged_count,
+                            const char *selected_name) {
     unsigned int offset = 0;
     unsigned int data_length = 0, program_length = 0;
-    int pending_program_header = 0;
+    int pending_program_header = 0, pending_program_selected = 0;
     while (offset < size) {
         if (size - offset < 2) return BASIC_BAD_FILE_FORMAT;
         unsigned int block_length = read_le_word(
@@ -3189,7 +3449,10 @@ static int load_tap_program(unsigned int size, unsigned int *staged_count) {
             program_length = read_le_word(block + 16);
             pending_program_header = program_length != 0 &&
                                      program_length <= data_length;
-        } else if (block[0] == 0xff && pending_program_header) {
+            pending_program_selected = pending_program_header &&
+                (!selected_name[0] || tap_header_name_matches(block, selected_name));
+        } else if (block[0] == 0xff && pending_program_header &&
+                   pending_program_selected) {
             pending_program_header = 0;
             if (!spectrum_tap_checksum_valid(block, block_length) ||
                 block_length - 2 != data_length || program_length > data_length)
@@ -3197,15 +3460,17 @@ static int load_tap_program(unsigned int size, unsigned int *staged_count) {
             return load_tokenized_program(block + 1, program_length, staged_count);
         } else {
             pending_program_header = 0;
+            pending_program_selected = 0;
         }
         offset += block_length;
     }
-    return BASIC_BAD_FILE_FORMAT;
+    return selected_name[0] ? BASIC_TAPE_NAME_NOT_FOUND : BASIC_BAD_FILE_FORMAT;
 }
 
 static int load_program(const char *argument) {
     char path[64];
-    if (!parse_basic_filename(argument, path)) return BASIC_INVALID_FILENAME;
+    char tape_name[11];
+    if (!parse_basic_load_spec(argument, path, tape_name)) return BASIC_INVALID_FILENAME;
     int size = zx_read_file(path, basic_file_buffer, sizeof(basic_file_buffer));
     if (size < 0) return BASIC_FILE_ERROR;
 
@@ -3225,7 +3490,7 @@ static int load_program(const char *argument) {
     int looks_like_tap = size >= 21 && read_le_word(file_bytes) == 19 &&
                          file_bytes[2] == 0 && file_bytes[3] == 0;
     if (looks_like_tap) {
-        int error = load_tap_program((unsigned int)size, &staged_count);
+        int error = load_tap_program((unsigned int)size, &staged_count, tape_name);
         if (error != BASIC_OK) return error;
         goto loaded_program;
     }
@@ -3581,7 +3846,7 @@ static int find_matching_next(unsigned int for_pc, unsigned int variable,
                 unsigned int next_variable;
                 if (parse_next(command_argument(execution[i].text, "NEXT"),
                                &next_variable) != BASIC_OK) continue;
-                if (next_variable == variable) {
+                if (next_variable == variable || next_variable == BASIC_VARIABLES) {
                     fallback = i;
                     found = have_fallback = 1;
                 } else if (found) {
@@ -3754,7 +4019,7 @@ static void execute_program(void) {
                 report_error(BASIC_FOR_WITHOUT_NEXT, (int)execution[pc].number);
                 return;
             }
-            int enters = step > 0 ? start <= limit : start >= limit;
+            int enters = step >= 0 ? start <= limit : start >= limit;
             if (!enters) {
                 pc = next_pc + 1;
                 continue;
@@ -3787,6 +4052,7 @@ static void execute_program(void) {
                 return;
             }
             basic_loop *loop = &loops[loop_depth - 1];
+            if (variable == BASIC_VARIABLES) variable = loop->variable;
             if (loop->variable != variable) {
                 report_error(BASIC_LOOP_MISMATCH, (int)execution[pc].number);
                 return;
@@ -3797,7 +4063,7 @@ static void execute_program(void) {
                 return;
             }
             variables[variable] = value;
-            int repeat = loop->step > 0 ? value <= loop->limit : value >= loop->limit;
+            int repeat = loop->step >= 0 ? value <= loop->limit : value >= loop->limit;
             if (repeat) {
                 pc = loop->for_pc + 1;
             } else {
@@ -3908,6 +4174,19 @@ static void execute_program(void) {
         unsigned int target = 0;
         int error = execute_statement(execution[pc].text, &jump, &target);
         if (error != BASIC_OK) {
+            if (error == BASIC_BREAK) {
+                continuation_pc = pc;
+                continuation_steps = steps;
+                continuation_loop_depth = loop_depth;
+                continuation_return_depth = return_depth;
+                for (unsigned int i = 0; i < loop_depth; ++i)
+                    continuation_loops[i] = loops[i];
+                for (unsigned int i = 0; i < return_depth; ++i) {
+                    continuation_returns[i] = returns[i];
+                    continuation_return_loop_depths[i] = return_loop_depths[i];
+                }
+                continuation_valid = 1;
+            }
             report_error(error, (int)execution[pc].number);
             return;
         }
@@ -3934,10 +4213,8 @@ static void execute_program(void) {
         }
         if (jump) {
             int destination = find_execution_line(target);
-            if ((unsigned int)destination >= execution_count) {
-                report_error(BASIC_NO_SUCH_LINE, (int)execution[pc].number);
-                return;
-            }
+            /* GO TO beyond the final line is normal Spectrum termination. */
+            if ((unsigned int)destination >= execution_count) return;
             unsigned int target_pc = (unsigned int)destination;
             while (loop_depth != 0) {
                 basic_loop *loop = &loops[loop_depth - 1];
@@ -3955,7 +4232,7 @@ void zx_main(void) {
     static const char banner[] = "ZX FUSION BASIC - HELP, LIST, RUN, CONTINUE, NEW, EXIT";
     static const char help1[] = "LET PRINT LPRINT INPUT IF GOTO GO TO GOSUB RETURN FOR NEXT STOP CONTINUE PAUSE";
     static const char help2[] = "BEEP RANDOMIZE DATA READ RESTORE DIM DEF FN LEN CODE CHR$ STR$ VAL RND";
-    static const char help3[] = "INKEY$ LOAD SAVE ERASE PWD BORDER INK PAPER FLASH OVER CLS AT PLOT DRAW";
+    static const char help3[] = "IN INKEY$ LOAD SAVE ERASE PWD BORDER INK PAPER FLASH OVER CLS AT PLOT DRAW";
     static const char help4[] = "BREAK: CTRL+C BRIGHT INVERSE CIRCLE POINT TAB LIST LLIST RUN NEW EXIT";
     static const char syntax[] = "SYNTAX ERROR - TYPE HELP";
     static const char deleted[] = "LINE DELETED";

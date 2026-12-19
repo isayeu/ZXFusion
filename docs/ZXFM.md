@@ -35,8 +35,13 @@ Entries are sorted with directories first, then names alphabetically, ignoring
 ASCII letter case.
 
 - Arrow keys move the selection in the active panel; Tab switches panels.
-- Enter opens a directory or loads a selected `.BAS` file in BASIC. F3 previews
-  any file; F4 opens `.BAS` in BASIC for editing.
+- Enter opens a directory, loads a selected `.BAS` or `.TAP` file in BASIC, runs
+  a `.SNA`/`.Z80` snapshot, displays a 6912-byte `.SCR` screen, or boots a
+  16 KiB 48K or 32 KiB 128K `.ROM` in the
+  separate ZX48 Spectrum process. Escape exits ZX48 and returns to ZXFM with
+  both panel directories and selections restored. F3 previews text files and
+  identifies binary TAP, snapshot, screen, and ROM images; F4 opens a BASIC or TAP
+  program in BASIC for editing/loading.
 - F9 shows the selected item's name, kind, and size in bytes. Directories
   report their type; their aggregate contents are not scanned for a total size.
 - F2 renames the selected file or directory in place. Enter a new 8.3 name in

@@ -3,6 +3,148 @@
 This file records the major ZX Fusion development milestones. The dates mark
 the state of the project snapshot, not a promise of release stability.
 
+## 2026-12-19 — Direct Spectrum screens and ROM images
+
+- Restore original Spectrum +2 `.Z80` snapshots with their own ROM image,
+  including hardware-mode 12 and modified 128K headers. Preserve the +2 model
+  when saving a version-3 `.Z80` snapshot. Add `ROMPLUS2` and a bundled,
+  separately licensed `PLUS2.ROM` for direct +2 BASIC boot.
+- Preserve the video-frame T-state position in version-3 `.Z80` snapshots.
+  Resume the remaining part of the frame before the next interrupt and align
+  floating-bus reads with the restored phase. Older snapshot formats retain
+  frame-start timing.
+- Model 48K/128K ULA floating-bus reads on unattached odd ports. Return the
+  active bitmap or attribute byte from the selected screen bank at display
+  fetch T-states, with `0xFF` during idle periods; preserve Kempston and AY
+  device reads.
+- Save uncompressed version-3 48K/128K `.Z80` snapshots with F6 to new
+  numbered files in `/HOME`. Preserve CPU PC without using stack RAM and
+  include 128K paging and AY register state.
+- Save a running ZX48 machine with F5 to a new numbered `.SNA` file in
+  `/HOME`, supporting 48K and 128K RAM layouts. Show the path or disk/stack
+  error on screen, leave emulated RAM untouched, and expand atomic file
+  replacement to the existing 256 KiB read limit so snapshots fit.
+- Give 128K AY tone registers an audible, single-voice PC-speaker fallback.
+  Apply register masks, approximate envelope level per frame, choose the
+  loudest enabled tone channel, and let an active ULA beeper take priority.
+  Full three-channel PCM mixing and noise remain pending.
+- Bundle the original 48K and 128K Spectrum ROMs in `vdisk/` for ZX48.
+  Document their source, hashes, and separate Amstrad redistribution permission
+  in `docs/ROM_LICENSE.md`; they are not covered by ZX Fusion's MIT license.
+- Open a separately supplied `.ROM` directly from ZXFM or the ZX48 path prompt.
+  Select 48K for exactly 16,384 bytes and 128K for exactly 32,768 bytes;
+  reject other sizes before launch from ZXFM. Keep `ROM` and `ROM128` commands
+  for default image locations and restore ZXFM navigation after exit.
+
+- Accept valid 128K `.SNA` snapshots with a stack pointer outside RAM and
+  snapshots whose saved PC is zero. Keep the 48K SNA RAM-stack check because
+  that format recovers PC from the stack. Extended `.Z80` snapshots likewise
+  permit PC zero; missing ROM images remain a runtime limitation.
+- Display standard 6912-byte Spectrum `.SCR` screens through ZX48, directly
+  from ZXFM or by entering their path at the ZX48 prompt. Reject invalid
+  lengths, keep the image visible until Escape/Ctrl+C, and generate a sample
+  `Z80DEMO.SCR`. Report unsupported file types explicitly.
+
+## 2026-12-16 — Initial 48K Z80 snapshot runtime
+
+- Open `.SNA` and `.Z80` snapshots directly with Enter in ZXFM. The kernel
+  hands the selected path to the separate ZX48 process and restores both ZXFM
+  panels when it exits. F3 identifies snapshot files without showing binary
+  bytes as text; oversized snapshots are refused before launch.
+- Add ZX Spectrum 128K RAM paging through port `0x7FFD`, shadow-screen
+  selection, ROM bank selection and paging lock. Load plain 128K `.SNA` and
+  version 2/3 `.Z80` snapshots, and boot an optional 32 KiB `128.ROM` with
+  `ROM128`. Keep AY register state; audio synthesis remains pending. Increase
+  the read-file limit to 256 KiB for 128K snapshots.
+- Add ZX48 `TZX` pulse playback for standard/turbo data, pure tone, pulse
+  sequences, pure data, timed pauses, and signal-level blocks. Validate the
+  whole image and reject unsupported control flow and recordings instead of
+  silently skipping their signals. F9 starts or rewinds mounted pulse tapes.
+- Add ZX48 `PULSE` mode for standard TAP cassette playback. It feeds timed
+  pilot, sync, data, and pause intervals to bit 6 of even-port reads, starting
+  at the ROM's first LD-BYTES call. Keep `TAPE` as the fast-load option.
+- Add ZX48 reset boot from a separately supplied 16 KiB 48K ROM. Enter `ROM`
+  for the standard ROM locations or an absolute `.ROM` path to run the original
+  Spectrum BASIC; reject missing and incorrectly sized images.
+- Add ZX48 `TAPE` mode, which mounts a standard TAP and feeds blocks to the
+  ROM's LD-BYTES routine for LOAD/VERIFY. This covers ROM BASIC loaders while
+  leaving cassette pulse timing and custom tape loaders for later work.
+- Add a process-owned, nonblocking PC-speaker tone syscall. ZX48 estimates
+  periodic beeper pitch from ULA port bit 4 transitions per frame and releases
+  the tone on exit or fault. Exact waveforms and AY audio remain pending.
+- Add `ZX48.ELF` as an isolated user application that restores and executes
+  48K `.SNA` snapshots in private memory. It connects Z80 I/O to the Spectrum
+  keyboard and border, submits the bitmap and attributes as a frame, and paces
+  execution at 50 Hz. Escape and Ctrl+C return to the shell.
+- Import the MIT-licensed `superzazu/z80` CPU core with full 16-bit I/O ports
+  and freestanding guest support. Preserve its license and source provenance.
+- Add a bulk 6912-byte screen syscall and a ROM-independent demo snapshot.
+  The VM runs the demo's Z80 drawing code; full Spectrum hardware and ROM
+  compatibility are still in development.
+- Add validated direct loading of standard CODE header/data pairs from TAP
+  files. Multiple CODE blocks are copied into private 48K RAM and execution
+  starts at the first load address. A generated `Z80DEMO.TAP` exercises the
+  path without a ROM. Cassette pulse playback and BASIC loaders remain future
+  work.
+- Load 48K `.Z80` snapshots (versions 1, 2, and 3), including ED ED compressed
+  RAM and raw or compressed 16K pages. Reject incomplete page sets and hardware
+  modes that ZX48 does not emulate. Generate v1 and v3 demo snapshots.
+- Emulate Kempston joystick reads on port `0x1F` and its aliases, mapping PC
+  cursor/keypad directions and Space/Right Ctrl to the five active-high bits.
+  Sinclair joystick modes remain available through Spectrum digit keys. A
+  generic game-controls syscall keeps Kempston port decoding in ZX48/BASIC,
+  rather than adding that port to the kernel.
+- Move Spectrum keyboard row and port decoding into a shared user-space module
+  used by ZX48 and BASIC. Add a generic 256-key held-state snapshot syscall;
+  PC arrows synthesize the Spectrum CAPS SHIFT cursor combinations. Keep the
+  older keyboard-port syscall for existing binaries.
+- Anchor ZX48 frame boundaries to absolute Z80 T-state deadlines and sample
+  each ULA interrupt as a short pulse. This prevents instruction overshoot
+  from accumulating across frames and prevents a missed interrupt from firing
+  later after `EI`.
+- Keep ZX48's Escape exit responsive while Spectrum programs continuously
+  poll keyboard or joystick ports by checking the held-key snapshot instead
+  of relying on a raw key event that guest input polling can consume.
+- Model keyboard matrix ghosting for multi-key combinations in the shared
+  ZX48/BASIC port decoder, including CAPS SHIFT + B + V appearing as Space.
+- Record potentially useful upstream implementations and license boundaries
+  in `docs/UPSTREAM_RESEARCH.md`.
+
+## 2026-12-16 — Spectrum BASIC memory and keyboard compatibility
+
+- Add private 64 KiB Spectrum address space for BASIC `PEEK`/`POKE`, while
+  mapping bitmap and attribute bytes to the live display and preserving UDGs.
+  `POKE 23693` now updates permanent `ATTR_P` colors.
+- Implement `IN` on Spectrum keyboard matrix ports using held PC keys. Add
+  active-low row selection and Shift/Ctrl mappings for CAPS/SYMBOL SHIFT.
+- Accept longer `DATA` items, preserve lexical boundaries before tokenized
+  keywords, evaluate chained numeric comparisons and Spectrum string `AND`.
+  These let the original SPACE10.TAP initialize and enter its game loop.
+- Add original SPACE10.TAP integration coverage alongside Snake10 and the
+  BASIC numeric regressions.
+
+## 2026-12-15 — Snake TAP compatibility and CPU context fixes
+
+- Accept tokenized TAP programs beginning with line 0, including SPACE10.TAP;
+  distinguish the line number from a zero-filled end marker.
+- Preserve x87/SSE registers and MXCSR across exceptions, IRQs, syscalls and
+  process switches. Lazy BSS page faults no longer corrupt vectorized BASIC
+  screen initialization. Give the scheduler idle loop its own stack to prevent
+  resumed syscalls from overwriting idle frames. Clear kernel BSS explicitly
+  on warm and cold boots.
+- Fix PRINT comma padding, temporary attributes, transparent cell colors and
+  permanent colors retained by CLS/RUN. Use Spectrum black-on-white defaults.
+- Share native console attributes with PEEK/POKE and ATTR; recolor retained
+  character shapes when attribute RAM changes. Initialize attribute RAM to
+  black ink on white paper at boot.
+- Accept SCREEN$/ATTR reads on all 24 rows and finish GO TO beyond the final
+  program line normally.
+- Evaluate numeric function expressions in direct PRINT (including PEEK and
+  PI) instead of emitting their source text.
+- Add original Snake10 TAP integration coverage for wall collisions, steering,
+  food, screen colors and repeated runs, plus an optional guest FPU context
+  diagnostic.
+
 ## 2026-12-12 — Development snapshot
 
 - Enable ChaCha20-Poly1305 in SSH negotiation after fixing the inbound parser

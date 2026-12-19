@@ -35,10 +35,14 @@ static mc_panel panels[2];
 static unsigned char marked[2][MC_MAX_ENTRIES];
 static int active_panel;
 static char status_line[64] = "ARROWS MOVE  TAB SWITCH  ENTER OPEN  F3 VIEW";
-static char file_buffer[ZX_SYS_FILE_MAX];
+static char file_buffer[ZX_SYS_READ_MAX];
 static unsigned int draw_row;
 
 static int is_basic_file(const zx_dir_entry *entry);
+static int is_tap_file(const zx_dir_entry *entry);
+static int is_snapshot_file(const zx_dir_entry *entry);
+static int is_screen_file(const zx_dir_entry *entry);
+static int is_rom_file(const zx_dir_entry *entry);
 static int is_key(int key, char upper, char lower);
 static void copy_text(char *target, const char *source, unsigned int capacity);
 
@@ -184,7 +188,10 @@ static void draw_entry(char line[MC_LINE_WIDTH + 1], unsigned int offset,
         ++i;
     }
     const char *kind = entry->is_directory ? "DIR" :
-        (is_basic_file(entry) ? "BASIC" : "FILE");
+        (is_basic_file(entry) ? "BASIC" :
+         is_snapshot_file(entry) ? "SNAP" :
+         is_screen_file(entry) ? "SCREEN" :
+         is_rom_file(entry) ? "ROM" : "FILE");
     if (!entry->is_directory) {
         unsigned int name_length = text_length(entry->name);
         if (name_length >= 4 && entry->name[name_length - 1] == 'F' &&
@@ -385,7 +392,10 @@ static void show_item_information(const mc_panel *panel) {
     }
     const zx_dir_entry *entry = &panel->entries[panel->selected];
     const char *kind = entry->is_directory ? "DIRECTORY" :
-                       is_basic_file(entry) ? "BASIC PROGRAM" : "FILE";
+                       is_basic_file(entry) ? "BASIC PROGRAM" :
+                       is_snapshot_file(entry) ? "SPECTRUM SNAPSHOT" :
+                       is_screen_file(entry) ? "SPECTRUM SCREEN" :
+                       is_rom_file(entry) ? "SPECTRUM ROM" : "FILE";
     if (!entry->is_directory) {
         unsigned int length = text_length(entry->name);
         if (length >= 4 && entry->name[length - 4] == '.' &&
@@ -453,6 +463,37 @@ static void show_file(const mc_panel *panel) {
     char path[64];
     if (!make_child_path(path, panel->path, entry->name)) {
         set_status("PATH TOO LONG");
+        return;
+    }
+    if (is_tap_file(entry) || is_snapshot_file(entry) ||
+        is_screen_file(entry) || is_rom_file(entry)) {
+        const char *description = is_screen_file(entry) ?
+            "BINARY ZX SPECTRUM 6912-BYTE SCREEN" :
+            is_snapshot_file(entry) ? "BINARY ZX SPECTRUM SNA/Z80 SNAPSHOT" :
+            is_rom_file(entry) ? "BINARY ZX SPECTRUM 48K/128K ROM" :
+            "BINARY ZX SPECTRUM CASSETTE IMAGE";
+        const char *action = is_screen_file(entry) ?
+            "ENTER IN FILE LIST DISPLAYS THIS SCREEN IN ZX48" :
+            is_snapshot_file(entry) ? "ENTER IN FILE LIST RUNS THIS SNAPSHOT IN ZX48" :
+            is_rom_file(entry) ? "ENTER IN FILE LIST BOOTS THIS ROM IN ZX48" :
+            "ENTER IN FILE LIST LOADS THIS TAPE IN BASIC";
+        static const char prompt[] = "PRESS ANY KEY TO RETURN";
+        char line[MC_LINE_WIDTH + 1];
+        if (zx_console_clear() < 0) zx_exit();
+        draw_row = 0;
+        blank_line(line);
+        set_line_text(line, 0, entry->name, MC_LINE_WIDTH);
+        emit_line(line, MC_LINE_WIDTH, MC_BLACK, MC_CYAN);
+        blank_line(line);
+        set_line_text(line, 0, description, MC_LINE_WIDTH);
+        emit_line(line, MC_LINE_WIDTH, MC_WHITE, MC_BLUE);
+        blank_line(line);
+        set_line_text(line, 0, action, MC_LINE_WIDTH);
+        emit_line(line, MC_LINE_WIDTH, MC_WHITE, MC_BLUE);
+        blank_line(line);
+        set_line_text(line, 0, prompt, MC_LINE_WIDTH);
+        emit_line(line, MC_LINE_WIDTH, MC_WHITE, MC_BRIGHT_BLUE);
+        while (zx_get_key() == 0) __asm__ __volatile__("pause");
         return;
     }
     int size = zx_read_file(path, file_buffer, sizeof(file_buffer));
@@ -549,12 +590,47 @@ static int is_basic_file(const zx_dir_entry *entry) {
            entry->name[length - 1] == 'S';
 }
 
+static int is_tap_file(const zx_dir_entry *entry) {
+    unsigned int length = text_length(entry->name);
+    return length >= 4 && entry->name[length - 4] == '.' &&
+           entry->name[length - 3] == 'T' && entry->name[length - 2] == 'A' &&
+           entry->name[length - 1] == 'P';
+}
+
+static int is_snapshot_file(const zx_dir_entry *entry) {
+    unsigned int length = text_length(entry->name);
+    return length >= 4 && entry->name[length - 4] == '.' &&
+        ((entry->name[length - 3] == 'S' && entry->name[length - 2] == 'N' &&
+          entry->name[length - 1] == 'A') ||
+         (entry->name[length - 3] == 'Z' && entry->name[length - 2] == '8' &&
+          entry->name[length - 1] == '0'));
+}
+
+static int is_screen_file(const zx_dir_entry *entry) {
+    unsigned int length = text_length(entry->name);
+    return length >= 4 && entry->name[length - 4] == '.' &&
+           entry->name[length - 3] == 'S' && entry->name[length - 2] == 'C' &&
+           entry->name[length - 1] == 'R';
+}
+
+static int is_rom_file(const zx_dir_entry *entry) {
+    unsigned int length = text_length(entry->name);
+    return length >= 4 && entry->name[length - 4] == '.' &&
+           entry->name[length - 3] == 'R' && entry->name[length - 2] == 'O' &&
+           entry->name[length - 1] == 'M';
+}
+
+static int is_loadable_basic_file(const zx_dir_entry *entry) {
+    return is_basic_file(entry) || is_tap_file(entry);
+}
+
 static void open_basic(const mc_panel *panel) {
     char path[64];
     if (panel->selected < 0 || panel->selected >= panel->count ||
         panel->entries[panel->selected].is_directory ||
-        !is_basic_file(&panel->entries[panel->selected]) || !selected_path(path, panel)) {
-        set_status("SELECT A BAS PROGRAM");
+        !is_loadable_basic_file(&panel->entries[panel->selected]) ||
+        !selected_path(path, panel)) {
+        set_status("SELECT A BAS OR TAP PROGRAM");
         return;
     }
     if (save_session_state() < 0) {
@@ -563,6 +639,41 @@ static void open_basic(const mc_panel *panel) {
     }
     if (zx_basic_open(path) < 0) {
         set_status("CANNOT OPEN BASIC FILE");
+        return;
+    }
+    zx_exit();
+}
+
+static void open_spectrum_file(const mc_panel *panel) {
+    char path[64];
+    if (!selected_path(path, panel) ||
+        (!is_snapshot_file(&panel->entries[panel->selected]) &&
+         !is_screen_file(&panel->entries[panel->selected]) &&
+         !is_rom_file(&panel->entries[panel->selected]))) {
+        set_status("SELECT A SNA, Z80, SCR OR ROM FILE");
+        return;
+    }
+    if (is_screen_file(&panel->entries[panel->selected]) &&
+        panel->entries[panel->selected].size != 6912) {
+        set_status("SCR SCREEN MUST BE EXACTLY 6912 BYTES");
+        return;
+    }
+    if (is_rom_file(&panel->entries[panel->selected]) &&
+        panel->entries[panel->selected].size != 16384 &&
+        panel->entries[panel->selected].size != 32768) {
+        set_status("ROM MUST BE 16384 OR 32768 BYTES");
+        return;
+    }
+    if (panel->entries[panel->selected].size > ZX_SYS_READ_MAX) {
+        set_status("SPECTRUM FILE EXCEEDS 256 KIB LIMIT");
+        return;
+    }
+    if (save_session_state() < 0) {
+        set_status("CANNOT SAVE FILE MANAGER STATE");
+        return;
+    }
+    if (zx_spectrum_open(path) < 0) {
+        set_status("CANNOT OPEN SPECTRUM FILE");
         return;
     }
     zx_exit();
@@ -731,7 +842,7 @@ void zx_main(void) {
         for (unsigned int panel = 0; panel < 2; ++panel)
             for (unsigned int i = 0; i < MC_MAX_ENTRIES; ++i)
                 marked[panel][i] = state.marked[panel][i];
-        set_status("RETURNED FROM BASIC");
+        set_status("RETURNED FROM PROGRAM");
     } else {
         if (zx_getcwd(panels[0].path, sizeof(panels[0].path)) < 0 ||
             (panels[0].path[0] == '/' && panels[0].path[1] == '\0'))
@@ -773,7 +884,13 @@ void zx_main(void) {
         } else if (key == '\n') {
             if (panel->selected >= 0 && panel->selected < panel->count &&
                 !panel->entries[panel->selected].is_directory &&
-                is_basic_file(&panel->entries[panel->selected])) open_basic(panel);
+                is_loadable_basic_file(&panel->entries[panel->selected])) open_basic(panel);
+            else if (panel->selected >= 0 && panel->selected < panel->count &&
+                     !panel->entries[panel->selected].is_directory &&
+                     (is_snapshot_file(&panel->entries[panel->selected]) ||
+                      is_screen_file(&panel->entries[panel->selected]) ||
+                      is_rom_file(&panel->entries[panel->selected])))
+                open_spectrum_file(panel);
             else activate_selection(panel);
         } else if (key == ZX_KEY_F3) {
             show_file(panel);

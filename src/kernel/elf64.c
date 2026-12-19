@@ -81,9 +81,12 @@ int elf64_validate(const void *image, zx_u64 image_size) {
     return executable_entry_found;
 }
 
-int elf64_load(const void *image, zx_u64 image_size, zx_u64 *entry) {
+int elf64_load(const void *image, zx_u64 image_size, zx_u64 *entry,
+               elf64_lazy_range *lazy_ranges, unsigned int lazy_capacity,
+               unsigned int *lazy_count) {
     loaded_page_count = 0;
-    if (!elf64_validate(image, image_size) || entry == 0) return 0;
+    if (lazy_count != 0) *lazy_count = 0;
+    if (!elf64_validate(image, image_size) || entry == 0 || lazy_count == 0) return 0;
     const elf64_header *header = (const elf64_header *)image;
     const elf64_program *programs = (const elf64_program *)((const zx_u8 *)image + header->program_offset);
     for (zx_u16 i = 0; i < header->program_count; ++i) {
@@ -94,7 +97,15 @@ int elf64_load(const void *image, zx_u64 image_size, zx_u64 *entry) {
             return 0;
         zx_u64 first = program->virtual_address & ~4095ULL;
         zx_u64 last = (program->virtual_address + program->memory_size + 4095ULL) & ~4095ULL;
-        for (zx_u64 address = first; address < last; address += 4096) {
+        zx_u64 file_end = program->virtual_address + program->file_size;
+        zx_u64 lazy_start = (file_end + 4095ULL) & ~4095ULL;
+        if (lazy_start < first) lazy_start = first;
+        if (lazy_start > last) lazy_start = last;
+
+        /* Keep the file-backed portion and its final partial page eager. Pure
+           zero-fill pages are mapped on their first user-mode page fault. */
+        zx_u64 eager_end = lazy_start;
+        for (zx_u64 address = first; address < eager_end; address += 4096) {
             if (loaded_page_count >= sizeof(loaded_pages) / sizeof(loaded_pages[0])) {
                 elf64_unload();
                 return 0;
@@ -127,6 +138,18 @@ int elf64_load(const void *image, zx_u64 image_size, zx_u64 *entry) {
             loaded_pages[loaded_page_count].virtual_address = address;
             loaded_pages[loaded_page_count].physical_address = (zx_u64)page;
             ++loaded_page_count;
+        }
+        if (lazy_start < last) {
+            if (lazy_ranges == 0 || *lazy_count >= lazy_capacity) {
+                elf64_unload();
+                *lazy_count = 0;
+                return 0;
+            }
+            elf64_lazy_range *range = &lazy_ranges[(*lazy_count)++];
+            range->start = lazy_start;
+            range->end = last;
+            range->writable = (program->flags & 2) != 0;
+            range->executable = (program->flags & 1) != 0;
         }
     }
     *entry = header->entry;

@@ -13,6 +13,16 @@ The Spectrum target defines the software-visible machine. The Linux reference
 defines how users navigate and run the system. ZX Fusion is not a Linux
 distribution and this direction does not require the Linux or POSIX ABI.
 
+Spectrum CPU, ROM, ports, tape and model-specific hardware belong to user-space
+compatibility processes such as `ZX48.ELF`. The native kernel supplies generic
+memory, scheduling, file, display and input services. For example, the kernel
+reports held keyboard scan codes and local game controls. A shared user-space
+module maps them to Spectrum keyboard rows and the Kempston port for ZX48 and
+BASIC. The older Spectrum keyboard matrix syscall remains for existing binary
+compatibility. Spectrum bitmap rendering still contains compatibility behavior
+in the kernel and is a migration candidate as the user-space device model
+matures.
+
 ## System organization
 
 - A single root namespace contains system files, applications, and mounted
@@ -27,8 +37,8 @@ distribution and this direction does not require the Linux or POSIX ABI.
   allowing files and lifecycle to follow the host OS model.
 
 These are architectural goals. Current limitations, including the FAT16
-filesystem, read-only `/MNT/VDISK` snapshot, partial BASIC compatibility, and lack
-of a Z80 emulator, are documented in the relevant subsystem guides.
+filesystem, read-only `/MNT/VDISK` snapshot, partial BASIC compatibility, and
+the early 48K Z80 runtime, are documented in the relevant subsystem guides.
 
 ## Spectrum compatibility path
 
@@ -38,15 +48,17 @@ programs, not only by using familiar command names. The staged work is:
 1. Complete BASIC language, keyboard, screen, graphics, and sound behavior.
 2. Define compatible file and tape-image loading and saving without exposing
    host hardware addresses directly to programs.
-3. Add a Z80 execution environment with Spectrum memory and I/O behavior so
-   machine-code programs can use the expected 48K environment.
+3. Expand the initial 48K Z80 execution environment with accurate Spectrum
+   memory, I/O, ROM, timing, tape loading, and sound behavior.
 4. Extend the model for 128K memory paging and hardware, then use a compatibility
    suite to find remaining timing and peripheral differences.
 
-The first stage is in progress. The BASIC feature matrix is maintained in
-[BASIC compatibility](BASIC_COMPATIBILITY.md). No later stage should be
-described as implemented until its behavior is available and checked in the
-system.
+The first stage is in progress; stage 3 has an initial `.SNA` and direct CODE
+`.TAP` runner. The BASIC feature matrix is maintained in
+[BASIC compatibility](BASIC_COMPATIBILITY.md). The
+[Fuse reference review](FUSE_REFERENCE.md) records useful implementation
+boundaries and licensing constraints. The [ZX48 runtime](ZX48_RUNTIME.md)
+describes the verified Z80 execution path and missing hardware behavior.
 
 ## Linux-inspired system path
 
@@ -55,3 +67,48 @@ process scheduler are the base for a more complete hierarchy. Future storage
 and application work should preserve one path namespace and explicit mount
 points. Future compatibility runtimes should remain user processes and use
 kernel services for storage, scheduling, and devices.
+
+## Process and CPU model
+
+The current scheduler is preemptive and switches among user processes on one
+CPU. It does not yet provide threads within a process or symmetric
+multiprocessing (SMP). Kernel services and device drivers use shared global
+state without SMP locks, so starting multiple cores before introducing locking
+and per-CPU state would risk races and memory corruption.
+
+The next safe concurrency stages are: add per-CPU scheduler/interrupt state and
+kernel spinlocks; parse ACPI MADT and initialize local APICs; bring up secondary
+CPUs and schedule processes across them; then add process-shared address spaces
+and thread lifecycle APIs. Threads should be built on a multi-core-safe process
+model, not enabled by treating existing processes as threads.
+
+ELF user processes now map file-backed pages at load time and defer pure BSS
+zero-fill pages until first access. The page-fault handler allocates and clears
+the requested page, checks the segment's write/execute permissions, and resumes
+the interrupted user context. System-call pointer validation also materializes
+lazy pages before the kernel reads or writes those buffers. This reduces
+startup allocation for programs with large static buffers while preserving
+zero-initialized memory semantics.
+
+### Interrupt register preservation
+
+Every exception, IRQ and system-call frame has an aligned 512-byte FXSAVE64
+image immediately below its existing general-register frame. FXRSTOR64 restores
+x87, MXCSR and all sixteen XMM registers before returning or selecting another
+process. Newly created tasks start with an empty x87 stack, zero XMM registers
+and default control words. This also protects compiler-generated SSE copies
+when a lazy BSS page fault occurs in the middle of a user instruction stream.
+AVX/XSAVE state is not supported by this context format. The scheduler idle loop
+uses a dedicated stack, so a resumed process cannot overwrite a suspended
+idle frame with its next syscall.
+
+The raw kernel binary excludes the NOLOAD BSS section. Kernel entry explicitly
+zeros that section on every boot, including warm resets.
+
+For guest verification, `make fpu-context-app` builds `build/FPUTEST.ELF`.
+Copy it to `vdisk/` before starting the VM and run
+`RUN /MNT/VDISK/FPUTEST.ELF` alongside the background SSHD. It must report
+`FPU CONTEXT PASS` after checking lazy allocation, IRQ preemption, system calls
+and sleeps. `make test-basic-snake` runs the unmodified external
+`vdisk/SNAKE10.TAP` through the host interpreter/display model, checking walls,
+input, food and repeated RUN in both display modes.

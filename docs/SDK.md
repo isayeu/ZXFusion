@@ -40,6 +40,7 @@ shell resumes after the last process exits or faults.
 | `int zx_inkey(void)` | 27 | Returns a held printable key without consuming it only when exactly one non-modifier key is down; returns `0` when none, a non-printing key, or multiple keys are held. PC arrows are represented by Spectrum cursor digits `5`–`8`. |
 | `int zx_check_break(void)` | 28 | Consumes pending keyboard scans and reports whether Ctrl+C was pressed. |
 | `int zx_beep(unsigned int frequency_hz, unsigned int ticks)` | 26 | Plays a blocking PC-speaker tone; time is measured in 100 Hz PIT ticks. |
+| `int zx_tone(unsigned int frequency_hz)` | 77 | Sets a nonblocking 20–20,000 Hz PC-speaker tone; `0` stops the caller's tone. Another process cannot take over an active tone. Exit or fault releases it. |
 | `int zx_gfx_read_byte(unsigned int address)` | 70 | Reads one byte from the virtual Spectrum bitmap (16384–22527), attribute (22528–23295), or UDG (65368–65535) region. Returns `-1` outside those ranges. |
 | `void zx_yield(void)` | 38 | Gives up the current time slice at the next 100 Hz timer tick. |
 | `int zx_sleep(unsigned long ticks)` | 39 | Sleeps for up to 360,000 PIT ticks (one hour); returns after a timer wakeup. |
@@ -176,6 +177,11 @@ Run `LOAD "KEYTEST.BAS"` in BASIC to inspect key characters and codes while
 checking Shift and Caps Lock behavior interactively. When a native app asks to
 open a BASIC source through `zx_basic_open()`, the system launches BASIC and
 returns to ZXFM with its saved navigation state after BASIC exits.
+ZXFM uses the same handoff pattern for Spectrum files: `zx_spectrum_open()`
+queues an absolute `.SNA`, `.Z80`, `.SCR`, or `.ROM` path and ZX48 consumes it once with
+`zx_spectrum_take_path()`. Starting ZX48 directly leaves the startup path empty,
+so its interactive path prompt remains available. The file-manager state is
+restored when the ZX48 process exits.
 
 ## Building and installing
 

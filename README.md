@@ -5,15 +5,20 @@ ZX Spectrum, organized as a general-purpose system with Linux-like hierarchy
 and operating principles.** ZX Fusion boots through UEFI into its own kernel
 and shell. It includes a native BASIC interpreter, FAT16 storage, a two-panel
 file manager, a 256×192 graphics mode, and PC-speaker sound. Full Spectrum
-compatibility is a project goal, not current functionality: the system does not
-yet emulate a Z80 or run Spectrum binaries.
+compatibility is a project goal, not current functionality: the Z80 runtime
+can execute 48K/128K `.SNA` and `.Z80` snapshots and directly load standard
+CODE `.TAP` blocks. AY has a single-voice PC-speaker fallback; full AY mixing
+and several peripherals are still missing.
 
 **ZX Fusion — экспериментальная ОС для x86-64, цель совместимости которой —
 ZX Spectrum, а иерархия и принципы организации системы близки к Linux.** Она
 загружается через UEFI в собственное ядро и оболочку. В проект входят
 интерпретатор BASIC, FAT16, двухпанельный файловый менеджер, графический режим
 256×192 и звук через PC speaker. Полная совместимость со Spectrum — цель, а не
-текущее состояние: эмулятора Z80 и запуска Spectrum-бинарников пока нет.
+текущее состояние: среда Z80 запускает снимки 48K/128K `.SNA` и `.Z80` и
+напрямую загружает стандартные блоки CODE из `.TAP`. Для AY есть одноголосное
+приближение через PC speaker; полное сведение каналов и часть периферии пока
+не реализованы.
 
 ## Design direction / Направление развития
 
@@ -47,6 +52,21 @@ kernel/user boundaries. This does not imply Linux ABI or POSIX compatibility.
 - `ZXFM`, a two-panel file manager with navigation, BASIC open/view/edit,
   copy, move, directory creation, marking, and delete operations.
 - Native graphics API and PC-speaker tones generated through PIT channel 2.
+- `ZX48.ELF`, a separate user process that runs 48K/128K/+2 `.SNA` and `.Z80`
+  snapshots and standalone CODE blocks from `.TAP` files. It has private
+  memory, keyboard and Kempston joystick reads, border output, a 256×192
+  screen, approximate 48K beeper and single-voice AY tones, 50 Hz frame pacing,
+  and Spectrum ULA interrupt timing. `RUN ZX48` starts it; press Enter for
+  `Z80DEMO.TAP`, enter `ROM`, `ROM128`, or `ROMPLUS2` to boot the bundled
+  Spectrum BASIC ROM, enter `TAPE` for ROM fast-loading, `PULSE` for cassette
+  pulses, `TZX` for supported TZX blocks, or an absolute file path. Escape or
+  Ctrl+C exits.
+  See [ZX48 runtime](docs/ZX48_RUNTIME.md) for ROM setup and current limits.
+- In ZXFM, Enter on a `.SNA` or `.Z80` file launches it in ZX48; Enter on a
+  standard `.SCR` file displays its bitmap and colours, while Enter on a
+  16 KiB or 32 KiB `.ROM` boots 48K or 128K Spectrum BASIC.
+  These return to
+  the same directories and selections after ZX48 exits.
 - Intel E1000 Ethernet driver for QEMU, static QEMU user-mode IPv4, ARP, and
   ICMP `ping` diagnostics, plus loopback-forwarded read-only UDP/TCP status
   queries and a TCP socket API for up to four concurrent clients. General-purpose
@@ -59,13 +79,12 @@ kernel/user boundaries. This does not imply Linux ABI or POSIX compatibility.
   OpenSSH `scp` transfers. OpenSSH local `-L` forwarding supports one
   `direct-tcpip` IPv4-literal target per session. The SSH shell offers per-session
   `pwd`/`cd`, filesystem-backed `ls`/`cat`, and PTY echo/edit keys.
-  Run `make test-sshd` for the protocol check and
+- Run `make test-sshd` for the protocol check and
   `python3 scripts/sshd-check.py` for OpenSSH integration.
 - Native process calls: `zx_spawn`, `zx_yield`, and `zx_sleep`; each process
   has an independent address space and stack.
 
-See [filesystem layout](docs/FILESYSTEM.md), [architecture direction](docs/ARCHITECTURE.md), [BASIC compatibility](docs/BASIC_COMPATIBILITY.md),
-[SDK](docs/SDK.md), and [ZXFM guide](docs/ZXFM.md) for details and current limitations.
+See [filesystem layout](docs/FILESYSTEM.md), [architecture direction](docs/ARCHITECTURE.md), [BASIC compatibility](docs/BASIC_COMPATIBILITY.md), [ZX48 runtime](docs/ZX48_RUNTIME.md), [SDK](docs/SDK.md), [ZXFM guide](docs/ZXFM.md), and the [complete verification protocol (Russian)](docs/FULL_VERIFICATION_RU.md) for details and current limitations.
 
 ## Build and run / Сборка и запуск
 
@@ -179,6 +198,11 @@ text diagnostics through the host-forwarded port. See
 
 See [CHANGELOG.md](CHANGELOG.md) for the major development milestones.
 
+For host-side ZX48 timing and snapshot checks, run `make test-zx48-interrupts`.
+This verifies the 48K and 128K/+2 INT windows, `EI`/`DI`, `HALT`, IM0/IM1/IM2,
+NMI priority, and version-3 `.Z80` frame-phase restoration. It does not replace
+the interactive VM checks in [FULL_VERIFICATION_RU.md](docs/FULL_VERIFICATION_RU.md).
+
 ## Repository layout
 
 - `src/boot/` — UEFI loader
@@ -201,19 +225,30 @@ ZX Fusion supports up to four scheduled user processes and a basic QEMU E1000
 network path with an early TCP API for up to four clients. General-purpose
 TCP/IP is still in development. SSH supports encrypted password sessions, with
 a remote shell limited to its built-in command set.
-Full Spectrum 48K/128K behavior and Z80 binary compatibility are future work.
+The 48K/128K/+2 snapshot runtime does not yet provide complete Spectrum
+hardware compatibility; full AY mixing, exact contention, and additional
+peripherals remain in development. Original +2 snapshots use hardware mode 12
+and the bundled `PLUS2.ROM` image. `.SNA` cannot identify whether a 128K image
+came from a +2, so 128K SNA files use `128.ROM`.
 Storage is FAT16; `/MNT/VDISK` is currently read-only and recreated from the host
 folder for each QEMU launch.
 
 ZX Fusion запускает до четырёх пользовательских процессов по планировщику и
 имеет базовый сетевой путь E1000 для QEMU и ранний TCP API до четырёх клиентов;
 TCP/IP общего назначения и расширение SSH shell остаются дальнейшей работой.
-Полная совместимость со Spectrum 48K/128K и запуск Z80-программ — дальнейшая работа.
+Среда запускает снимки 48K/128K/+2 и отдельные CODE TAP, но полная совместимость
+оборудования, включая полноценный звук AY и точную конкуренцию памяти, остаётся
+дальнейшей работой. Для `.Z80` +2 используется `PLUS2.ROM`; формат `.SNA` не
+сохраняет различие между 128K и +2.
 Файловая система — FAT16; `/MNT/VDISK` доступен только для чтения и заново
 формируется из каталога хоста при каждом запуске QEMU.
 
 ## License
 
 Original ZX Fusion code, documentation, and examples in this repository are
-licensed under the MIT License. See [LICENSE](LICENSE). Third-party materials
-are excluded unless their redistribution terms are documented.
+licensed under the MIT License. See [LICENSE](LICENSE). The vendored Z80 CPU
+core is also MIT licensed; its copyright notice and license are preserved in
+[`src/user/z80/LICENSE`](src/user/z80/LICENSE). The bundled original Spectrum
+ROM images have [separate redistribution terms](docs/ROM_LICENSE.md) and are
+not MIT-licensed. Other third-party materials are excluded unless their
+redistribution terms are documented.

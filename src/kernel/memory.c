@@ -324,6 +324,21 @@ int paging_map_user_page(zx_u64 virtual_address, zx_u64 physical_address,
     return 1;
 }
 
+/* A user process inherits the supervisor identity-map leaves for the
+   8–12 MiB window. A demand-zero access may therefore fault as a protection
+   fault, not only as a not-present fault. Permit replacing only an absent
+   leaf or that exact supervisor identity mapping. */
+int paging_user_page_is_demandable(zx_u64 virtual_address) {
+    if ((virtual_address & (PAGE_SIZE - 1)) != 0) return 0;
+    unsigned int page_index;
+    zx_u64 *table = user_table_for(virtual_address, &page_index);
+    if (table == 0) return 0;
+    zx_u64 entry = table[page_index];
+    if ((entry & PAGE_PRESENT) == 0) return 1;
+    return (entry & 0x004ULL) == 0 &&
+           (entry & 0x000ffffffffff000ULL) == virtual_address;
+}
+
 int paging_user_range_mapped(zx_u64 address, zx_u64 length) {
     if (active_user_tables[0] == 0 || active_user_tables[1] == 0 || length == 0 ||
         address < 0x800000ULL || address >= 0xc00000ULL ||

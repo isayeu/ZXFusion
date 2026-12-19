@@ -1,0 +1,180 @@
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "z80/z80.h"
+#include "zx48_timing.h"
+#include "zx48_z80.h"
+
+static unsigned char ram[65536];
+static unsigned char banks[8][16384];
+static unsigned char snapshot[131200];
+static unsigned char ay[16];
+static int mode128;
+
+static unsigned char read_byte(void *context, uint16_t address) {
+    (void)context;
+    return ram[address];
+}
+
+static void write_byte(void *context, uint16_t address, unsigned char byte) {
+    (void)context;
+    ram[address] = byte;
+}
+
+static bool ula_int(z80 *cpu) {
+    cpu->int_data = 0xff;
+    return zx48_frame_int_active(cpu->cyc, mode128);
+}
+
+static void reset(z80 *cpu, int banked) {
+    memset(ram, 0, sizeof(ram));
+    z80_init(cpu);
+    cpu->read_byte = read_byte;
+    cpu->write_byte = write_byte;
+    cpu->int_line = ula_int;
+    cpu->pc = 0x8000;
+    cpu->sp = 0xfffe;
+    cpu->interrupt_mode = 1;
+    mode128 = banked;
+}
+
+static unsigned int stack_pc(const z80 *cpu) {
+    return ram[cpu->sp] | ((unsigned int)ram[(uint16_t)(cpu->sp + 1)] << 8);
+}
+
+static void pulse_boundaries(void) {
+    /* Check every possible NOP completion around the pulse's trailing edge,
+     * including a NOP straddling a new frame and subsequent frame periods. */
+    const unsigned long frames[] = {69888, 70908};
+    const unsigned int lengths[] = {32, 36};
+    for (int model = 0; model < 2; ++model) {
+        for (unsigned int n = 1; n <= 3; ++n) {
+            for (unsigned int phase = 0; phase <= 40; ++phase) {
+                z80 cpu;
+                reset(&cpu, model);
+                cpu.iff1 = cpu.iff2 = 1;
+                unsigned long boundary = frames[model] * n + phase;
+                cpu.cyc = boundary - 4;
+                z80_step(&cpu);
+                int accepted = phase < lengths[model];
+                assert(cpu.pc == (accepted ? 0x38 : 0x8001));
+                assert(cpu.cyc == boundary + (accepted ? 13 : 0));
+                assert(cpu.r == (accepted ? 2 : 1));
+                assert(!cpu.int_pending);
+                if (accepted) assert(stack_pc(&cpu) == 0x8001);
+            }
+        }
+    }
+}
+
+static void ei_delay_and_expiry(void) {
+    for (int model = 0; model < 2; ++model) {
+        for (unsigned int start = 0; start < 40; ++start) {
+            z80 cpu;
+            reset(&cpu, model);
+            ram[0x8000] = 0xfb; /* EI */
+            ram[0x8001] = 0x3e; ram[0x8002] = 0x42; /* LD A,42 */
+            cpu.cyc = start;
+            z80_step(&cpu);
+            assert(cpu.pc == 0x8001 && cpu.iff_delay == 1);
+            z80_step(&cpu);
+            int accepted = start + 11 < (model ? 36u : 32u);
+            assert(cpu.a == 0x42);
+            assert(cpu.pc == (accepted ? 0x38 : 0x8003));
+            if (accepted) assert(stack_pc(&cpu) == 0x8003);
+            assert(!cpu.int_pending);
+        }
+    }
+    z80 cpu;
+    reset(&cpu, 0);
+    ram[0x8000] = 0xfb; ram[0x8001] = 0xf3; /* EI; DI */
+    z80_step(&cpu); z80_step(&cpu);
+    assert(cpu.pc == 0x8002 && !cpu.iff1 && !cpu.iff2);
+    /* DI throughout a pulse must not leave a request waiting for a late EI. */
+    while (cpu.cyc < 40) z80_step(&cpu);
+    ram[cpu.pc] = 0xfb;
+    z80_step(&cpu); z80_step(&cpu);
+    assert(cpu.pc != 0x38 && cpu.iff1 && !cpu.int_pending);
+    cpu.cyc = 69884;
+    z80_step(&cpu);
+    assert(cpu.pc == 0x38 && cpu.cyc == 69901);
+}
+
+static void halt_and_modes(void) {
+    for (unsigned int mode = 0; mode < 3; ++mode) {
+        z80 cpu;
+        reset(&cpu, 0);
+        cpu.interrupt_mode = mode;
+        cpu.i = 0xff;
+        ram[0xffff] = 0x34; ram[0] = 0x12; /* IM2 vector wraps at FFFF. */
+        ram[0x8000] = 0xfb; ram[0x8001] = 0x76; /* EI; HALT */
+        cpu.cyc = 69880;
+        z80_step(&cpu);
+        assert(cpu.pc == 0x8001);
+        z80_step(&cpu);
+        assert(!cpu.halted && !cpu.iff1 && !cpu.iff2);
+        assert(cpu.pc == (mode == 2 ? 0x1234 : 0x38));
+        assert(cpu.cyc == 69888 + (mode == 2 ? 19u : 13u));
+        assert(cpu.r == 3 && stack_pc(&cpu) == 0x8002);
+    }
+    z80 cpu;
+    reset(&cpu, 0);
+    cpu.cyc = 32;
+    ram[0x8000] = 0x76;
+    cpu.iff1 = cpu.iff2 = 1;
+    z80_step(&cpu); z80_step(&cpu);
+    assert(cpu.halted && cpu.pc == 0x8001);
+    cpu.cyc = 69884;
+    z80_step(&cpu);
+    assert(!cpu.halted && cpu.pc == 0x38 && stack_pc(&cpu) == 0x8001);
+}
+
+static void nmi_priority(void) {
+    z80 cpu;
+    reset(&cpu, 0);
+    cpu.iff1 = cpu.iff2 = 1;
+    ram[0x66] = 0xed; ram[0x67] = 0x45; /* RETN */
+    z80_gen_nmi(&cpu);
+    z80_step(&cpu);
+    assert(cpu.pc == 0x66 && cpu.cyc == 15 && !cpu.iff1 && cpu.iff2);
+    z80_step(&cpu); /* RETN finishes at 29: ULA is still asserted. */
+    assert(cpu.pc == 0x38 && cpu.cyc == 42 && stack_pc(&cpu) == 0x8001);
+}
+
+static void restored_phase(void) {
+    const unsigned int phases[] = {0, 31, 32, 35, 36, 69887};
+    for (int model = 0; model < 3; ++model) {
+        for (unsigned int i = 0; i < sizeof(phases) / sizeof(phases[0]); ++i) {
+            z80 cpu;
+            reset(&cpu, model != 0);
+            cpu.iff1 = cpu.iff2 = 1;
+            cpu.cyc = phases[i];
+            unsigned int size = zx48_save_z80(snapshot, sizeof(snapshot),
+                ram, banks, &cpu, 0, model != 0, model == 2, 0, 0, ay);
+            assert(size);
+            assert(zx48_z80_is_128(snapshot, size) == (model != 0));
+            assert(zx48_z80_is_plus2(snapshot, size) == (model == 2));
+            reset(&cpu, model != 0);
+            unsigned char border, paging;
+            int result = model ? zx48_load_z80_128(snapshot, size, banks,
+                &cpu, &border, &paging) : zx48_load_z80(snapshot, size, ram,
+                &cpu, &border);
+            assert(result == ZX48_Z80_OK);
+            cpu.cyc = zx48_z80_frame_phase(snapshot, size, model != 0);
+            assert(cpu.cyc == phases[i]);
+            /* Match the runtime's first instruction-boundary sample. */
+            if (ula_int(&cpu)) z80_pulse_int(&cpu, 0xff);
+            assert(cpu.pc == (phases[i] < (model ? 36u : 32u) ? 0x38 : 0x8000));
+        }
+    }
+}
+
+int main(void) {
+    pulse_boundaries();
+    ei_delay_and_expiry();
+    halt_and_modes();
+    nmi_priority();
+    restored_phase();
+    puts("ZX48 interrupt checks passed: pulse edges, EI/DI, HALT, IM0/1/2, NMI, snapshot phase");
+    return 0;
+}

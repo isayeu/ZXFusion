@@ -19,6 +19,7 @@ zx_u64 pmm_total_pages(void);
 zx_u64 pmm_free_pages(void);
 int paging_map_user_page(zx_u64 virtual_address, zx_u64 physical_address,
                          int writable, int executable);
+int paging_user_page_is_demandable(zx_u64 virtual_address);
 int paging_user_range_mapped(zx_u64 address, zx_u64 length);
 int paging_user_range_writable(zx_u64 address, zx_u64 length);
 zx_u64 paging_unmap_user_page(zx_u64 virtual_address);

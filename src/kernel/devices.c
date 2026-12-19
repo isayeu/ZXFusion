@@ -25,22 +25,30 @@ static unsigned char inb(unsigned short port) {
     return value;
 }
 
-int pc_speaker_beep(unsigned int frequency_hz, unsigned int duration_ticks) {
-    if (frequency_hz < 20 || frequency_hz > 20000 || duration_ticks == 0)
-        return 0;
-
+int pc_speaker_tone(unsigned int frequency_hz) {
+    if (frequency_hz == 0) {
+        outb(0x61, (unsigned char)(inb(0x61) & (unsigned char)~0x03u));
+        return 1;
+    }
+    if (frequency_hz < 20 || frequency_hz > 20000) return 0;
     const unsigned int pit_frequency = 1193182;
     unsigned int divisor = pit_frequency / frequency_hz;
     outb(0x43, 0xb6); /* PIT channel 2, square wave, low byte then high byte. */
     outb(0x42, (unsigned char)(divisor & 0xffu));
     outb(0x42, (unsigned char)(divisor >> 8));
     outb(0x61, (unsigned char)(inb(0x61) | 0x03u));
+    return 1;
+}
+
+int pc_speaker_beep(unsigned int frequency_hz, unsigned int duration_ticks) {
+    if (frequency_hz == 0 || duration_ticks == 0 ||
+        !pc_speaker_tone(frequency_hz)) return 0;
 
     unsigned long long started = timer_ticks();
     while (timer_ticks() - started < duration_ticks)
         __asm__ __volatile__("sti; hlt; cli" : : : "memory");
 
-    outb(0x61, (unsigned char)(inb(0x61) & (unsigned char)~0x03u));
+    pc_speaker_tone(0);
     return 1;
 }
 
