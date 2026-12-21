@@ -38,7 +38,7 @@ USER_SHA512_OBJ := $(BUILD_DIR)/sha512-user.o
 USER_ED25519_OBJ := $(BUILD_DIR)/ed25519-user.o
 USER_CHACHAPOLY_OBJ := $(BUILD_DIR)/ssh-chachapoly-user.o
 
-.PHONY: all image run crypto test-crypto test-sshd test-basic-numeric test-basic-snake test-basic-space test-zx48-interrupts fpu-context-app clean
+.PHONY: all image run crypto test-crypto test-sshd test-basic-numeric test-basic-snake test-basic-space test-zx48-interrupts test-z80-reference fpu-context-app clean
 
 all: image
 
@@ -110,6 +110,15 @@ test-zx48-interrupts:
 		tests/zx48-interrupts.c src/user/z80/z80.c src/user/zx48_z80.c \
 		-o $(BUILD_DIR)/test-zx48-interrupts
 	$(BUILD_DIR)/test-zx48-interrupts
+
+test-z80-reference:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user \
+		tests/z80test-runner.c src/user/z80/z80.c \
+		-o $(BUILD_DIR)/z80test-runner
+	$(BUILD_DIR)/z80test-runner \
+		tests/fixtures/z80test/z80doc.tap \
+		tests/fixtures/z80test/z80docflags.tap
 
 test-basic-numeric:
 	@mkdir -p $(BUILD_DIR)

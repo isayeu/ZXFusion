@@ -95,12 +95,10 @@ kernel/user boundaries. This does not imply Linux ABI or POSIX compatibility.
 - Run `make test-sshd` for the protocol check and
   `python3 scripts/sshd-check.py` for OpenSSH integration.
 - Run `make test-zx48-interrupts test-zx48-tap-stream test-basic-numeric` for
-  the current ZX48/BASIC host regressions. The MIT `z80test` fixtures are
-  available under `tests/fixtures/z80test/`; build the diagnostic runner with
-  `cc -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user tests/z80test-runner.c
-  src/user/z80/z80.c -o build/z80test-runner` and run it against the TAP files.
-  The documented `z80doc` and `z80docflags` suites pass; undocumented flags and
-  MEMPTR suites remain active compatibility work.
+  the current ZX48/BASIC host regressions. Run `make test-z80-reference` for
+  the documented Z80 reference suites. The MIT `z80test` fixtures are also
+  available under `tests/fixtures/z80test/`; the undocumented flags and MEMPTR
+  suites remain active compatibility work.
 - Native process calls: `zx_spawn`, `zx_yield`, and `zx_sleep`; each process
   has an independent address space and stack.
 
