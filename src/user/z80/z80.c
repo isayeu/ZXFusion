@@ -570,17 +570,34 @@ static void in_r_c(z80* const z, uint8_t* r) {
   z->zf = *r == 0;
   z->sf = *r >> 7;
   z->pf = parity(*r);
+  z->xf = GET_BIT(3, *r);
+  z->yf = GET_BIT(5, *r);
   z->nf = 0;
   z->hf = 0;
 }
 
+/* The block I/O instructions use the byte transferred and the post-transfer
+ * B register for their undocumented H/C/P/V and 3/5 flags.  Keeping this in a
+ * helper makes INI/IND and OUTI/OUTD agree on the NMOS Z80 flag rules. */
+static inline void block_io_flags(z80* const z, uint8_t value, uint8_t carry_base) {
+  const uint8_t b = z->b;
+  const unsigned int sum = (unsigned int)carry_base + value;
+  z->zf = b == 0;
+  z->nf = (value & 0x80u) != 0;
+  z->hf = sum > 0xffu;
+  z->cf = z->hf;
+  z->pf = parity((uint8_t)((sum & 7u) ^ b));
+  z->xf = GET_BIT(3, b);
+  z->yf = GET_BIT(5, b);
+}
+
 static void ini(z80* const z) {
+  const uint8_t old_c = z->c;
   uint8_t val = z->port_in(z, get_bc(z));
   wb(z, get_hl(z), val);
   set_hl(z, get_hl(z) + 1);
   z->b -= 1;
-  z->zf = z->b == 0;
-  z->nf = 1;
+  block_io_flags(z, val, old_c);
   z->mem_ptr = get_bc(z) + 1;
 }
 
@@ -591,17 +608,20 @@ static void ind(z80* const z) {
 }
 
 static void outi(z80* const z) {
-  z->port_out(z, get_bc(z), rb(z, get_hl(z)));
+  const uint8_t val = rb(z, get_hl(z));
+  z->port_out(z, get_bc(z), val);
   set_hl(z, get_hl(z) + 1);
   z->b -= 1;
-  z->zf = z->b == 0;
-  z->nf = 1;
+  block_io_flags(z, val, z->l);
   z->mem_ptr = get_bc(z) + 1;
 }
 
 static void outd(z80* const z) {
-  outi(z);
-  set_hl(z, get_hl(z) - 2);
+  const uint8_t val = rb(z, get_hl(z));
+  z->port_out(z, get_bc(z), val);
+  set_hl(z, get_hl(z) - 1);
+  z->b -= 1;
+  block_io_flags(z, val, z->l);
   z->mem_ptr = get_bc(z) - 2;
 }
 
@@ -1563,6 +1583,8 @@ void exec_opcode_ed(z80* const z, uint8_t opcode) {
     z->hf = 0;
     z->nf = 0;
     z->pf = z->iff2;
+    z->xf = GET_BIT(3, z->a);
+    z->yf = GET_BIT(5, z->a);
     break; // ld a,i
 
   case 0x5F:
@@ -1572,6 +1594,8 @@ void exec_opcode_ed(z80* const z, uint8_t opcode) {
     z->hf = 0;
     z->nf = 0;
     z->pf = z->iff2;
+    z->xf = GET_BIT(3, z->a);
+    z->yf = GET_BIT(5, z->a);
     break; // ld a,r
 
   case 0x45:
@@ -1758,10 +1782,12 @@ void exec_opcode_ed(z80* const z, uint8_t opcode) {
   case 0x7C: z->a = subb(z, 0, z->a, 0); break; // neg
 
   case 0x46:
+  case 0x4E:
   case 0x66: z->interrupt_mode = 0; break; // im 0
   case 0x56:
   case 0x76: z->interrupt_mode = 1; break; // im 1
   case 0x5E:
+  case 0x6E:
   case 0x7E: z->interrupt_mode = 2; break; // im 2
 
   case 0x67: {
@@ -1797,9 +1823,9 @@ void exec_opcode_ed(z80* const z, uint8_t opcode) {
   } break; // rld
 
   default:
-#ifndef ZX_FREESTANDING
-    fprintf(stderr, "unknown ED opcode: %02X\n", opcode);
-#endif
+    /* Undefined ED encodings are documented as two-byte NOPs on the
+     * Spectrum's NMOS Z80.  Keep the host runner quiet and preserve the
+     * timing supplied by cyc_ed instead of treating them as fatal opcodes. */
     break;
   }
 }

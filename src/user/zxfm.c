@@ -476,7 +476,7 @@ static void show_file(const mc_panel *panel) {
             "ENTER IN FILE LIST DISPLAYS THIS SCREEN IN ZX48" :
             is_snapshot_file(entry) ? "ENTER IN FILE LIST RUNS THIS SNAPSHOT IN ZX48" :
             is_rom_file(entry) ? "ENTER IN FILE LIST BOOTS THIS ROM IN ZX48" :
-            "ENTER IN FILE LIST LOADS THIS TAPE IN BASIC";
+            "ENTER: ZX48 ROM LOADER; F4: NATIVE BASIC";
         static const char prompt[] = "PRESS ANY KEY TO RETURN";
         char line[MC_LINE_WIDTH + 1];
         if (zx_console_clear() < 0) zx_exit();
@@ -649,8 +649,9 @@ static void open_spectrum_file(const mc_panel *panel) {
     if (!selected_path(path, panel) ||
         (!is_snapshot_file(&panel->entries[panel->selected]) &&
          !is_screen_file(&panel->entries[panel->selected]) &&
+         !is_tap_file(&panel->entries[panel->selected]) &&
          !is_rom_file(&panel->entries[panel->selected]))) {
-        set_status("SELECT A SNA, Z80, SCR OR ROM FILE");
+        set_status("SELECT A TAP, SNA, Z80, SCR OR ROM FILE");
         return;
     }
     if (is_screen_file(&panel->entries[panel->selected]) &&
@@ -664,7 +665,8 @@ static void open_spectrum_file(const mc_panel *panel) {
         set_status("ROM MUST BE 16384 OR 32768 BYTES");
         return;
     }
-    if (panel->entries[panel->selected].size > ZX_SYS_READ_MAX) {
+    if (!is_tap_file(&panel->entries[panel->selected]) &&
+        panel->entries[panel->selected].size > ZX_SYS_READ_MAX) {
         set_status("SPECTRUM FILE EXCEEDS 256 KIB LIMIT");
         return;
     }
@@ -884,10 +886,11 @@ void zx_main(void) {
         } else if (key == '\n') {
             if (panel->selected >= 0 && panel->selected < panel->count &&
                 !panel->entries[panel->selected].is_directory &&
-                is_loadable_basic_file(&panel->entries[panel->selected])) open_basic(panel);
+                is_basic_file(&panel->entries[panel->selected])) open_basic(panel);
             else if (panel->selected >= 0 && panel->selected < panel->count &&
                      !panel->entries[panel->selected].is_directory &&
                      (is_snapshot_file(&panel->entries[panel->selected]) ||
+                      is_tap_file(&panel->entries[panel->selected]) ||
                       is_screen_file(&panel->entries[panel->selected]) ||
                       is_rom_file(&panel->entries[panel->selected])))
                 open_spectrum_file(panel);

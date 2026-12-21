@@ -32,6 +32,22 @@ shell resumes after the last process exits or faults.
 
 ## Current calls
 
+### Local keyboard snapshots
+
+`zx_keyboard_state(state)` (syscall 76) writes the currently held PC set-1
+keys into a 32-byte bitmap. Extended E0 keys use indices 128–255.
+
+`zx_keyboard_poll(state)` (syscall 80) writes held keys plus new presses
+encountered while draining the scan queue. A press followed by release in that
+batch is therefore visible for one poll, without changing the held state.
+It returns `1` when consuming pending Ctrl+C, `0` otherwise, and `-1` for an
+invalid buffer or a PTY application. It is intended for sampled local game
+input, not ordered event replay: multiple taps may coalesce and calls that
+already consumed scans cannot be replayed. Do not mix it with another input
+consumer when every short press matters.
+
+### System calls
+
 | Function | Syscall | Behavior |
 | --- | ---: | --- |
 | `int zx_write(const char *text, zx_size_t length)` | 1 | Writes one console record, up to 95 bytes. Returns `0` on success or `-1` for an invalid range/length. |
@@ -67,7 +83,7 @@ default. Set `ZXFUSION_AUDIO_DRIVER=pipewire` (or `alsa`, `sdl`) to select a
 different host backend; `none` disables host audio output.
 | `unsigned long zx_ticks(void)` | 13 | Returns the 100 Hz PIT tick counter. |
 | `int zx_put_char(int character)` | 4 | Echoes one printable character, Backspace, or Enter in the app console. |
-| `int zx_read_file(const char *path, char *buffer, zx_size_t capacity)` | 5 | Reads a file from FAT16, up to 4096 bytes. |
+| `int zx_read_file(const char *path, char *buffer, zx_size_t capacity)` | SDK over 81–85; legacy ABI 5 | Reads a complete file, up to 256 KiB; link `file-io-user.o`. |
 | `int zx_write_file(const char *path, const char *buffer, zx_size_t length)` | 6 | Replaces an existing, equally sized `.BAS` or `.DAT` file in `/HOME`. |
 | `int zx_gfx_mode(int enabled)` | 7 | Enters the ZX graphics screen or returns to the shell display. |
 | `int zx_gfx_clear(void)` | 8 | Clears the ZX screen using the current ink and paper colors. |
@@ -97,7 +113,7 @@ are `=`, `<>`, `<`, `<=`, `>`, and `>=`. `LIST` displays the program,
 `RUN` executes it, `CONTINUE` resumes after `STOP` or a Ctrl+C break, `NEW` clears the program
 and variables, `LOAD "file.BAS"` loads a numbered text program from FAT16, and
 `SAVE "/HOME/PROGRAM.BAS"` saves
-the current program into a preallocated file. Expressions support signed integers, the
+the current program with atomic file replacement. Expressions support signed integers, the
 operators `+`, `-`, `*`, `/`, and parentheses. Variables are the single letters
 `A` through `Z`. Entering a line number with no text deletes that line. The
 program holds up to 32 lines, and one run stops with a step-limit error after
@@ -109,7 +125,7 @@ programs support numeric `DEF FN` definitions and `FN A(...)` calls, with up to
 26 distinct single-letter parameters and eight nested calls; direct-mode `DEF`
 is rejected. FOR loops
 can nest up to eight levels and share the 10,000-statement run limit. `SAVE`
-replaces the preallocated `/HOME/PROGRAM.BAS` file; `LOAD` reads numbered BASIC
+creates or atomically replaces a named file under `/HOME`; `LOAD` reads numbered BASIC
 source from either FAT16 volume, including the read-only `/MNT/VDISK` snapshot.
 Ready-to-run examples live in `/MNT/VDISK` and exercise loops, branching, input,
 and subroutines. Applications can poll
@@ -122,10 +138,11 @@ characters.
 Native applications can enumerate FAT16 directories with `zx_list_directory`.
 It returns up to 32 entries with 8.3 display names and a directory flag. The
 `ZXFM.ELF` sample uses this API to browse two paths and preview files. Its
-`zx_copy_file` call copies a file of up to 4096 bytes into a new directory entry
-on the system FAT16 volume; a source file may come from `/MNT/VDISK`. `zx_move_file`
-moves an existing entry between directories on the system volume without copying
-the data. Both calls fail if the destination name already exists. The VDisk is
+`zx_copy_file` call streams a file into a new directory entry
+on a writable VFS volume; a source file may come from `/MNT/VDISK`. `zx_move_file`
+moves an existing entry between directories on the same volume without copying
+the data, or copies then deletes for a move between writable volumes. A failed
+cross-volume deletion can leave both copies; this operation is not atomic. Both calls fail if the destination name already exists. The VDisk is
 read-only. Full-screen text applications can call `zx_console_clear` to clear
 the app display area, `zx_console_rows` to query the usable row count, and
 `zx_console_draw_at` to paint colored text spans at checked cell coordinates.
@@ -133,7 +150,7 @@ The row count excludes the system header and shell prompt, so text apps can
 scroll within the visible area instead of drawing into the shell prompt. The
 kernel restores the shell display when the application exits.
 
-`zx_delete_path` removes a file or an empty directory on the system FAT16
+`zx_delete_path` removes a file or an empty directory on a writable VFS
 volume. It refuses to modify the read-only VDisk and does not delete
 directories recursively.
 
@@ -169,7 +186,7 @@ upload operation to native applications.
 The shell keeps the latest 16 non-empty commands in `/VAR/LOG/SHELL.HST` on the FAT16
 volume. Use the Up and Down arrow keys to browse them; this history belongs to
 the shell, survives reboot, and is independent of the BASIC program buffer.
-Image rebuilds preserve this file and the saved `/HOME/PROGRAM.BAS` program.
+Image rebuilds preserve this file; the complete `/HOME` tree lives on its persistent disk.
 
 The PS/2 scan-code translator tracks left and right Shift and Ctrl separately.
 Caps Lock toggles once per physical press, ignoring typematic repeat make codes.
@@ -193,3 +210,27 @@ current directory with `run NAME` or by path with `run /USR/BIN/NAME.ELF`.
 This is an initial ABI and may evolve before it is treated as stable. The
 console write limit and synchronous exit behavior are intentional constraints
 of this prototype.
+
+## Process-owned file handles
+
+Link `file-io-user.o` alongside `user-syscall.o` for the whole-file SDK wrapper.
+Existing binaries can continue using syscall 5. Newly linked BASIC, ZX48, ZXFM
+and SSHD use handles through `zx_read_file`; atomic replacement remains separate.
+
+- `zx_file_open(path, flags)` (81): returns a handle >= 3, or -1.
+  Combine `ZX_O_READ`, `ZX_O_WRITE`, `ZX_O_CREATE`, `ZX_O_TRUNC`, `ZX_O_APPEND`.
+  Create/truncate/append require write access; read or write must be specified.
+- `zx_file_read(fd, buffer, length)` (82): byte count, zero at EOF, or -1.
+- `zx_file_write(fd, buffer, length)` (83): byte count or -1. Append writes at EOF
+  even after seek. A call transfers at most `ZX_FILE_IO_MAX` (65536) bytes.
+- `zx_file_seek(fd, offset, whence)` (84): new signed 64-bit position or -1.
+  Whence is `ZX_SEEK_SET`, `ZX_SEEK_CUR`, `ZX_SEEK_END`; no seeking past EOF.
+- `zx_file_close(fd)` (85): zero or -1. Handles belong to the calling process;
+  there are 8 per process and 32 globally, automatically reclaimed on exit.
+
+Handles do not inherit across spawn. File reads require writable user buffers;
+writes require mapped buffers. Generic handles cannot read SSH secrets.
+Non-SSHD writable opens are restricted to `/HOME`. VDisk is read-only.
+An open writer excludes other opens of that file; readers may share it.
+Legacy mutations also reject files with open handles. These are native ZX Fusion
+semantics, not POSIX descriptor/errno compatibility.

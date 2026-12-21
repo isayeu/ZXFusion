@@ -5,6 +5,82 @@ runtime and later system work. Before importing code, pin a source revision,
 keep its copyright/license text, and distinguish emulator code from ROM images
 and game data, which can have separate distribution terms.
 
+## Review of the projects supplied on 2026-12-21
+
+The links below were checked as reference material. No external source was
+copied into the freestanding image during this review. A project is listed as
+an implementation dependency only after its license, build model, and ROM/data
+terms are suitable for ZX Fusion.
+
+### Recommended now
+
+- [OSDev Expanded Main Page](https://wiki.osdev.org/Expanded_Main_Page) is a
+  useful map for the next kernel layers: boot/interrupts, keyboard input,
+  memory management, filesystems, networking, and host-side tests. It is a
+  documentation reference, not a code dependency.
+- [redcode/Z80](https://github.com/redcode/Z80) is a portable Z80 emulator
+  reference with LGPL-3.0 source. Keep it outside the freestanding runtime;
+  use it as an independent behavioral oracle where its license is acceptable.
+  The in-tree core remains the runtime implementation.
+- [z80test](https://github.com/raxoft/z80test) is now vendored as host-side
+  fixtures in `tests/fixtures/z80test/` with its MIT notice. The new
+  `tests/z80test-runner.c` can execute the TAP test programs against
+  `src/user/z80/`. This is the highest-value item from the supplied links:
+  `z80doc`, `z80docflags`, and `z80flags` provide a repeatable CPU baseline.
+  The current run passes `z80doc` and `z80docflags`; it reports missing ED
+  opcode behavior and failures in `z80flags`, `z80full`, and `z80memptr`, so
+  those failures are tracked as compatibility work rather than hidden by the
+  build. Duplicate IM encodings, undefined ED NOP handling, and several
+  documented X/Y flag paths are now implemented; strict undocumented behavior
+  remains open.
+- [oisee/minz](https://github.com/oisee/minz) is a possible future Z80
+  assembler/compiler toolchain for examples and developer tooling. It is not a
+  runtime dependency and should be evaluated separately from the OS image.
+
+### Useful references after the current compatibility work
+
+- [hoglet67/chips](https://github.com/hoglet67/chips) is a collection of
+  standalone chip models and can inform ULA/peripheral timing. Confirm the
+  exact license of any selected header before copying code.
+- [asashnov/libayemu](https://github.com/asashnov/libayemu) and
+  [AY8912_ESP32](https://github.com/Dim-aka/AY8912_ESP32) are AY-3-8910
+  implementation references. They may help improve 128K audio, but neither is
+  used as a dependency until the source license and the nonblocking audio
+  interface are settled.
+- [tcp-ip-stack-the-hard-way](https://github.com/0xmortuex/tcp-ip-stack-the-hard-way)
+  and [networking-from-scratch](https://github.com/TanayK07/networking-from-scratch)
+  are educational references for packet parsing and TCP state machines. They
+  are not drop-in replacements for the existing ZX Fusion network/SSHD path;
+  license and correctness review is required before reuse.
+- [FreeRTOS FAT lab](https://github.com/FreeRTOS/Lab-Project-FreeRTOS-FAT),
+  [fat_io_lib](https://github.com/ultraembedded/fat_io_lib), and
+  [francois-berder/fat16](https://github.com/francois-berder/fat16) are useful
+  comparisons for FAT32 and block-device tests. ZX Fusion keeps its current
+  VFS/FAT16 implementation while Spectrum compatibility is the priority. A
+  future filesystem port must preserve the project license and the existing
+  direct-file TAP path.
+
+### Not selected for implementation
+
+- [dasPEG basic.das](https://daslang.io/tutorials/dasPEG/07_basic.das) was not
+  used: it is a parser tutorial, not a Spectrum BASIC runtime component.
+- [Baeldung CN](https://www.baeldung-cn.com) is a Java/Spring tutorial site and
+  has no implementation role in the freestanding kernel.
+- [speccy-bootcamp](https://github.com/alfishe/speccy-bootcamp) and
+  [goose-os](https://github.com/UshakovSergeySergey/goose-os) remain
+  unverified references in this review; no code or license claim is made from
+  them.
+
+### Current priority derived from this review
+
+1. Complete the ED opcode and flags/memptr compatibility work identified by
+   the MIT `z80test` fixtures.
+2. Keep the host Z80 runner as a regression diagnostic and add it to the test
+   checklist once all currently selected suites pass.
+3. Then improve timing/AY behavior using a license-cleared chip reference.
+4. Evaluate FAT32/ext4 and a fuller network stack only after the Spectrum
+   runtime and SSHD remain stable.
+
 ## Near-term Spectrum work
 
 1. [ZOT](https://github.com/antirez/ZOT) — MIT C implementation of a 48K

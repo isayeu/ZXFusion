@@ -3,6 +3,162 @@
 This file records the major ZX Fusion development milestones. The dates mark
 the state of the project snapshot, not a promise of release stability.
 
+## 2026-12-21 — Upstream reference review and Z80 diagnostics
+
+- Review the supplied OS, Z80, AY, networking, and filesystem projects in
+  `docs/UPSTREAM_RESEARCH.md`, including license and integration boundaries.
+- Record the MIT `z80test` fixtures under `tests/fixtures/z80test/` and inspect
+  them with `tests/z80test-runner.c`.
+- The diagnostic run passes the documented CPU suites and exposes remaining
+  undocumented flags and MEMPTR compatibility gaps for the next Z80 work block.
+- Implement duplicate IM 0/2 ED encodings, quiet undefined ED two-byte NOPs,
+  X/Y flags for `IN r,(C)` and `LD A,I/R`, and shared NMOS block-I/O flag
+  calculation. The documented suites remain green; the strict suites still
+  report 16 failures and are not marked complete.
+
+## 2026-12-21 — Direct TAP loader regression coverage
+
+- Add host checks for large files, maximum-size blocks, short reads, malformed
+  lengths, cancellation, read failure and rewind, plus actual runtime
+  LOAD/VERIFY and ROM bank guards for 48K/128K/+2.
+- Execute a 327,739-byte BASIC TAP in QEMU with all three models.
+- Fix ZX48 log authorization for case-insensitive executable names and omitted
+  .ELF suffixes, as accepted by the FAT application loader.
+- Print TAP exit statistics as complete lines instead of one syscall per digit.
+
+## 2026-12-21 — Direct TAP loading for 128K and +2
+
+- Add TAPE128/TAPEPLUS2 file mounts with model-specific ROM selection and
+  bank-aware LD-BYTES interception. F9 rewinds the mounted file.
+- Disable PULSE/TZX launcher commands: normal loading uses direct file blocks,
+  without cassette waveforms or cassette-speed delays.
+- Native build completed; VM verification remains pending.
+
+## 2026-12-21 — Cassette loading policy
+
+- Record the project decision that sound-based cassette loading is obsolete and
+  is not used by the normal ZX Fusion launcher.
+- `PULSE` and `TZX` are reserved legacy commands and are rejected explicitly;
+  TAP files are loaded through direct VFS blocks without sound or cassette
+  timing. PC-speaker beeper and AY output remain available for running programs.
+
+## 2026-12-21 — Streaming TAP loading
+
+- Read direct-launch and ROM fast-load TAP images through VFS descriptors,
+  removing the 256 KiB image limit while retaining bounded block storage.
+- Share CODE header/data handling between memory and file iterators; retain
+  LOAD/VERIFY semantics and report file I/O failures separately from EOF.
+- Validate block boundaries before launch, allow cancellation of the scan,
+  close handles on all exits, and allow large TAP launches from ZXFM.
+- Pulse/TZX loading and native BASIC import retain their existing limits.
+- Build completed; VM verification of this new path is pending.
+
+## 2026-12-21 — Persistent HOME and VFS
+
+- Add a persistent 256 MiB FAT16 HOME sidecar, migrate the complete old HOME
+  tree, and retain a source-image backup. Build system images via a temporary
+  image and refuse to overwrite a running VM's disk.
+- Introduce VFS mount/driver routing and process-owned open/read/write/seek/close
+  syscalls, with process-exit cleanup, bounded buffers and open-file mutation
+  guards. Preserve the old ABI and route SDK whole-file reads through handles.
+- Stream file copies across volumes and retain FAT attributes/timestamps.
+- BASIC SAVE creates or atomically replaces named program/array files in HOME;
+  it no longer requires a preallocated file of the same size.
+- Reduce per-sector AHCI timer waits with bounded polling; cache FAT chain reads
+  and avoid rereading each FAT sector for every cluster allocation candidate.
+- Add isolated migration/FAT-consistency tests and a native FDTEST application.
+  VM SSH runs passed twice: 320 KiB I/O, pointer/access checks, descriptor limits
+  and exit cleanup. VM checks also covered BASIC SAVE to a new file, ZXFM,
+  paused ZX48 saving and restoring a snapshot after a system rebuild.
+  Host Z80 tests also pass compressed/raw RAM roundtrips for
+  48K, 128K and +2. This does not claim ext4/Btrfs or full POSIX support.
+
+## 2026-12-20 — Compressed ZX48 snapshots
+
+- Save F6 version-3 Z80 snapshots with standard per-page RLE for 48K, 128K,
+  and original +2 machines. Use raw pages whenever compression is not smaller.
+- Bound compression to the existing raw-page buffer budget, split long runs,
+  escape ED pairs, and preserve the literal byte after a lone ED.
+- Keep CPU, paging, AY and frame-phase fields unchanged. Runtime restore and
+  interoperability checks against an independent emulator remain pending.
+  Host compressed/raw memory roundtrips pass for all three models.
+
+## 2026-12-20 — Selectable ZX48 game control profiles
+
+- Extend F8 to cycle Cursor, ROM cursor, both Sinclair digit mappings, QAOP,
+  and Kempston-only keyboard routing, including while paused.
+- Map Right Ctrl/keypad 0 to profile-specific fire in game modes; retain
+  Left Ctrl as Symbol Shift and keep physical letter/digit keys available.
+- Keep native BASIC's ROM cursor behavior and the default direct-TAP mapping.
+  Profiles are session-local and do not alter snapshot formats.
+- VM checks of the new profiles remain pending.
+
+## 2026-12-20 — ZX48 pause and frame stepping
+
+- Add F7 pause/resume at frame boundaries and F10 single-frame stepping while
+  paused. Keep snapshot saving, arrow mapping and exit controls available.
+- Sleep between paused input polls, mute speaker output, and reset host pacing
+  deadlines on resume. Preserve emulated memory/cycle state while waiting;
+  overlays and pause state are not stored in guest snapshots.
+- VM smoke checks passed on the bundled CODE demo: pause overlay, one-frame
+  stepping, saving while paused, exit and snapshot restore after image rebuild.
+  Extended game/input-profile coverage remains pending.
+
+## 2026-12-20 — Cached ZX48 input and redefinable arrows
+
+- Add opt-in keyboard poll syscall 80: retain short make/break taps for one
+  input interval and consume Ctrl+C in the same queue drain. ZX48 uses this
+  call; the existing held-state API keeps its original semantics.
+- Cache the Spectrum keyboard matrix and Kempston state from one host snapshot
+  approximately four times per emulated frame, eliminating per-IN input
+  syscalls in ZX48 while retaining matrix ghosting.
+- Map arrows to plain 5/6/7/8 for direct TAP games and snapshots, allowing
+  single-key assignment in game menus. F8 toggles CAPS SHIFT combinations for
+  ROM editing; direct ROM boot starts with that mapping.
+- Build ZX48 and native BASIC successfully. Runtime latency and game key
+  assignment have not yet been verified with this change.
+
+## 2026-12-20 — Persistent ZX48 loader diagnostics
+
+- Add a separate bounded direct-TAP journal module writing `/VAR/LOG/ZX48.LOG`.
+  Retain the latest 32 reads with destination, count, block flags, caller,
+  partial-transfer state and distinct failure reasons; record normal exit PC.
+- Permit the canonical ZX48 executable to replace only this 8 KiB diagnostic
+  file outside its ordinary `/HOME` write area. Log failure remains nonfatal.
+- Preserve the journal across image rebuilds and document SSH inspection.
+
+## 2026-12-19 — Route game tapes to the Spectrum runtime
+
+- Match direct LD-BYTES transfers to the requested byte count rather than
+  requiring identical physical block lengths. Preserve partial writes,
+  VERIFY mismatch position, checksum accumulator and CP/XOR result flags.
+- Print block count, failed-read count and file offset after direct TAP
+  execution to make loader failures easier to locate without cassette timing.
+- Open TAP files from ZXFM with ZX48 and automatic 48K ROM direct block loading;
+  retain native BASIC import on F4. Extend the kernel Spectrum-open handoff
+  to accept TAP paths. Submit LOAD after ROM startup without user input.
+- Remove pulse playback from normal TAP launch; retain direct CODE launch
+  and report missing blocks without falling through to the ROM tape reader.
+- Avoid treating machine code embedded in BASIC tape loaders (such as the
+  local RTYPE.TAP) as native BASIC source. Game execution still depends on
+  custom-loader and Z80 compatibility; this is not a verified R-Type playthrough.
+
+## 2026-12-19 — Snapshot validation and CPU restoration
+
+- Restore standard AY expansions from extended 48K `.Z80` snapshots,
+  independently of 128K memory paging. Preserve AY presence and register
+  state on F6 save; reject unsupported Fuller Audio Box snapshots.
+- Restart the AY envelope at the restored snapshot cycle instead of treating
+  the video-frame phase as elapsed envelope time.
+- Validate complete extended `.Z80` headers before detecting the machine.
+  Distinguish malformed 128K headers from unsupported hardware.
+- Reject 16K-modified 48K snapshots, version-1 SamRom snapshots, and paged
+  Interface 1/MGT/Multiface ROMs instead of resuming with incompatible memory.
+- Restore frame phase in the snapshot loader and clear stale INT/NMI, EI
+  delay, HALT and WZ state while preserving host callbacks.
+- Correct runtime and CPU-core documentation for the implemented live ULA
+  interrupt window (32 T-states on 48K, 36 on 128K/+2) and IM0 timing.
+
 ## 2026-12-19 — Direct Spectrum screens and ROM images
 
 - Restore original Spectrum +2 `.Z80` snapshots with their own ROM image,

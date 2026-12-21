@@ -150,7 +150,7 @@ static void restored_phase(void) {
             cpu.iff1 = cpu.iff2 = 1;
             cpu.cyc = phases[i];
             unsigned int size = zx48_save_z80(snapshot, sizeof(snapshot),
-                ram, banks, &cpu, 0, model != 0, model == 2, 0, 0, ay);
+                ram, banks, &cpu, 0, model != 0, model == 2, model != 0, 0, 0, ay);
             assert(size);
             assert(zx48_z80_is_128(snapshot, size) == (model != 0));
             assert(zx48_z80_is_plus2(snapshot, size) == (model == 2));
@@ -169,12 +169,42 @@ static void restored_phase(void) {
     }
 }
 
+static void compressed_roundtrip(void) {
+    static unsigned char expected_ram[65536], expected_banks[8][16384];
+    for (int model=0; model<3; ++model) for (int pattern=0; pattern<3; ++pattern) {
+        z80 cpu;
+        reset(&cpu, model != 0);
+        unsigned int state=0x12345678u;
+        for (unsigned int i=0; i<sizeof(expected_banks); ++i) {
+            state=state*1664525u+1013904223u;
+            unsigned char value=pattern==0 ? 0xed : pattern==1 ?
+                (unsigned char)(state>>24) : (i%257<255 ? 0xed : 0x42);
+            ((unsigned char *)banks)[i]=value;
+            if (i<sizeof(ram)) ram[i]=value;
+        }
+        memcpy(expected_ram,ram,sizeof(ram));
+        memcpy(expected_banks,banks,sizeof(banks));
+        unsigned int size=zx48_save_z80(snapshot,sizeof(snapshot),ram,banks,&cpu,
+            3,model!=0,model==2,model!=0,0,0,ay);
+        assert(size);
+        if (pattern==0) assert(size<4096);
+        memset(ram,0,sizeof(ram)); memset(banks,0,sizeof(banks));
+        unsigned char border,paging;
+        int result=model ? zx48_load_z80_128(snapshot,size,banks,&cpu,&border,&paging) :
+            zx48_load_z80(snapshot,size,ram,&cpu,&border);
+        assert(result==ZX48_Z80_OK && border==3);
+        if (model) assert(!memcmp(banks,expected_banks,sizeof(banks)));
+        else assert(!memcmp(ram+16384,expected_ram+16384,49152));
+    }
+}
+
 int main(void) {
     pulse_boundaries();
     ei_delay_and_expiry();
     halt_and_modes();
     nmi_priority();
     restored_phase();
-    puts("ZX48 interrupt checks passed: pulse edges, EI/DI, HALT, IM0/1/2, NMI, snapshot phase");
+    compressed_roundtrip();
+    puts("ZX48 interrupt checks passed: pulse edges, EI/DI, HALT, IM0/1/2, NMI, snapshot phase, compressed/raw RAM roundtrip");
     return 0;
 }

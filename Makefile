@@ -24,6 +24,7 @@ APP_PROTECT := $(BUILD_DIR)/PROTECT.ELF
 APP_PROCESS_DEMO := $(BUILD_DIR)/PROCS.ELF
 APP_SSHD := $(BUILD_DIR)/SSHD.ELF
 APP_ZX48 := $(BUILD_DIR)/ZX48.ELF
+ZX48_LOG_OBJ := $(BUILD_DIR)/zx48-log-user.o
 USER_RUNTIME_OBJ := $(BUILD_DIR)/user-runtime.o
 USER_SYSCALL_OBJ := $(BUILD_DIR)/user-syscall.o
 USER_SHA256_OBJ := $(BUILD_DIR)/sha256-user.o
@@ -94,6 +95,15 @@ test-sshd:
 		-o $(BUILD_DIR)/test-sshd-protocol
 	$(BUILD_DIR)/test-sshd-protocol
 
+.PHONY: test-zx48-tap-stream
+test-zx48-tap-stream:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+		-Isrc/user -Isrc/user/include tests/zx48-tap-stream.c \
+		src/user/zx48_tap.c src/user/zx48_tap_stream.c -Wl,--gc-sections \
+		-o $(BUILD_DIR)/test-zx48-tap-stream
+	$(BUILD_DIR)/test-zx48-tap-stream
+
 test-zx48-interrupts:
 	@mkdir -p $(BUILD_DIR)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user \
@@ -136,7 +146,7 @@ $(BUILD_DIR)/uefi.obj: src/boot/uefi.c src/boot/bootinfo.h
 		-ffreestanding -fshort-wchar -fno-stack-protector -fno-builtin \
 		-mno-red-zone -c $< -o $@
 
-$(KERNEL_OBJ): src/kernel/kernel.c src/kernel/memory.h src/kernel/elf64.h src/kernel/ahci.h src/kernel/fat16.h src/kernel/net.h src/boot/bootinfo.h src/abi/syscall.h
+$(KERNEL_OBJ): src/kernel/kernel.c src/kernel/memory.h src/kernel/elf64.h src/kernel/ahci.h src/kernel/fat16.h src/kernel/vfs.h src/kernel/net.h src/boot/bootinfo.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
@@ -258,8 +268,8 @@ $(USER_SSH_KEX_OBJ): src/user/crypto/ssh_kex.c src/user/crypto/ssh_kex.h src/use
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/crypto -Isrc/user/include -c $< -o $@
 
-$(APP_HELLO): $(BUILD_DIR)/hello-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/hello-user.o
+$(APP_HELLO): $(BUILD_DIR)/hello-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/hello-user.o
 
 $(BUILD_DIR)/spectrum-input-user.o: src/user/spectrum_input.c src/user/include/zxos.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
@@ -267,22 +277,28 @@ $(BUILD_DIR)/spectrum-input-user.o: src/user/spectrum_input.c src/user/include/z
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
-$(APP_BASIC): $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/spectrum-input-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/spectrum-input-user.o
+$(APP_BASIC): $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/spectrum-input-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/spectrum-input-user.o
 
-$(APP_DRAW): $(BUILD_DIR)/draw-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/draw-user.o
+$(APP_DRAW): $(BUILD_DIR)/draw-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/draw-user.o
 
-$(APP_ZXFM): $(BUILD_DIR)/zxfm-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/zxfm-user.o
+$(APP_ZXFM): $(BUILD_DIR)/zxfm-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/zxfm-user.o
 
-$(APP_PROTECT): $(BUILD_DIR)/protect-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/protect-user.o
+$(APP_PROTECT): $(BUILD_DIR)/protect-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/protect-user.o
 
-$(APP_PROCESS_DEMO): $(BUILD_DIR)/process-demo-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/process-demo-user.o
+$(APP_PROCESS_DEMO): $(BUILD_DIR)/process-demo-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/process-demo-user.o
 
-$(BUILD_DIR)/zx48-user.o: src/user/zx48.c src/user/z80/z80.h src/user/zx48_timing.h src/user/zx48_tap.h src/user/zx48_pulse.h src/user/zx48_tzx.h src/user/zx48_z80.h src/user/include/zxos.h src/abi/syscall.h
+$(BUILD_DIR)/zx48-user.o: src/user/zx48.c src/user/zx48_tap_stream.h src/user/z80/z80.h src/user/zx48_timing.h src/user/zx48_tap.h src/user/zx48_pulse.h src/user/zx48_tzx.h src/user/zx48_z80.h src/user/zx48_log.h src/user/include/zxos.h src/abi/syscall.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
+
+$(ZX48_LOG_OBJ): src/user/zx48_log.c src/user/zx48_log.h src/user/include/zxos.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
@@ -293,6 +309,12 @@ $(BUILD_DIR)/zx48-tap-user.o: src/user/zx48_tap.c src/user/zx48_tap.h
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
+
+$(BUILD_DIR)/zx48-tap-stream-user.o: src/user/zx48_tap_stream.c src/user/zx48_tap_stream.h src/user/zx48_tap.h src/user/include/zxos.h src/abi/syscall.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
 $(BUILD_DIR)/zx48-pulse-user.o: src/user/zx48_pulse.c src/user/zx48_pulse.h src/user/zx48_tap.h src/user/zx48_tzx.h
 	@mkdir -p $(BUILD_DIR)
@@ -318,8 +340,8 @@ $(BUILD_DIR)/z80-core-user.o: src/user/z80/z80.c src/user/z80/z80.h
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -DZX_FREESTANDING -c $< -o $@
 
-$(APP_ZX48): $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/z80-core-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/z80-core-user.o
+$(APP_ZX48): $(ZX48_LOG_OBJ) $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/z80-core-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(ZX48_LOG_OBJ) $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/z80-core-user.o
 
 $(BUILD_DIR)/sshd-user.o: src/user/sshd.c src/user/include/zxos.h src/abi/syscall.h src/user/crypto/ssh_chachapoly.h
 	@mkdir -p $(BUILD_DIR)
@@ -327,8 +349,8 @@ $(BUILD_DIR)/sshd-user.o: src/user/sshd.c src/user/include/zxos.h src/abi/syscal
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
-$(APP_SSHD): $(BUILD_DIR)/sshd-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(USER_SHA256_OBJ) $(USER_SHA512_OBJ) $(USER_ED25519_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(USER_SHA256_OBJ) $(USER_SHA512_OBJ) $(USER_ED25519_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) $(BUILD_DIR)/sshd-user.o
+$(APP_SSHD): $(BUILD_DIR)/sshd-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(USER_SHA256_OBJ) $(USER_SHA512_OBJ) $(USER_ED25519_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(USER_SHA256_OBJ) $(USER_SHA512_OBJ) $(USER_ED25519_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) $(BUILD_DIR)/sshd-user.o
 
 $(KERNEL_ENTRY_OBJ): src/kernel/entry.S
 	@mkdir -p $(BUILD_DIR)
@@ -362,9 +384,9 @@ $(KERNEL_NET_OBJ): src/kernel/net.c src/kernel/net.h
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
 
-$(KERNEL_BIN): $(KERNEL_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_FAT_OBJ) $(KERNEL_NET_OBJ) src/kernel/kernel.ld
+$(KERNEL_BIN): $(KERNEL_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_FAT_OBJ) $(BUILD_DIR)/vfs.o $(KERNEL_NET_OBJ) src/kernel/kernel.ld
 	$(LD_LLD) -T src/kernel/kernel.ld -nostdlib -o $(KERNEL_ELF) \
-		$(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_FAT_OBJ) $(KERNEL_NET_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(KERNEL_OBJ)
+		$(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_FAT_OBJ) $(BUILD_DIR)/vfs.o $(KERNEL_NET_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(KERNEL_OBJ)
 	$(LLVM_OBJCOPY) -O binary $(KERNEL_ELF) $@
 
 $(EFI_APP): $(BUILD_DIR)/uefi.obj
@@ -376,5 +398,32 @@ run: image
 	./scripts/run-qemu.sh $(DISK_IMAGE)
 
 clean:
-	rm -f $(BUILD_DIR)/uefi.obj $(KERNEL_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(BUILD_DIR)/hello-user.o $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/draw-user.o $(BUILD_DIR)/mc-user.o $(BUILD_DIR)/MC.ELF $(BUILD_DIR)/zxfm-user.o $(BUILD_DIR)/protect-user.o $(BUILD_DIR)/process-demo-user.o $(BUILD_DIR)/sshd-user.o $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(BUILD_DIR)/z80-core-user.o $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_SSHD) $(APP_ZX48) $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_FAT_OBJ) \
-		$(KERNEL_ELF) $(KERNEL_BIN) $(EFI_APP) $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(USER_SHA256_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) $(KERNEL_NET_OBJ) $(DISK_IMAGE)
+	rm -f $(ZX48_LOG_OBJ) $(BUILD_DIR)/vfs.o
+	rm -f $(BUILD_DIR)/uefi.obj $(KERNEL_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(BUILD_DIR)/hello-user.o $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/draw-user.o $(BUILD_DIR)/mc-user.o $(BUILD_DIR)/MC.ELF $(BUILD_DIR)/zxfm-user.o $(BUILD_DIR)/protect-user.o $(BUILD_DIR)/process-demo-user.o $(BUILD_DIR)/sshd-user.o $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(BUILD_DIR)/z80-core-user.o $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_SSHD) $(APP_ZX48) $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_FAT_OBJ) \
+		$(KERNEL_ELF) $(KERNEL_BIN) $(EFI_APP) $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(USER_SHA256_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) $(KERNEL_NET_OBJ)
+
+$(BUILD_DIR)/vfs.o: src/kernel/vfs.c src/kernel/vfs.h src/kernel/fat16.h src/abi/syscall.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -c $< -o $@
+
+$(BUILD_DIR)/file-io-user.o: src/user/file_io.c src/user/include/zxos.h src/abi/syscall.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
+
+.PHONY: test-vfs-storage
+test-vfs-storage:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror tests/vfs-storage.c src/kernel/vfs.c src/kernel/fat16.c -o $(BUILD_DIR)/test-vfs-storage
+	bash scripts/test-vfs-storage.sh $(BUILD_DIR)/test-vfs-storage
+
+.PHONY: file-io-app
+file-io-app: $(BUILD_DIR)/FDTEST.ELF
+$(BUILD_DIR)/fdtest-user.o: tests/file-io-app.c src/user/include/zxos.h src/abi/syscall.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone -fno-pic -fno-pie -Isrc/user/include -c $< -o $@
+$(BUILD_DIR)/FDTEST.ELF: $(BUILD_DIR)/fdtest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/fdtest-user.o

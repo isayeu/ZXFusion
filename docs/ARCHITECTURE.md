@@ -38,7 +38,7 @@ matures.
 
 These are architectural goals. Current limitations, including the FAT16
 filesystem, read-only `/MNT/VDISK` snapshot, partial BASIC compatibility, and
-the early 48K Z80 runtime, are documented in the relevant subsystem guides.
+remaining Spectrum timing and peripheral differences, are documented in the relevant subsystem guides.
 
 ## Spectrum compatibility path
 
@@ -53,8 +53,9 @@ programs, not only by using familiar command names. The staged work is:
 4. Extend the model for 128K memory paging and hardware, then use a compatibility
    suite to find remaining timing and peripheral differences.
 
-The first stage is in progress; stage 3 has an initial `.SNA` and direct CODE
-`.TAP` runner. The BASIC feature matrix is maintained in
+The native BASIC work continues. ZX48 already provides 48K, 128K and original
++2 models, ROM execution, direct TAP block loading, and SNA/Z80 snapshots.
+Timing and hardware compatibility still require broader program coverage. The BASIC feature matrix is maintained in
 [BASIC compatibility](BASIC_COMPATIBILITY.md). The
 [Fuse reference review](FUSE_REFERENCE.md) records useful implementation
 boundaries and licensing constraints. The [ZX48 runtime](ZX48_RUNTIME.md)
@@ -112,3 +113,13 @@ Copy it to `vdisk/` before starting the VM and run
 and sleeps. `make test-basic-snake` runs the unmodified external
 `vdisk/SNAKE10.TAP` through the host interpreter/display model, checking walls,
 input, food and repeated RUN in both display modes.
+
+## Storage implementation
+
+The kernel now routes file operations through VFS mount resolution and a driver
+operation table. FAT16 serves `/`, persistent `/HOME`, and read-only `/MNT/VDISK`.
+Process-owned streaming handles supplement the compatible whole-file ABI.
+User programs consume the SDK; mount routing and FAT allocation stay in the
+kernel. No filesystem daemon has been embedded in the kernel. ext4/Btrfs,
+a generic block cache, asynchronous disk I/O and SMP synchronization remain
+future work. The current kernel serializes filesystem calls on one CPU.

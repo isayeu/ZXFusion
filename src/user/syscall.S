@@ -261,9 +261,9 @@ zx_put_char:
     int $0x80
     ret
 
-.global zx_read_file
-.type zx_read_file, @function
-zx_read_file:
+.global zx_read_file_legacy
+.type zx_read_file_legacy, @function
+zx_read_file_legacy:
     movq $ZX_SYS_READ_FILE, %rax
     int $0x80
     ret
@@ -482,6 +482,13 @@ zx_keyboard_state:
     int $0x80
     ret
 
+.global zx_keyboard_poll
+.type zx_keyboard_poll, @function
+zx_keyboard_poll:
+    movq $ZX_SYS_KEYBOARD_POLL, %rax
+    int $0x80
+    ret
+
 .global zx_game_controls
 .type zx_game_controls, @function
 zx_game_controls:
@@ -553,5 +560,40 @@ zx_beep:
 .type zx_tone, @function
 zx_tone:
     movq $ZX_SYS_TONE, %rax
+    int $0x80
+    ret
+
+.global zx_file_open
+.type zx_file_open, @function
+zx_file_open:
+    movq $ZX_SYS_FILE_OPEN, %rax
+    int $0x80
+    ret
+
+.global zx_file_read
+.type zx_file_read, @function
+zx_file_read:
+    movq $ZX_SYS_FILE_READ, %rax
+    int $0x80
+    ret
+
+.global zx_file_write
+.type zx_file_write, @function
+zx_file_write:
+    movq $ZX_SYS_FILE_WRITE, %rax
+    int $0x80
+    ret
+
+.global zx_file_seek
+.type zx_file_seek, @function
+zx_file_seek:
+    movq $ZX_SYS_FILE_SEEK, %rax
+    int $0x80
+    ret
+
+.global zx_file_close
+.type zx_file_close, @function
+zx_file_close:
+    movq $ZX_SYS_FILE_CLOSE, %rax
     int $0x80
     ret

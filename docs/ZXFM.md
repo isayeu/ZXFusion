@@ -35,13 +35,19 @@ Entries are sorted with directories first, then names alphabetically, ignoring
 ASCII letter case.
 
 - Arrow keys move the selection in the active panel; Tab switches panels.
-- Enter opens a directory, loads a selected `.BAS` or `.TAP` file in BASIC, runs
+- Enter opens a directory, loads a selected `.BAS` file in BASIC, mounts a
+  `.TAP` in ZX48 with automatic direct block loading, runs
   a `.SNA`/`.Z80` snapshot, displays a 6912-byte `.SCR` screen, or boots a
   16 KiB 48K or 32 KiB 128K `.ROM` in the
   separate ZX48 Spectrum process. Escape exits ZX48 and returns to ZXFM with
   both panel directories and selections restored. F3 previews text files and
   identifies binary TAP, snapshot, screen, and ROM images; F4 opens a BASIC or TAP
   program in BASIC for editing/loading.
+  BASIC-loader TAPs automatically submit LOAD to the original 48K ROM after
+  initialization; ROM reads are supplied from file blocks without cassette
+  timing. CODE-only TAPs retain direct launch. No manual LOAD command is
+  needed. Machine-code loaders embedded in BASIC lines must use ZX48, not
+  the native BASIC importer. Custom EAR-reading routines are not accelerated.
 - F9 shows the selected item's name, kind, and size in bytes. Directories
   report their type; their aggregate contents are not scanned for a total size.
 - F2 renames the selected file or directory in place. Enter a new 8.3 name in
@@ -95,3 +101,9 @@ system volume is writable; `/MNT/VDISK` remains a read-only host snapshot.
 - [Bow Commander on the esxDOS BBS](https://board.esxdos.org/viewtopic.php?id=1083)
 - [Calm Commander by its author](https://shrek128.itch.io/calmcommander)
 - [GNU Midnight Commander](https://midnight-commander.org/)
+
+### Large TAP images
+
+Enter on a TAP uses ZX48's streaming loader and is not subject to the 256 KiB
+whole-file limit. Snapshot preflight limits still apply. F4 continues to use
+the native BASIC importer with its existing size and format constraints.

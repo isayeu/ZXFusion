@@ -99,9 +99,32 @@ static int load_pages_128(const unsigned char *file, unsigned int size,
     return seen == 0xffu;
 }
 
-int zx48_z80_is_128(const unsigned char *file, unsigned int size) {
-    if (!file || size < 38 || word_at(file, 6) != 0) return 0;
+/* Check the complete header before inspecting model-specific fields. */
+static unsigned int extended_header(const unsigned char *file, unsigned int size) {
+    if (!file || size < 32 || word_at(file, 6) != 0) return 0;
     unsigned int extra = word_at(file, 30);
+    if ((extra != 23 && extra != 54 && extra != 55) || extra > size - 32)
+        return 0;
+    return extra;
+}
+
+static int peripheral_rom_paged(const unsigned char *file, unsigned int extra) {
+    return file[36] != 0 ||
+        (extra >= 54 && (file[59] != 0 || file[60] != 0));
+}
+
+static int fuller_audio(const unsigned char *file) {
+    return (file[37] & 0x44u) == 0x44u;
+}
+
+int zx48_z80_has_ay(const unsigned char *file, unsigned int size) {
+    if (!extended_header(file, size) || fuller_audio(file)) return 0;
+    return zx48_z80_is_128(file, size) || (file[37] & 4u) != 0;
+}
+
+int zx48_z80_is_128(const unsigned char *file, unsigned int size) {
+    unsigned int extra = extended_header(file, size);
+    if (!extra) return 0;
     if (extra == 23) return file[34] == 3 || file[34] == 12;
     if (extra == 54 || extra == 55)
         return file[34] == 4 || file[34] == 12;
@@ -134,6 +157,13 @@ static void restore_registers(const unsigned char *file, z80 *cpu,
     cpu->interrupt_mode = file[29] & 3u;
     cpu->pc = (uint16_t)pc;
     cpu->halted = 0;
+    /* These internal fields are not represented in .Z80. Never inherit
+     * a previous machine's interrupt request or EI inhibition interval. */
+    cpu->iff_delay = 0;
+    cpu->int_pending = 0;
+    cpu->nmi_pending = 0;
+    cpu->int_data = 0xffu;
+    cpu->mem_ptr = 0;
     *border = (flags >> 1) & 7u;
 }
 
@@ -145,6 +175,7 @@ int zx48_load_z80(const unsigned char *file, unsigned int size,
     unsigned char flags = file[12] == 0xffu ? 1u : file[12];
     if ((file[29] & 3u) == 3u) return ZX48_Z80_BAD_FILE;
     if (pc) {
+        if (flags & 0x10u) return ZX48_Z80_UNSUPPORTED_MACHINE;
         if (flags & 0x20u) {
             unsigned int consumed = 0;
             if (!expand(file + 30, size - 30, memory + RAM_START,
@@ -160,36 +191,38 @@ int zx48_load_z80(const unsigned char *file, unsigned int size,
                 memory[RAM_START + i] = file[30 + i];
         }
     } else {
-        if (size < 35) return ZX48_Z80_BAD_FILE;
-        unsigned int extra = word_at(file, 30);
-        if (extra != 23 && extra != 54 && extra != 55)
-            return ZX48_Z80_BAD_FILE;
-        if (extra > size - 32) return ZX48_Z80_BAD_FILE;
-        if (file[34] != 0) return ZX48_Z80_UNSUPPORTED_MACHINE;
+        unsigned int extra = extended_header(file, size);
+        if (!extra) return ZX48_Z80_BAD_FILE;
+        /* Bit 7 turns the 48K model into 16K, not a regular 48K machine. */
+        if (file[34] != 0 || (file[37] & 0x80u) ||
+            peripheral_rom_paged(file, extra) || fuller_audio(file))
+            return ZX48_Z80_UNSUPPORTED_MACHINE;
         pc = word_at(file, 32);
         if (!load_pages(file, size, 32 + extra, memory))
             return ZX48_Z80_BAD_FILE;
     }
 
     restore_registers(file, cpu, border, pc);
+    cpu->cyc = zx48_z80_frame_phase(file, size, 0);
     return ZX48_Z80_OK;
 }
 
 int zx48_load_z80_128(const unsigned char *file, unsigned int size,
                       unsigned char banks[8][16384], z80 *cpu,
                       unsigned char *border, unsigned char *paging) {
-    if (!file || !banks || !cpu || !border || !paging ||
-        !zx48_z80_is_128(file, size) || (file[29] & 3u) == 3u)
+    if (!file || !banks || !cpu || !border || !paging)
         return ZX48_Z80_BAD_FILE;
-    unsigned int extra = word_at(file, 30);
-    if (extra > size - 32 || file[36] != 0 ||
-        (extra >= 54 && (file[59] != 0 || file[60] != 0)))
+    unsigned int extra = extended_header(file, size);
+    if (!extra || (file[29] & 3u) == 3u) return ZX48_Z80_BAD_FILE;
+    if (!zx48_z80_is_128(file, size) || peripheral_rom_paged(file, extra) ||
+        fuller_audio(file))
         return ZX48_Z80_UNSUPPORTED_MACHINE;
     unsigned int pc = word_at(file, 32);
     if (!load_pages_128(file, size, 32 + extra, banks))
         return ZX48_Z80_BAD_FILE;
     *paging = file[35] & 0x3fu;
     restore_registers(file, cpu, border, pc);
+    cpu->cyc = zx48_z80_frame_phase(file, size, 1);
     return ZX48_Z80_OK;
 }
 
@@ -217,11 +250,42 @@ static void put_word(unsigned char *data, unsigned int offset, unsigned int valu
     data[offset + 1] = (unsigned char)(value >> 8);
 }
 
+/* Version 2/3 pages use ED ED count value without a v1 end marker.
+ * Limit output to one raw page; callers can fall back without extra buffers.
+ * A literal ED must consume the following byte literally too, otherwise a
+ * following run marker would be mistaken for an escape starting at that ED. */
+static unsigned int compress_page(unsigned char *dst, const unsigned char *ram) {
+    unsigned int in = 0, out = 0;
+    while (in < PAGE_SIZE) {
+        unsigned char value = ram[in];
+        unsigned int run = 1;
+        while (run < 255u && run < PAGE_SIZE - in && ram[in + run] == value)
+            ++run;
+        if (run >= 5u || (value == 0xedu && run >= 2u)) {
+            if (PAGE_SIZE - out < 4u) return 0;
+            dst[out++] = 0xed;
+            dst[out++] = 0xed;
+            dst[out++] = (unsigned char)run;
+            dst[out++] = value;
+            in += run;
+        } else {
+            unsigned int literals = value == 0xedu && in + 1u < PAGE_SIZE ? 2u : run;
+            if (PAGE_SIZE - out < literals) return 0;
+            while (literals--) dst[out++] = ram[in++];
+        }
+    }
+    return out < PAGE_SIZE ? out : 0;
+}
+
 static unsigned int write_page(unsigned char *file, unsigned int offset,
                                unsigned int page, const unsigned char *ram) {
-    file[offset] = 0xffu;
-    file[offset + 1] = 0xffu; /* Uncompressed 16 KiB block. */
+    unsigned int compressed = compress_page(file + offset + 3u, ram);
     file[offset + 2] = (unsigned char)page;
+    if (compressed) {
+        put_word(file, offset, compressed);
+        return offset + 3u + compressed;
+    }
+    put_word(file, offset, 0xffffu); /* Raw page when compression cannot help. */
     for (unsigned int i = 0; i < PAGE_SIZE; ++i)
         file[offset + 3 + i] = ram[i];
     return offset + 3 + PAGE_SIZE;
@@ -231,7 +295,7 @@ unsigned int zx48_save_z80(unsigned char *file, unsigned int capacity,
                            const unsigned char memory[65536],
                            const unsigned char banks[8][16384],
                            const z80 *cpu, unsigned char border, int mode128,
-                           int mode_plus2,
+                           int mode_plus2, int ay_present,
                            unsigned char paging, unsigned char ay_selected,
                            const unsigned char ay_registers[16]) {
     unsigned int pages = mode128 ? 8u : 3u;
@@ -266,8 +330,9 @@ unsigned int zx48_save_z80(unsigned char *file, unsigned int capacity,
     unsigned int phase = (unsigned int)(cpu->cyc % (4u * quarter));
     put_word(file, 55, quarter - 1u - phase % quarter);
     file[57] = (unsigned char)(((phase / quarter) + 3u) & 3u);
-    if (mode128) {
-        file[35] = paging & 0x3fu;
+    if (mode128) file[35] = paging & 0x3fu;
+    if (mode128 || ay_present) {
+        file[37] |= 4u;
         file[38] = ay_selected & 15u;
         for (unsigned int i = 0; i < 16u; ++i)
             file[39 + i] = ay_registers[i];

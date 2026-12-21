@@ -149,6 +149,11 @@ if [[ ${#VDISK_FILES[@]} -gt 0 ]]; then
   mcopy -s -i "$VDISK_IMAGE" "${VDISK_FILES[@]}" ::/
 fi
 QEMU_ARGS+=(-drive "if=ide,index=1,format=raw,file=$VDISK_IMAGE")
+if [[ -f "$BOOT_MEDIA" ]]; then
+  HOME_IMAGE="${ZXFUSION_HOME_IMAGE:-${BOOT_MEDIA%.img}.home.img}"
+  bash "$ROOT_DIR/scripts/prepare-home.sh" "$BOOT_MEDIA" "$HOME_IMAGE"
+  QEMU_ARGS+=(-drive "if=ide,index=2,format=raw,file=$(realpath -- "$HOME_IMAGE")")
+fi
 
 if [[ "${DEBUG:-0}" == "1" ]]; then
   QEMU_ARGS+=(-S -gdb tcp:127.0.0.1:1234)

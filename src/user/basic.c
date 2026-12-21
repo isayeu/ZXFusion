@@ -3560,7 +3560,7 @@ static int save_program(const char *argument) {
             basic_file_buffer[offset++] = program[line].text[i];
         basic_file_buffer[offset++] = '\n';
     }
-    return zx_write_file(path, basic_file_buffer, sizeof(basic_file_buffer)) < 0
+    return zx_replace_file(path, basic_file_buffer, offset) < 0
         ? BASIC_FILE_ERROR : BASIC_OK;
 }
 
@@ -3654,8 +3654,7 @@ static int execute_array_file(const char *argument, int save) {
             for (unsigned int byte = 0; byte < 8; ++byte)
                 array_file_buffer[offset++] = (unsigned char)(value >> (byte * 8));
         }
-        return zx_write_file(path, (const char *)array_file_buffer,
-                             sizeof(array_file_buffer)) < 0
+        return zx_replace_file(path, (const char *)array_file_buffer, offset) < 0
             ? BASIC_FILE_ERROR : BASIC_OK;
     }
 

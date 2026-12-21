@@ -1,10 +1,12 @@
 #include "zxos.h"
 #include "z80/z80.h"
 #include "zx48_tap.h"
+#include "zx48_tap_stream.h"
 #include "zx48_pulse.h"
 #include "zx48_tzx.h"
 #include "zx48_z80.h"
 #include "zx48_timing.h"
+#include "zx48_log.h"
 #include <stdint.h>
 
 /* A Spectrum machine is a user process. No Z80 address points into the
@@ -21,8 +23,21 @@ typedef struct {
     unsigned char rom128[2][16384];
     unsigned char file[ZX48_FILE_MAX];
     unsigned char snapshot[ZX48_SNA128_DUP_SIZE];
+    zx48_tap_stream tape_stream;
     unsigned int tape_size;
     unsigned int tape_position;
+    unsigned int tape_blocks_read;
+    unsigned int tape_reads_failed;
+    unsigned char tape_autoload;
+    unsigned char tape_failed;
+    zx_spectrum_input input;
+    unsigned char input_mode;
+    unsigned char f8_held;
+    unsigned char f7_held;
+    unsigned char f10_held;
+    unsigned char paused;
+    unsigned char step_frame;
+    unsigned char screen_refresh;
     zx48_pulse pulse;
     unsigned long beeper_last_edge;
     unsigned long beeper_period_sum;
@@ -36,6 +51,7 @@ typedef struct {
     unsigned char mode128;
     unsigned char mode_plus2;
     unsigned char paging;
+    unsigned char ay_present;
     unsigned char ay_selected;
     unsigned char ay_registers[16];
     unsigned char pulse_mode;
@@ -59,6 +75,24 @@ static void say(const char *text) {
     zx_size_t length = 0;
     while (text[length]) ++length;
     zx_write(text, length);
+}
+
+static void say_unsigned(const char *label, unsigned int value) {
+    char message[64];
+    unsigned int length = 0;
+    while (label[length] && length < sizeof(message) - 12) {
+        message[length] = label[length];
+        ++length;
+    }
+    char digits[10];
+    unsigned int count = 0;
+    do {
+        digits[count++] = (char)('0' + value % 10u);
+        value /= 10u;
+    } while (value);
+    while (count) message[length++] = digits[--count];
+    message[length] = 0;
+    say(message);
 }
 
 static uint16_t word_at(const unsigned char *data, unsigned int offset) {
@@ -124,11 +158,11 @@ static unsigned char floating_bus(const zx48_machine *m, unsigned long cycles) {
 
 static unsigned char port_read(z80 *cpu, uint16_t port) {
     zx48_machine *m = (zx48_machine *)cpu->userdata;
-    if (m->mode128 && (port & 0xc002u) == 0xc000u)
+    if (m->ay_present && (port & 0xc002u) == 0xc000u)
         return m->ay_registers[m->ay_selected & 15u];
     if ((port & 1u) && (port & 0xe0u))
         return floating_bus(m, cpu->cyc);
-    int value = zx_spectrum_in(port);
+    int value = zx_spectrum_input_read(&m->input, port);
     unsigned char input = value < 0 ? 0xffu : (unsigned char)value;
     if (m->pulse_mode && (port & 1u) == 0) {
         unsigned char ear = m->pulse_started ?
@@ -141,9 +175,9 @@ static unsigned char port_read(z80 *cpu, uint16_t port) {
 
 static void port_write(z80 *cpu, uint16_t port, unsigned char value) {
     zx48_machine *m = (zx48_machine *)cpu->userdata;
-    if (m->mode128 && (port & 0xc002u) == 0xc000u)
+    if (m->ay_present && (port & 0xc002u) == 0xc000u)
         m->ay_selected = value & 15u;
-    else if (m->mode128 && (port & 0xc002u) == 0x8000u) {
+    else if (m->ay_present && (port & 0xc002u) == 0x8000u) {
         unsigned int reg = m->ay_selected & 15u;
         m->ay_registers[reg] = value & ay_register_masks[reg];
         if (reg == 13) m->ay_envelope_start_cyc = cpu->cyc;
@@ -189,7 +223,7 @@ static unsigned int ay_envelope_level(const zx48_machine *m) {
 }
 
 static unsigned int ay_tone_frequency(const zx48_machine *m) {
-    if (!m->mode128) return 0;
+    if (!m->ay_present) return 0;
     unsigned int best_level = 0;
     unsigned int best_frequency = 0;
     unsigned int envelope_level = ay_envelope_level(m);
@@ -202,7 +236,8 @@ static unsigned int ay_tone_frequency(const zx48_machine *m) {
         unsigned int period = m->ay_registers[2 * channel] |
                               ((unsigned int)m->ay_registers[2 * channel + 1] << 8);
         if (!period) period = 1;
-        unsigned int frequency = 1773450u / (16u * period);
+        unsigned int clock = m->mode128 ? 1773450u : 1750000u;
+        unsigned int frequency = clock / (16u * period);
         if (frequency < 20u || frequency > 20000u) continue;
         best_level = level;
         best_frequency = frequency;
@@ -224,6 +259,7 @@ static void update_beeper(zx48_machine *m) {
     }
     m->beeper_frequency = frequency;
     if (!frequency) frequency = ay_tone_frequency(m);
+    if (m->paused) frequency = 0;
     if (frequency != m->tone_frequency && zx_tone(frequency) == 0)
         m->tone_frequency = frequency;
     m->beeper_period_sum = 0;
@@ -318,13 +354,14 @@ static void snapshot_notice(zx48_machine *m, const char *message) {
     }
     m->snapshot_notice[i] = 0;
     m->snapshot_notice_frames = 100;
+    m->screen_refresh = 1;
 }
 
 static void save_snapshot(zx48_machine *m, int z80_format) {
     unsigned int length = z80_format ?
         zx48_save_z80(m->snapshot, sizeof(m->snapshot), m->memory,
                       m->ram128, &m->cpu, m->border, m->mode128,
-                      m->mode_plus2,
+                      m->mode_plus2, m->ay_present,
                       m->paging, m->ay_selected, m->ay_registers) :
         serialize_sna(m);
     if (!length) {
@@ -422,6 +459,7 @@ static int load_sna128(zx48_machine *m, int size) {
     if (size != (duplicate ? ZX48_SNA128_DUP_SIZE : ZX48_SNA128_SIZE))
         return 0;
     m->mode128 = 1;
+    m->ay_present = 1;
     m->paging = m->file[49181] & 0x3fu;
     if (!restore_sna_cpu(m)) return 0;
     for (unsigned int i = 0; i < 16384; ++i) {
@@ -529,22 +567,7 @@ static int load_optional_rom_plus2(zx48_machine *m) {
     return 0;
 }
 
-static int rom_command(const char *path) {
-    return (path[0] == 'R' || path[0] == 'r') &&
-           (path[1] == 'O' || path[1] == 'o') &&
-           (path[2] == 'M' || path[2] == 'm') && path[3] == 0;
-}
-
-static int rom128_command(const char *path) {
-    return (path[0] == 'R' || path[0] == 'r') &&
-           (path[1] == 'O' || path[1] == 'o') &&
-           (path[2] == 'M' || path[2] == 'm') &&
-           path[3] == '1' && path[4] == '2' && path[5] == '8' &&
-           path[6] == 0;
-}
-
-static int rom_plus2_command(const char *path) {
-    const char *command = "ROMPLUS2";
+static int command_is(const char *path, const char *command) {
     unsigned int i = 0;
     while (command[i] && path[i]) {
         char ch = path[i];
@@ -570,70 +593,138 @@ static int plus2_rom_path(const char *path) {
     return name[i] == 0 && expected[i] == 0;
 }
 
-static int tape_command(const char *path) {
-    return (path[0] == 'T' || path[0] == 't') &&
-           (path[1] == 'A' || path[1] == 'a') &&
-           (path[2] == 'P' || path[2] == 'p') &&
-           (path[3] == 'E' || path[3] == 'e') && path[4] == 0;
+/* Submit a tokenized direct command only after NEW has initialized RAM and
+ * the original 48K ROM reaches its editor. Skip CALL EDITOR, not the ROM's
+ * syntax checker or LOAD implementation. See ROM MAIN-2 and SET-MIN. */
+static void autoload_tape(zx48_machine *m) {
+    if (!m->tape_autoload || m->cpu.pc != 0x12b1u) return;
+    m->tape_autoload = 0;
+    unsigned int line = word_at(m->memory, 0x5c59u);
+    static const unsigned char command[] = {0xef, '"', '"', 0x0d, 0x80};
+    if (line < 0x5ccbu || line + sizeof(command) + 32u >= m->cpu.sp ||
+        m->memory[0x12b1] != 0xcd || m->memory[0x12b2] != 0x2c ||
+        m->memory[0x12b3] != 0x0f || m->memory[line] != 0x0d) {
+        m->tape_failed = 1; /* Unsupported ROM/editor state. */
+        return;
+    }
+    for (unsigned int i = 0; i < sizeof(command); ++i)
+        m->memory[line + i] = command[i];
+    put_word(m->memory, 0x5c5b, (uint16_t)(line + 3u)); /* K-CUR */
+    put_word(m->memory, 0x5c5d, (uint16_t)line);        /* CH-ADD */
+    put_word(m->memory, 0x5c61, (uint16_t)(line + sizeof(command)));
+    put_word(m->memory, 0x5c63, (uint16_t)(line + sizeof(command)));
+    put_word(m->memory, 0x5c65, (uint16_t)(line + sizeof(command)));
+    m->cpu.pc = 0x12b4u;
 }
 
-static int pulse_command(const char *path) {
-    return (path[0] == 'P' || path[0] == 'p') &&
-           (path[1] == 'U' || path[1] == 'u') &&
-           (path[2] == 'L' || path[2] == 'l') &&
-           (path[3] == 'S' || path[3] == 's') &&
-           (path[4] == 'E' || path[4] == 'e') && path[5] == 0;
-}
-
-static int tzx_command(const char *path) {
-    return (path[0] == 'T' || path[0] == 't') &&
-           (path[1] == 'Z' || path[1] == 'z') &&
-           (path[2] == 'X' || path[2] == 'x') && path[3] == 0;
-}
-
-/* A mounted standard TAP feeds the original 48K ROM's LD-BYTES entry at
- * 0x0556. The ROM supplies A=flag, DE=payload length, IX=destination, and
- * carry=LOAD (clear means VERIFY). The call still returns to the ROM caller;
- * only cassette pulse decoding is accelerated. See the 48K ROM disassembly:
+/* LD-BYTES reads DE bytes and then a checksum byte, rather than requiring
+ * the physical block to have exactly that size. Preserve partial transfers
+ * and VERIFY's first mismatching address. No tape signals are generated.
  * https://skoolkid.github.io/rom/asm/0556.html */
 static int fast_load_tape(zx48_machine *m) {
-    if (m->pulse_mode || !m->tape_size || m->tape_position == m->tape_size ||
+    if (m->pulse_mode || !m->tape_size ||
         m->cpu.pc != 0x0556u) return 0;
+    /* In 128K/+2 mode this address belongs to LD-BYTES only in ROM 1.
+     * Never consume a file block while executing the editor ROM (bank 0). */
+    if (m->mode128 && !(m->paging & 0x10u)) return 0;
+    /* Entry bytes shared by the bundled 48K, 128K ROM 1 and +2 ROM 1.
+     * A replacement ROM must expose the same entry before it can be trapped. */
+    static const unsigned char entry[] = {
+        0x14, 0x08, 0x15, 0xf3, 0x3e, 0x0f, 0xd3, 0xfe,
+        0x21, 0x3f, 0x05, 0xe5, 0xdb, 0xfe, 0x1f, 0xe6
+    };
+    for (unsigned int i = 0; i < sizeof(entry); ++i) {
+        if (memory_read(m, (uint16_t)(0x0556u + i)) != entry[i]) {
+            m->tape_failed = 5;
+            return 1;
+        }
+    }
     zx48_tap_block block;
-    if (zx48_tap_next(m->file, m->tape_size,
-                      &m->tape_position, &block) != 1) return 0;
+    zx48_load_event event = {
+        .offset = m->tape_position, .address = m->cpu.ix,
+        .requested = ((unsigned int)m->cpu.d << 8) | m->cpu.e,
+        .expected_flag = m->cpu.a, .actual_flag = 256u,
+        .caller = memory_read(m, m->cpu.sp) |
+            ((unsigned int)memory_read(m, (uint16_t)(m->cpu.sp + 1u)) << 8),
+        .verify = !m->cpu.cf, .result = "EOF"
+    };
+    int block_status = zx48_tap_stream_next(&m->tape_stream, &block);
+    m->tape_position = m->tape_stream.position;
+    if (block_status != 1) {
+        /* Never fall through into the physical tape reader at EOF. */
+        m->tape_failed = block_status < 0 ? 4 : 2;
+        event.result = block_status < 0 ? "FILE_IO" : "EOF";
+        event.remaining = event.requested;
+        zx48_log_block(&event);
+        return 1;
+    }
+    ++m->tape_blocks_read;
+    event.length = block.length;
+    event.actual_flag = block.bytes[0];
 
     z80 *cpu = &m->cpu;
     unsigned int requested = ((unsigned int)cpu->d << 8) | cpu->e;
-    unsigned char parity = 0;
-    for (unsigned int i = 0; i < block.length; ++i)
-        parity ^= block.bytes[i];
-    int success = block.bytes[0] == cpu->a &&
-                  block.length == requested + 2u;
-    if (success) {
+    int load = cpu->cf;
+    unsigned char parity = block.bytes[0];
+    unsigned char mismatch = (unsigned char)(cpu->a ^ block.bytes[0]);
+    int checksum_read = 0;
+    cpu->h = parity;
+    cpu->l = block.bytes[0];
+    if (!mismatch) {
         unsigned int processed = 0;
-        for (; processed < requested; ++processed) {
+        /* Even the physical block's final byte becomes data if DE asks for
+         * it. The ROM then fails while waiting for the missing checksum. */
+        for (; processed < requested && processed + 1u < block.length;
+             ++processed) {
             uint16_t address = (uint16_t)(cpu->ix + processed);
             unsigned char value = block.bytes[processed + 1];
-            if (cpu->cf) memory_write(m, address, value);
-            else if (memory_read(m, address) != value) {
-                success = 0;
-                break;
+            parity ^= value;
+            cpu->l = value;
+            if (load) memory_write(m, address, value);
+            else {
+                mismatch = (unsigned char)(memory_read(m, address) ^ value);
+                if (mismatch) break;
             }
         }
         cpu->ix = (uint16_t)(cpu->ix + processed);
         requested -= processed;
         cpu->d = (unsigned char)(requested >> 8);
         cpu->e = (unsigned char)requested;
-        if (parity) success = 0;
+        if (!mismatch && !requested && processed + 1u < block.length) {
+            cpu->l = block.bytes[processed + 1u];
+            parity ^= cpu->l;
+            checksum_read = 1;
+        }
+        cpu->h = parity;
     }
-    if (success) {
-        cpu->a = 0;
-        set_flags(cpu, 0xbbu); /* CP 1 with A=0: carry means success. */
+    if (checksum_read) {
+        cpu->a = parity;
+        /* CP 1: undocumented X/Y bits come from the operand, not result. */
+        set_flags(cpu, (unsigned char)(0x02u |
+            (((unsigned char)(parity - 1u)) & 0x80u) |
+            (parity == 1u ? 0x40u : 0u) |
+            ((parity & 15u) == 0 ? 0x10u : 0u) |
+            (parity == 0x80u ? 0x04u : 0u) |
+            (parity == 0 ? 1u : 0u)));
+    } else if (mismatch) {
+        /* Type mismatch and VERIFY mismatch return the XOR flags. */
+        unsigned char bits = mismatch;
+        bits ^= bits >> 4;
+        bits ^= bits >> 2;
+        bits ^= bits >> 1;
+        cpu->a = mismatch;
+        set_flags(cpu, (unsigned char)((mismatch & 0xa8u) |
+            ((bits & 1u) ? 0u : 4u)));
     } else {
         cpu->cf = 0;
         cpu->zf = 0;
     }
+    if (!cpu->cf) ++m->tape_reads_failed;
+    event.remaining = requested;
+    event.result = checksum_read ? (cpu->cf ? "OK" : "CHECKSUM") :
+        mismatch ? (event.expected_flag != event.actual_flag ? "FLAG" : "VERIFY") :
+        "SHORT";
+    zx48_log_block(&event);
     /* LD-BYTES disables interrupts while reading, then enables them before
      * returning via SA/LD-RET. Pop the original CALL return address. */
     cpu->iff1 = cpu->iff2 = 1;
@@ -643,6 +734,79 @@ static int fast_load_tape(zx48_machine *m) {
     cpu->sp = (uint16_t)(cpu->sp + 2u);
     cpu->cyc += 10;
     return 1;
+}
+
+/* Host controls remain available while emulated time is stopped. */
+static int poll_controls(zx48_machine *m) {
+    unsigned char keys[ZX_KEYBOARD_STATE_BYTES];
+    int result = zx_keyboard_poll(keys);
+    if (result > 0) return 1;
+    if (result < 0) return 0;
+    if (keys[0] & 0x02u) return 1; /* Escape */
+    unsigned char f7 = (keys[0x41u / 8u] >> (0x41u % 8u)) & 1u;
+    if (f7 && !m->f7_held) {
+        m->paused ^= 1u;
+        m->step_frame = 0;
+        snapshot_notice(m, m->paused ? "PAUSED: F7 RUN / F10 FRAME" : "RUNNING");
+    }
+    m->f7_held = f7;
+    unsigned char f10 = (keys[0x44u / 8u] >> (0x44u % 8u)) & 1u;
+    if (f10 && !m->f10_held && m->paused) m->step_frame = 1;
+    m->f10_held = f10;
+    unsigned char f8 = (keys[0x42u / 8u] >> (0x42u % 8u)) & 1u;
+    if (f8 && !m->f8_held) {
+        static const char *const labels[ZX_INPUT_MODE_COUNT] = {
+            "INPUT: CURSOR 5/6/7/8/0",
+            "INPUT: ROM CAPS + 5/6/7/8",
+            "INPUT: SINCLAIR 6/7/8/9/0",
+            "INPUT: SINCLAIR 1/2/3/4/5",
+            "INPUT: QAOP + SPACE",
+            "INPUT: KEMPSTON ONLY"
+        };
+        m->input_mode = (m->input_mode + 1u) % ZX_INPUT_MODE_COUNT;
+        snapshot_notice(m, labels[m->input_mode]);
+    }
+    m->f8_held = f8;
+    zx_spectrum_input_update(&m->input, keys, m->input_mode);
+    unsigned char f5 = (keys[0x3fu / 8u] >> (0x3fu % 8u)) & 1u;
+    if (f5 && !m->f5_held) save_snapshot(m, 0);
+    m->f5_held = f5;
+    unsigned char f6 = (keys[0x40u / 8u] >> (0x40u % 8u)) & 1u;
+    if (f6 && !m->f6_held) save_snapshot(m, 1);
+    m->f6_held = f6;
+    unsigned char f9 = (keys[0x43u / 8u] >> (0x43u % 8u)) & 1u;
+    if (f9 && !m->f9_held) {
+        if (m->pulse_mode) {
+            m->pulse_started = zx48_pulse_start(&m->pulse, m->file, m->tape_size,
+                                              m->pulse_format, m->cpu.cyc);
+        } else if (m->tape_stream.fd >= 3) {
+            if (zx48_tap_stream_rewind(&m->tape_stream) < 0) {
+                snapshot_notice(m, "TAP REWIND FAILED");
+            } else {
+                m->tape_position = 0;
+                snapshot_notice(m, "TAP REWOUND TO FIRST BLOCK");
+            }
+        } else {
+            snapshot_notice(m, "NO TAP FILE MOUNTED");
+        }
+    }
+    m->f9_held = f9;
+    return 0;
+}
+
+static void present_screen(zx48_machine *m) {
+    const unsigned char *screen = m->mode128 ?
+        m->ram128[(m->paging & 8u) ? 7 : 5] : &m->memory[ZX48_RAM_START];
+    zx_gfx_load_screen(screen);
+    if (m->snapshot_notice_frames) {
+        unsigned int length = 0;
+        while (m->snapshot_notice[length]) ++length;
+        zx_gfx_colors(7, 0);
+        zx_gfx_style(0, 0);
+        zx_gfx_text_at(0, 23, m->snapshot_notice, length, 0);
+        if (!m->paused) --m->snapshot_notice_frames;
+    }
+    m->screen_refresh = 0;
 }
 
 static void display_scr(zx48_machine *m, const char *path) {
@@ -668,7 +832,7 @@ static void display_scr(zx48_machine *m, const char *path) {
     zx_gfx_mode(0);
 }
 
-void zx_main(void) {
+static void run_machine(void) {
     char path[64];
     int length = zx_spectrum_take_path(path, sizeof(path));
     say("ZX48: SPECTRUM RUNTIME (SNA, Z80, SCR, ROM)\n");
@@ -677,7 +841,8 @@ void zx_main(void) {
         return;
     }
     if (length == 0) {
-        say("FILE PATH (ENTER: DEMO; ROM; ROM128; ROMPLUS2; TAPE; PULSE; TZX)> ");
+        say("ENTER: DEMO; ROM/ROM128/ROMPLUS2; TAPE/TAPE128/TAPEPLUS2\n");
+        say("FILE PATH OR COMMAND> ");
         length = zx_readline(path, sizeof(path));
         if (length < 0) return;
         if (length == 0) {
@@ -689,13 +854,23 @@ void zx_main(void) {
         display_scr(&machine, path);
         return;
     }
-    int tzx_mode = tzx_command(path);
-    int pulse_mode = pulse_command(path) || tzx_mode;
-    int mount_tape = tape_command(path) || pulse_mode;
-    int boot128 = rom128_command(path);
-    int boot_plus2 = rom_plus2_command(path);
+    /* Explicit TAP files belong to the Spectrum ROM loader. The empty-path
+     * built-in CODE demo retains its direct entry-point launch. */
+    int direct_tape = length > 0 && has_extension(path, "TAP");
+    if (command_is(path, "PULSE") || command_is(path, "TZX")) {
+        say("CASSETTE PLAYBACK DISABLED; OPEN A TAP FILE OR SNAPSHOT\n");
+        return;
+    }
+    int tzx_mode = command_is(path, "TZX");
+    int pulse_mode = command_is(path, "PULSE") || tzx_mode;
+    int tape128 = command_is(path, "TAPE128");
+    int tape_plus2 = command_is(path, "TAPEPLUS2");
+    int mount_tape = command_is(path, "TAPE") || tape128 || tape_plus2 ||
+                     pulse_mode || direct_tape;
+    int boot128 = command_is(path, "ROM128") || tape128;
+    int boot_plus2 = command_is(path, "ROMPLUS2") || tape_plus2;
     int direct_rom = has_extension(path, "ROM");
-    int boot_rom = rom_command(path) || boot128 || boot_plus2 || mount_tape || direct_rom;
+    int boot_rom = command_is(path, "ROM") || boot128 || boot_plus2 || mount_tape || direct_rom;
     if (boot_rom) {
         int loaded;
         if (boot_plus2) loaded = load_optional_rom_plus2(&machine);
@@ -719,26 +894,65 @@ void zx_main(void) {
         }
         machine.mode128 = (unsigned char)(boot128 || boot_plus2);
         machine.mode_plus2 = (unsigned char)boot_plus2;
+        machine.ay_present = machine.mode128;
+        machine.input_mode = direct_tape ? ZX_INPUT_CURSOR : ZX_INPUT_ROM_CURSOR;
         init_cpu(&machine);
         if (mount_tape) {
-            say(tzx_mode ? "TZX PATH> " : "TAP PATH> ");
-            if (zx_readline(path, sizeof(path)) <= 0) return;
-            int tape_size = zx_read_file(path, (char *)machine.file,
-                                         sizeof(machine.file));
-            if (tape_size < 0 || (tzx_mode ?
-                !zx48_tzx_validate(machine.file, (unsigned int)tape_size) :
-                !zx48_tap_validate(machine.file, (unsigned int)tape_size))) {
-                say(tzx_mode ? "INVALID OR UNSUPPORTED TZX (MAX 65536 BYTES)\n" :
-                    "INVALID OR UNREADABLE TAP (MAX 65536 BYTES)\n");
-                return;
+            if (!direct_tape) {
+                say(tzx_mode ? "TZX PATH> " : "TAP PATH> ");
+                if (zx_readline(path, sizeof(path)) <= 0) return;
             }
-            machine.tape_size = (unsigned int)tape_size;
+            if (pulse_mode) {
+                int tape_size = zx_read_file(path, (char *)machine.file,
+                                             sizeof(machine.file));
+                if (tape_size < 0 || (tzx_mode ?
+                    !zx48_tzx_validate(machine.file, (unsigned int)tape_size) :
+                    !zx48_tap_validate(machine.file, (unsigned int)tape_size))) {
+                    say("INVALID OR UNSUPPORTED PULSE IMAGE (MAX 262144 BYTES)\n");
+                    return;
+                }
+                machine.tape_size = (unsigned int)tape_size;
+            } else {
+                if (zx48_tap_stream_open(&machine.tape_stream, path, machine.file,
+                                         sizeof(machine.file)) < 0) {
+                    say("TAP OPEN FAILED: INVALID, UNREADABLE OR CANCELLED\n");
+                    return;
+                }
+                machine.tape_size = machine.tape_stream.size;
+            }
             machine.pulse_mode = (unsigned char)pulse_mode;
             machine.pulse_format = tzx_mode ? ZX48_PULSE_TZX : ZX48_PULSE_TAP;
+            if (direct_tape) {
+                zx48_tap_block first;
+                if (zx48_tap_stream_next(&machine.tape_stream, &first) != 1 ||
+                    zx48_tap_stream_rewind(&machine.tape_stream) < 0) return;
+                if (first.length == 19u && first.bytes[0] == 0 &&
+                    first.bytes[1] == 3) {
+                    zx48_tap_result result;
+                    if (zx48_load_code_blocks(zx48_tap_stream_next, &machine.tape_stream,
+                                              machine.memory, &result) != ZX48_TAP_OK) {
+                        say("INVALID DIRECT CODE TAP\n");
+                        return;
+                    }
+                    init_cpu(&machine);
+                    machine.cpu.pc = result.entry;
+                    machine.cpu.sp = 0xfffeu;
+                    machine.cpu.interrupt_mode = 1;
+                    zx48_tap_stream_close(&machine.tape_stream);
+                    machine.tape_size = 0;
+                } else {
+                    machine.tape_autoload = 1;
+                }
+            }
             if (pulse_mode)
                 say("TAPE PULSE MODE; USE ROM LOAD OR F9 TO RESTART\n");
+            else if (!direct_tape) {
+                say("TAP DIRECT FILE LOADING; F9 REWINDS FILE\n");
+                say(machine.mode128 ? "SELECT TAPE LOADER IN THE ROM MENU OR USE LOAD\n" :
+                                      "USE ROM LOAD OR VERIFY\n");
+            }
             else
-                say("TAP FAST-LOAD MODE; USE ROM LOAD OR VERIFY\n");
+                say("TAP AUTOLOAD: DIRECT FILE BLOCKS\n");
         }
         say(boot_plus2 ? "+2 ROM BOOT; STARTING SPECTRUM BASIC\n" :
               boot128 ? "128K ROM BOOT; STARTING SPECTRUM BASIC\n" :
@@ -776,14 +990,15 @@ void zx_main(void) {
                 else say("INVALID Z80 SNAPSHOT\n");
                 return;
             }
-            if (machine.mode128) {
+            machine.ay_present = zx48_z80_has_ay(machine.file, (unsigned int)size);
+            if (machine.ay_present) {
                 machine.ay_selected = machine.file[38] & 15u;
                 for (unsigned int i = 0; i < 16; ++i)
                     machine.ay_registers[i] = machine.file[39 + i] &
                                                ay_register_masks[i];
+                /* Snapshots store the shape, but not envelope progress. */
+                machine.ay_envelope_start_cyc = machine.cpu.cyc;
             }
-            machine.cpu.cyc = zx48_z80_frame_phase(
-                machine.file, (unsigned int)size, machine.mode128);
         } else if (has_extension(path, "SNA")) {
             if (size == ZX48_SNA128_SIZE || size == ZX48_SNA128_DUP_SIZE ?
                 !load_sna128(&machine, size) : !load_sna(&machine, size)) {
@@ -808,6 +1023,7 @@ void zx_main(void) {
         machine.ram128[(machine.paging & 8u) ? 7 : 5] :
         &machine.memory[ZX48_RAM_START];
     if (zx_gfx_load_screen(screen) < 0) return;
+    if (machine.tape_size && !machine.pulse_mode) zx48_log_start(path);
 
     /* A restored snapshot is already at an instruction boundary. Sample an
      * active ULA signal before executing its first instruction as well. */
@@ -819,9 +1035,25 @@ void zx_main(void) {
     unsigned long frame_end = machine.cpu.cyc + first_frame_left;
     unsigned long deadline = zx_ticks() +
                              (first_frame_left <= frame_tstates / 2u ? 1u : 2u);
+    unsigned long next_input = machine.cpu.cyc;
     for (;;) {
-        unsigned int steps = 0;
+        if (machine.paused) {
+            while (machine.paused && !machine.step_frame) {
+                if (poll_controls(&machine)) goto stop;
+                if (machine.screen_refresh) present_screen(&machine);
+                if (machine.paused && !machine.step_frame) zx_sleep(1);
+            }
+            machine.step_frame = 0;
+            /* Wall time spent paused must never become a catch-up burst.
+             * Keep the last host snapshot through the first input interval. */
+            deadline = zx_ticks() + 2;
+            next_input = machine.cpu.cyc + frame_tstates / 4u;
+        }
         while (machine.cpu.cyc < frame_end) {
+            autoload_tape(&machine);
+            if (machine.tape_autoload && machine.cpu.cyc > 10ul * 3500000ul)
+                machine.tape_failed = 3;
+            if (machine.tape_failed) goto stop;
             if (!machine.rom_present && machine.cpu.pc < ZX48_RAM_START) {
                 zx_gfx_mode(0);
                 say(machine.mode_plus2 ?
@@ -838,45 +1070,15 @@ void zx_main(void) {
                     machine.pulse_format, machine.cpu.cyc);
             }
             if (!fast_load_tape(&machine)) z80_step(&machine.cpu);
-            if ((++steps & 1023u) == 0) {
-                /* Guest IN polling consumes raw scan events while updating the
-                 * held-key map. Read that map so Escape still exits ZX48 even
-                 * when the guest has already polled the keyboard port. */
-                unsigned char keys[ZX_KEYBOARD_STATE_BYTES];
-                if (zx_keyboard_state(keys) == 0) {
-                    if (keys[0] & 0x02u)
-                        goto stop; /* PC set-1 scan code 0x01: Escape. */
-                    unsigned char f5 = (keys[0x3fu / 8u] &
-                                        (1u << (0x3fu % 8u))) != 0;
-                    if (f5 && !machine.f5_held) save_snapshot(&machine, 0);
-                    machine.f5_held = f5;
-                    unsigned char f6 = (keys[0x40u / 8u] &
-                                        (1u << (0x40u % 8u))) != 0;
-                    if (f6 && !machine.f6_held) save_snapshot(&machine, 1);
-                    machine.f6_held = f6;
-                    unsigned char f9 = (keys[0x43u / 8u] &
-                                        (1u << (0x43u % 8u))) != 0;
-                    if (machine.pulse_mode && f9 && !machine.f9_held)
-                        machine.pulse_started = zx48_pulse_start(
-                            &machine.pulse, machine.file, machine.tape_size,
-                            machine.pulse_format, machine.cpu.cyc);
-                    machine.f9_held = f9;
-                }
-                if (zx_check_break()) goto stop;
+            if (machine.tape_failed) goto stop;
+            if (machine.cpu.cyc >= next_input) {
+                /* Four host snapshots per frame (~5 ms emulated intervals).
+                 * Guest IN loops use only the decoded local snapshot. */
+                next_input = machine.cpu.cyc + frame_tstates / 4u;
+                if (poll_controls(&machine)) goto stop;
             }
         }
-        screen = machine.mode128 ?
-            machine.ram128[(machine.paging & 8u) ? 7 : 5] :
-            &machine.memory[ZX48_RAM_START];
-        zx_gfx_load_screen(screen);
-        if (machine.snapshot_notice_frames) {
-            unsigned int length = 0;
-            while (machine.snapshot_notice[length]) ++length;
-            zx_gfx_colors(7, 0);
-            zx_gfx_style(0, 0);
-            zx_gfx_text_at(0, 23, machine.snapshot_notice, length, 0);
-            --machine.snapshot_notice_frames;
-        }
+        present_screen(&machine);
         update_beeper(&machine);
         /* INT is sampled by the CPU throughout its active window. Keep host
          * frame deadlines fixed so instruction overshoot cannot accumulate. */
@@ -889,5 +1091,29 @@ void zx_main(void) {
 stop:
     zx_tone(0);
     zx_gfx_mode(0);
+    if (zx48_log_finish(machine.cpu.pc, machine.tape_failed) < 0)
+        say("ZX48: COULD NOT WRITE /VAR/LOG/ZX48.LOG\n");
+    if (machine.tape_failed == 1)
+        say("TAP AUTOLOAD FAILED: UNSUPPORTED ROM EDITOR STATE\n");
+    else if (machine.tape_failed == 2)
+        say("TAP LOAD FAILED: NO NEXT FILE BLOCK\n");
+    else if (machine.tape_failed == 3)
+        say("TAP AUTOLOAD FAILED: ROM STARTUP TIMEOUT\n");
+    if (machine.tape_failed == 4)
+        say("TAP LOAD FAILED: FILE READ ERROR\n");
+    else if (machine.tape_failed == 5)
+        say("TAP LOAD FAILED: UNSUPPORTED ROM LOAD ROUTINE\n");
+    if (machine.tape_size && !machine.pulse_mode) {
+        say_unsigned("TAP BLOCKS READ: ", machine.tape_blocks_read);
+        say_unsigned("FAILED READS: ", machine.tape_reads_failed);
+        say_unsigned("FILE OFFSET: ", machine.tape_position);
+        say_unsigned("FILE SIZE: ", machine.tape_size);
+    }
     say("ZX48 STOPPED\n");
+}
+
+void zx_main(void) {
+    machine.tape_stream.fd = -1;
+    run_machine();
+    zx48_tap_stream_close(&machine.tape_stream);
 }

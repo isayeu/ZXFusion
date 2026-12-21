@@ -187,6 +187,10 @@ int ahci_read_sector(zx_u64 lba, void *buffer) {
     __asm__ __volatile__("" : : : "memory");
     mmio_write(disk_port, 0x10, 0xffffffffu);
     mmio_write(disk_port, 0x38, 1);
+    /* Most virtual-disk commands complete quickly. Poll briefly before
+     * sleeping until the 100 Hz timer, which otherwise adds 10 ms/sector. */
+    for (u32 spin = 0; spin < 2048 && (mmio_read(disk_port, 0x38) & 1u); ++spin)
+        __asm__ __volatile__("pause" : : : "memory");
     for (u32 i = 0; i < 500; ++i) {
         u32 ci = mmio_read(disk_port, 0x38);
         u32 is = mmio_read(disk_port, 0x10);
@@ -247,6 +251,10 @@ int ahci_write_sector(zx_u64 lba, const void *buffer) {
     __asm__ __volatile__("" : : : "memory");
     mmio_write(disk_port, 0x10, 0xffffffffu);
     mmio_write(disk_port, 0x38, 1);
+    /* Most virtual-disk commands complete quickly. Poll briefly before
+     * sleeping until the 100 Hz timer, which otherwise adds 10 ms/sector. */
+    for (u32 spin = 0; spin < 2048 && (mmio_read(disk_port, 0x38) & 1u); ++spin)
+        __asm__ __volatile__("pause" : : : "memory");
     for (u32 i = 0; i < 500; ++i) {
         u32 ci = mmio_read(disk_port, 0x38);
         u32 is = mmio_read(disk_port, 0x10);
@@ -286,6 +294,10 @@ int ahci_flush_cache(void) {
     __asm__ __volatile__("" : : : "memory");
     mmio_write(disk_port, 0x10, 0xffffffffu);
     mmio_write(disk_port, 0x38, 1);
+    /* Most virtual-disk commands complete quickly. Poll briefly before
+     * sleeping until the 100 Hz timer, which otherwise adds 10 ms/sector. */
+    for (u32 spin = 0; spin < 2048 && (mmio_read(disk_port, 0x38) & 1u); ++spin)
+        __asm__ __volatile__("pause" : : : "memory");
     for (u32 i = 0; i < 500; ++i) {
         u32 ci = mmio_read(disk_port, 0x38);
         u32 is = mmio_read(disk_port, 0x10);

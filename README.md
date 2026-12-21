@@ -7,7 +7,8 @@ and shell. It includes a native BASIC interpreter, FAT16 storage, a two-panel
 file manager, a 256×192 graphics mode, and PC-speaker sound. Full Spectrum
 compatibility is a project goal, not current functionality: the Z80 runtime
 can execute 48K/128K `.SNA` and `.Z80` snapshots and directly load standard
-CODE `.TAP` blocks. AY has a single-voice PC-speaker fallback; full AY mixing
+CODE `.TAP` blocks. AY (including standard 48K expansions in `.Z80` snapshots)
+has a single-voice PC-speaker fallback; full AY mixing
 and several peripherals are still missing.
 
 **ZX Fusion — экспериментальная ОС для x86-64, цель совместимости которой —
@@ -43,7 +44,8 @@ kernel/user boundaries. This does not imply Linux ABI or POSIX compatibility.
   scheduler for up to four concurrent processes.
 - Shell commands: `help`, `ls`, `cat`, `df`, `cd`, `pwd`, `mkdir`, `rm`, `cp`,
   `mv`, `basic`, `zxfm`, `sshd`, `run`, `clear`, `mem`, `uptime`, and `hostname`.
-- FAT16 boot disk and a second `/MNT/VDISK` volume. The QEMU launcher creates
+- VFS with FAT16 system disk, persistent `/HOME` data disk, process-owned
+  streaming file handles, and a read-only `/MNT/VDISK` volume. The QEMU launcher creates
   `/MNT/VDISK` from the host `vdisk/` folder on each run; it is read-only to the
   guest, and guest changes do not persist.
 - ZX Fusion BASIC with program editing, loops, branches, subroutines, arrays,
@@ -58,11 +60,22 @@ kernel/user boundaries. This does not imply Linux ABI or POSIX compatibility.
   screen, approximate 48K beeper and single-voice AY tones, 50 Hz frame pacing,
   and Spectrum ULA interrupt timing. `RUN ZX48` starts it; press Enter for
   `Z80DEMO.TAP`, enter `ROM`, `ROM128`, or `ROMPLUS2` to boot the bundled
-  Spectrum BASIC ROM, enter `TAPE` for ROM fast-loading, `PULSE` for cassette
-  pulses, `TZX` for supported TZX blocks, or an absolute file path. Escape or
-  Ctrl+C exits.
+  Spectrum BASIC ROM, enter `TAPE` for direct ROM file-block loading, or an
+  absolute file path. Cassette waveform loading (`PULSE`/`TZX`) is obsolete and
+  disabled. Escape or
+  Ctrl+C exits. F7 pauses/resumes; F10 advances one frame while paused.
+  F5/F6 save SNA/Z80 snapshots even on pause; Z80 saves compress individual
+  RAM pages when beneficial. F8 cycles Cursor, ROM cursor, Sinclair,
+  QAOP and Kempston-only input profiles.
   See [ZX48 runtime](docs/ZX48_RUNTIME.md) for ROM setup and current limits.
-- In ZXFM, Enter on a `.SNA` or `.Z80` file launches it in ZX48; Enter on a
+- Direct TAP loading streams blocks through VFS, allowing files larger than
+  256 KiB without buffering the complete image. A 327,739-byte BASIC TAP has
+  been loaded in QEMU in 48K, 128K and +2 modes; `TAPE128`/`TAPEPLUS2` select
+  the banked models for manual ROM loading.
+- In ZXFM, Enter on a `.TAP` automatically loads it in ZX48 using file blocks
+  through the original ROM (no cassette pulses or manual LOAD); F4 retains
+  native BASIC import. Custom loaders that bypass ROM still need support.
+  Enter on a `.SNA` or `.Z80` file launches it in ZX48; Enter on a
   standard `.SCR` file displays its bitmap and colours, while Enter on a
   16 KiB or 32 KiB `.ROM` boots 48K or 128K Spectrum BASIC.
   These return to
@@ -81,6 +94,13 @@ kernel/user boundaries. This does not imply Linux ABI or POSIX compatibility.
   `pwd`/`cd`, filesystem-backed `ls`/`cat`, and PTY echo/edit keys.
 - Run `make test-sshd` for the protocol check and
   `python3 scripts/sshd-check.py` for OpenSSH integration.
+- Run `make test-zx48-interrupts test-zx48-tap-stream test-basic-numeric` for
+  the current ZX48/BASIC host regressions. The MIT `z80test` fixtures are
+  available under `tests/fixtures/z80test/`; build the diagnostic runner with
+  `cc -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user tests/z80test-runner.c
+  src/user/z80/z80.c -o build/z80test-runner` and run it against the TAP files.
+  The documented `z80doc` and `z80docflags` suites pass; undocumented flags and
+  MEMPTR suites remain active compatibility work.
 - Native process calls: `zx_spawn`, `zx_yield`, and `zx_sleep`; each process
   has an independent address space and stack.
 
@@ -252,3 +272,13 @@ core is also MIT licensed; its copyright notice and license are preserved in
 ROM images have [separate redistribution terms](docs/ROM_LICENSE.md) and are
 not MIT-licensed. Other third-party materials are excluded unless their
 redistribution terms are documented.
+
+### Persistent user disk
+
+`make image` and `scripts/run-qemu.sh` create `build/ZXFusion.home.img` once,
+migrating the complete existing `/HOME`. Later system rebuilds retain this disk.
+The migration keeps a `.pre-home-migration` system-image backup. Stop the VM
+before rebuilding and back up both system and HOME images. Set
+`ZXFUSION_HOME_IMAGE` consistently for build and launch to choose another disk.
+See [storage details](docs/FILESYSTEM.md) and run `make test-vfs-storage` for the
+isolated migration and streaming-I/O checks.

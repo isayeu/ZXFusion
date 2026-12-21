@@ -92,10 +92,11 @@ unsigned long zx_ticks(void);
 /* Write one character or line-editor control key to the app console. */
 int zx_put_char(int character);
 
-/* Read an existing FAT16 file, or replace a preallocated file of equal size. */
+/* Read a whole VFS file; the legacy write below replaces an equal-sized file. */
 int zx_read_file(const char *path, char *buffer, zx_size_t capacity);
 int zx_write_file(const char *path, const char *buffer, zx_size_t length);
-/* Atomically create or replace up to ZX_SYS_READ_MAX bytes in /HOME. */
+/* Atomically create or replace up to ZX_SYS_READ_MAX bytes in /HOME.
+ * System applications have narrowly scoped additional paths (ZX48.LOG). */
 int zx_replace_file(const char *path, const char *buffer, zx_size_t length);
 int zx_set_file_metadata(const char *path, unsigned int flags,
                          unsigned int mode, const unsigned int times[2]);
@@ -144,8 +145,36 @@ int zx_gfx_write_byte(unsigned int address, unsigned int value);
 int zx_gfx_load_screen(const unsigned char screen[6912]);
 /* Decode Spectrum keyboard and Kempston ports in the shared user-space module. */
 int zx_spectrum_in(unsigned int port);
+/* Cached input for emulators: refresh from one host snapshot, then decode
+ * any number of guest IN instructions without entering the kernel. */
+typedef struct {
+    unsigned char columns[8];
+    unsigned char controls;
+} zx_spectrum_input;
+enum {
+    ZX_INPUT_CURSOR = 0,
+    ZX_INPUT_ROM_CURSOR,
+    ZX_INPUT_SINCLAIR_67890,
+    ZX_INPUT_SINCLAIR_12345,
+    ZX_INPUT_QAOP,
+    ZX_INPUT_KEMPSTON,
+    ZX_INPUT_MODE_COUNT
+};
+void zx_spectrum_input_update(zx_spectrum_input *input,
+    const unsigned char state[ZX_KEYBOARD_STATE_BYTES], int mode);
+int zx_spectrum_input_read(const zx_spectrum_input *input, unsigned int port);
 /* Snapshot the held PC set-1 scan codes as a 256-bit map. */
 int zx_keyboard_state(unsigned char state[ZX_KEYBOARD_STATE_BYTES]);
+/* Held keys plus new presses drained during this poll, including short taps.
+ * Returns 1 and consumes pending Ctrl+C, 0 otherwise, or -1 on failure. */
+int zx_keyboard_poll(unsigned char state[ZX_KEYBOARD_STATE_BYTES]);
+/* Process-owned file descriptors. Transfers are bounded by ZX_FILE_IO_MAX;
+ * seek is restricted to [0, file size], writes can extend at EOF. */
+int zx_file_open(const char *path, unsigned int flags);
+int zx_file_read(int fd, void *buffer, unsigned int length);
+int zx_file_write(int fd, const void *buffer, unsigned int length);
+long long zx_file_seek(int fd, long long offset, unsigned int whence);
+int zx_file_close(int fd);
 /* Current local game controls: ZX_GAME_RIGHT/LEFT/DOWN/UP/FIRE. */
 int zx_game_controls(void);
 int zx_gfx_colors(int ink, int paper);

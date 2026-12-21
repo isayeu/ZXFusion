@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="$ROOT_DIR/build"
 IMAGE="${ZXFUSION_IMAGE:-$BUILD_DIR/ZXFusion.img}"
+HOME_IMAGE="${ZXFUSION_HOME_IMAGE:-${IMAGE%.img}.home.img}"
 EFI_APP="$BUILD_DIR/esp/EFI/BOOT/BOOTX64.EFI"
 KERNEL_BIN="$BUILD_DIR/KERNEL.BIN"
 APP_HELLO="$BUILD_DIR/HELLO.ELF"
@@ -16,13 +17,14 @@ APP_SSHD="$BUILD_DIR/SSHD.ELF"
 APP_ZX48="$BUILD_DIR/ZX48.ELF"
 HISTORY_FILE="$BUILD_DIR/SHELL.HST"
 SSHD_LOG_FILE="$BUILD_DIR/SSHD.LOG"
+ZX48_LOG_FILE="$BUILD_DIR/ZX48.LOG"
 PARTITION_OFFSET_SECTORS=2048
 PARTITION_SIZE_SECTORS=245760
 PARTITION_SIZE_BLOCKS=122880
 IMAGE_PARTITION="${IMAGE}@@$((PARTITION_OFFSET_SECTORS * 512))"
 PARTITION_IMAGE="$BUILD_DIR/ZXFusion-fat16.img"
 
-for tool in sfdisk mkfs.fat mmd mcopy; do
+for tool in sfdisk mkfs.fat mmd mcopy flock; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Required image tool is missing: $tool" >&2
     exit 1
@@ -34,7 +36,20 @@ if [[ ! -f "$EFI_APP" || ! -f "$KERNEL_BIN" || ! -f "$APP_HELLO" || ! -f "$APP_B
   exit 1
 fi
 
-mkdir -p "$BUILD_DIR"
+mkdir -p "$BUILD_DIR" "$(dirname -- "$IMAGE")"
+# Shared staging files require one image builder at a time.
+exec 8>"$BUILD_DIR/image-build.lock"
+flock -n 8 || { echo 'Another image build is running.' >&2; exit 1; }
+command -v fuser >/dev/null || { echo 'Required tool is missing: fuser' >&2; exit 1; }
+if [[ ( -e "$IMAGE" || -L "$IMAGE" ) && ! -f "$IMAGE" ]]; then
+  echo "System image path is not a regular file: $IMAGE" >&2; exit 1
+fi
+if [[ -f "$IMAGE" ]] && fuser -s "$IMAGE"; then
+  echo "Stop the VM before rebuilding: $IMAGE" >&2; exit 1
+fi
+if [[ -f "$IMAGE" ]]; then
+  bash "$ROOT_DIR/scripts/prepare-home.sh" "$IMAGE" "$HOME_IMAGE"
+fi
 # Migrate persistent files from either the new hierarchy or the previous layout.
 preserve_file() {
   local destination="$1"
@@ -52,6 +67,7 @@ preserve_file() {
 if [[ -f "$IMAGE" ]]; then
   preserve_file "$HISTORY_FILE" /VAR/LOG/SHELL.HST /SHELL.HST || true
   preserve_file "$SSHD_LOG_FILE" /VAR/LOG/SSHD.LOG || true
+  preserve_file "$ZX48_LOG_FILE" /VAR/LOG/ZX48.LOG || true
   preserve_file "$BUILD_DIR/PROGRAM.BAS" /HOME/PROGRAM.BAS /APPS/PROGRAM.BAS || true
   preserve_file "$BUILD_DIR/GOLFCRS.DAT" /HOME/GOLFCRS.DAT /APPS/GOLFCRS.DAT /APPS/GOLFCOURSE.DAT || true
   preserve_file "$BUILD_DIR/BASICDAT.DAT" /HOME/BASICDAT.DAT /APPS/BASICDAT.DAT || true
@@ -178,7 +194,9 @@ PY
 if [[ ! -f "$BUILD_DIR/BASICDAT.DAT" || "$(stat -c '%s' "$BUILD_DIR/BASICDAT.DAT")" -ne 16384 ]]; then
   truncate -s 16384 "$BUILD_DIR/BASICDAT.DAT"
 fi
-rm -f "$IMAGE"
+IMAGE_TARGET="$IMAGE"
+IMAGE="$(mktemp "${IMAGE_TARGET}.build.XXXXXX")"
+trap 'rm -f -- "$IMAGE"' EXIT
 truncate -s 128M "$IMAGE"
 printf 'label: gpt\n,120M,U\n' | sfdisk "$IMAGE" >/dev/null
 rm -f "$PARTITION_IMAGE"
@@ -217,6 +235,9 @@ mcopy -o -i "$IMAGE_PARTITION" "$APP_ZX48" ::/USR/BIN/ZX48.ELF
 if [[ -f "$SSHD_LOG_FILE" ]]; then
   mcopy -o -i "$IMAGE_PARTITION" "$SSHD_LOG_FILE" ::/VAR/LOG/SSHD.LOG
 fi
+if [[ -f "$ZX48_LOG_FILE" ]]; then
+  mcopy -o -i "$IMAGE_PARTITION" "$ZX48_LOG_FILE" ::/VAR/LOG/ZX48.LOG
+fi
 mcopy -o -i "$IMAGE_PARTITION" "$BUILD_DIR/SSHD.HOSTKEY" ::/ETC/SSH/HOSTKEY
 mcopy -o -i "$IMAGE_PARTITION" "$BUILD_DIR/SSHD.PASSWORD" ::/ETC/SSH/PASSWORD
 if [[ -f "$BUILD_DIR/SSHD.AUTHORIZED_KEY" ]]; then
@@ -238,3 +259,9 @@ mcopy -o -i "$IMAGE_PARTITION" "$BUILD_DIR/HOSTNAME" ::/ETC/HOSTNAME
 dd if="$PARTITION_IMAGE" of="$IMAGE" bs=512 seek="$PARTITION_OFFSET_SECTORS" \
   conv=notrunc status=none
 echo "Created bootable UEFI image: $IMAGE"
+if [[ ! -f "$HOME_IMAGE" ]]; then
+  bash "$ROOT_DIR/scripts/prepare-home.sh" "$IMAGE" "$HOME_IMAGE" "${IMAGE_TARGET}.pre-home-migration"
+fi
+mv -f -- "$IMAGE" "$IMAGE_TARGET"
+trap - EXIT
+echo "System image: $IMAGE_TARGET; persistent HOME: $HOME_IMAGE"

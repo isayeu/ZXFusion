@@ -27,24 +27,21 @@ int zx48_tap_validate(const unsigned char *tape, unsigned int size) {
     return status == 0;
 }
 
-int zx48_load_code_tap(const unsigned char *tape, unsigned int size,
+int zx48_load_code_blocks(zx48_tap_reader next, void *context,
                        unsigned char memory[65536], zx48_tap_result *result) {
-    if (!tape || !memory || !result || size < 2) return ZX48_TAP_BAD_FORMAT;
+    if (!next || !memory || !result) return ZX48_TAP_BAD_FORMAT;
     result->entry = 0;
     result->code_blocks = 0;
-    unsigned int position = 0;
     unsigned int expected_length = 0;
     unsigned int load_address = 0;
     int pending_code = 0;
 
-    while (position < size) {
-        if (size - position < 2) return ZX48_TAP_BAD_FORMAT;
-        unsigned int block_length = little16(tape + position);
-        position += 2;
-        if (block_length < 2 || block_length > size - position)
-            return ZX48_TAP_BAD_FORMAT;
-        const unsigned char *block = tape + position;
-        position += block_length;
+    zx48_tap_block item;
+    int status;
+    while ((status = next(context, &item)) > 0) {
+        const unsigned char *block = item.bytes;
+        unsigned int block_length = item.length;
+        if (!block || block_length < 2) return ZX48_TAP_BAD_FORMAT;
 
         unsigned char checksum = 0;
         for (unsigned int i = 0; i < block_length; ++i) checksum ^= block[i];
@@ -73,6 +70,24 @@ int zx48_load_code_tap(const unsigned char *tape, unsigned int size,
             pending_code = 1;
         }
     }
-    if (pending_code) return ZX48_TAP_BAD_FORMAT;
+    if (status < 0 || pending_code) return ZX48_TAP_BAD_FORMAT;
     return result->code_blocks ? ZX48_TAP_OK : ZX48_TAP_NO_CODE;
+}
+
+typedef struct {
+    const unsigned char *bytes;
+    unsigned int size;
+    unsigned int position;
+} memory_tape;
+
+static int memory_next(void *context, zx48_tap_block *block) {
+    memory_tape *tape = context;
+    return zx48_tap_next(tape->bytes, tape->size, &tape->position, block);
+}
+
+int zx48_load_code_tap(const unsigned char *tape, unsigned int size,
+                       unsigned char memory[65536], zx48_tap_result *result) {
+    if (!tape || size < 2) return ZX48_TAP_BAD_FORMAT;
+    memory_tape source = { tape, size, 0 };
+    return zx48_load_code_blocks(memory_next, &source, memory, result);
 }

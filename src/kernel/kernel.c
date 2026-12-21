@@ -3,7 +3,7 @@
 #include "memory.h"
 #include "elf64.h"
 #include "ahci.h"
-#include "fat16.h"
+#include "vfs.h"
 #include "net.h"
 #include "../abi/syscall.h"
 
@@ -155,6 +155,29 @@ static int current_process_is_sshd(void) {
     return 1;
 }
 
+/* A native emulator may replace only its bounded diagnostic file outside
+ * /HOME. This does not grant applications general access to /VAR/LOG. */
+static int current_process_can_write_zx48_log(const char *path, zx_u64 size) {
+    static const char name[] = "/USR/BIN/ZX48.ELF";
+    static const char log[] = "/VAR/LOG/ZX48.LOG";
+    if (size > 8192u || current_process < 0 || current_process >= ZX_PROCESS_LIMIT)
+        return 0;
+    /* FAT app lookup is case-insensitive and permits omitting .ELF. Match
+     * those same spellings without granting access to another directory. */
+    for (unsigned int i = 0; i < sizeof(name); ++i) {
+        char ch = processes[current_process].name[i];
+        if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
+        if (i == sizeof(name) - 5 && ch == 0) break;
+        if (ch != name[i]) return 0;
+    }
+    for (unsigned int i = 0; i < sizeof(log); ++i) {
+        char ch = path[i];
+        if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
+        if (ch != log[i]) return 0;
+    }
+    return 1;
+}
+
 static int cpu_has_rdrand(void) {
     zx_u32 eax = 1, ebx, ecx = 0, edx;
     __asm__ __volatile__("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
@@ -184,6 +207,11 @@ static void app_refresh_input(void);
 static void app_update_input_cursor(void);
 static void run_application(const char *name);
 static int keyboard_translate_scancode(unsigned char scan);
+static int string_equal(const char *a, const char *b) {
+    while (*a && *a == *b) { ++a; ++b; }
+    return *a == *b;
+}
+static int keyboard_translate_event(unsigned char scan, unsigned char *pressed);
 static int keyboard_current_character(void);
 static unsigned int spectrum_keyboard_in(unsigned int port);
 static unsigned int host_game_controls(void);
@@ -293,7 +321,7 @@ static void sshd_log_append(const char *message, unsigned int length) {
     if (!disk_ready || message == 0 || length == 0) return;
     if (!sshd_log_loaded) {
         zx_u32 stored = 0;
-        if (fat16_read_file(path, sshd_log_buffer,
+        if (vfs_read_file(path, sshd_log_buffer,
                             sizeof(sshd_log_buffer), &stored))
             sshd_log_length = stored;
         sshd_log_loaded = 1;
@@ -335,7 +363,7 @@ static void sshd_log_append(const char *message, unsigned int length) {
     }
     for (unsigned int i = 0; i < used; ++i)
         sshd_log_buffer[sshd_log_length++] = record[i];
-    (void)fat16_replace_file(path, sshd_log_buffer, sshd_log_length);
+    (void)vfs_replace_file(path, sshd_log_buffer, sshd_log_length);
 }
 
 static void process_reap(unsigned int index) {
@@ -344,6 +372,7 @@ static void process_reap(unsigned int index) {
         pc_speaker_tone(0);
         speaker_tone_owner = 0;
     }
+    vfs_close_all(processes[index].pid);
     paging_address_space_destroy(&processes[index].address_space);
     processes[index].saved_frame = 0;
     processes[index].lazy_range_count = 0;
@@ -363,7 +392,7 @@ static int process_create(const char *path, unsigned int *slot_out,
     if (slot == ZX_PROCESS_LIMIT || path == 0) return -1;
 
     zx_u32 image_size = 0;
-    if (!disk_ready || !fat16_read_app(path, app_image, sizeof(app_image), &image_size)) {
+    if (!disk_ready || !vfs_read_app(path, app_image, sizeof(app_image), &image_size)) {
         debug_write("ZX Fusion: process image read failed\r\n");
         return -1;
     }
@@ -1466,7 +1495,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
             number == ZX_SYS_GFX_WRITE_ATTRIBUTE || number == ZX_SYS_GFX_WRITE_BYTE ||
             number == ZX_SYS_GFX_LOAD_SCREEN ||
             number == ZX_SYS_SPECTRUM_IN || number == ZX_SYS_GAME_CONTROLS ||
-            number == ZX_SYS_KEYBOARD_STATE ||
+            number == ZX_SYS_KEYBOARD_STATE || number == ZX_SYS_KEYBOARD_POLL ||
             number == ZX_SYS_GFX_COLORS ||
             number == ZX_SYS_GFX_BORDER || number == ZX_SYS_GFX_CURSOR ||
             number == ZX_SYS_GFX_SCROLL || number == ZX_SYS_CONSOLE_SCROLL ||
@@ -1485,7 +1514,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         if (!sshd_password_ready) {
             unsigned char file[64];
             zx_u32 size = 0;
-            if (!disk_ready || !fat16_read_file(password_path, file,
+            if (!disk_ready || !vfs_read_file(password_path, file,
                     sizeof(file), &size) || size != sizeof(file))
                 return (zx_u64)-1;
             unsigned int length = 0;
@@ -1513,7 +1542,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
                 return (zx_u64)-1;
         if (!sshd_authorized_key_ready) {
             zx_u32 key_size = 0;
-            if (!disk_ready || !fat16_read_file(key_path, sshd_authorized_key,
+            if (!disk_ready || !vfs_read_file(key_path, sshd_authorized_key,
                     sizeof(sshd_authorized_key), &key_size) ||
                 key_size != sizeof(sshd_authorized_key)) return (zx_u64)-1;
             unsigned char nonzero = 0;
@@ -1537,7 +1566,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
                 return (zx_u64)-1;
         if (!sshd_host_seed_ready) {
             zx_u32 key_size = 0;
-            int loaded = disk_ready && fat16_read_file(key_path,
+            int loaded = disk_ready && vfs_read_file(key_path,
                 sshd_host_seed, sizeof(sshd_host_seed), &key_size) &&
                 key_size == sizeof(sshd_host_seed);
             unsigned char nonzero = 0;
@@ -1560,7 +1589,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
                         sshd_host_seed[offset + byte] = (unsigned char)(word >> (byte * 8));
                     word = 0;
                 }
-                if (!disk_ready || !fat16_write_fixed_file(key_path,
+                if (!disk_ready || !vfs_write_fixed_file(key_path,
                         sshd_host_seed, sizeof(sshd_host_seed))) {
                     for (unsigned int i = 0; i < sizeof(sshd_host_seed); ++i)
                         sshd_host_seed[i] = 0;
@@ -2262,20 +2291,24 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
     }
     if (number == ZX_SYS_GAME_CONTROLS)
         return host_game_controls();
-    if (number == ZX_SYS_KEYBOARD_STATE) {
+    if (number == ZX_SYS_KEYBOARD_STATE || number == ZX_SYS_KEYBOARD_POLL) {
         if (argument1 == 0 || !process_user_range_mapped(
                 argument1, ZX_KEYBOARD_STATE_BYTES)) return (zx_u64)-1;
+        unsigned char pressed[ZX_KEYBOARD_STATE_BYTES] = {0};
+        int poll = number == ZX_SYS_KEYBOARD_POLL;
         unsigned char scan;
         while (keyboard_pop_scancode(&scan)) {
-            if (keyboard_translate_scancode(scan) == ZX_KEY_BREAK)
+            if (keyboard_translate_event(scan, poll ? pressed : 0) == ZX_KEY_BREAK)
                 keyboard_break_pending = 1;
         }
         unsigned char *state = (unsigned char *)argument1;
         for (unsigned int i = 0; i < ZX_KEYBOARD_STATE_BYTES; ++i)
-            state[i] = 0;
+            state[i] = pressed[i];
         for (unsigned int i = 0; i < 256; ++i)
             if (keyboard_held[i]) state[i >> 3] |= (unsigned char)(1u << (i & 7u));
-        return 0;
+        int interrupted = poll && keyboard_break_pending;
+        if (poll) keyboard_break_pending = 0;
+        return (zx_u64)interrupted;
     }
     if (number == ZX_SYS_GFX_WRITE_ATTRIBUTE) {
         if (argument1 < 22528 ||
@@ -2326,7 +2359,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         char names[ZX_SYS_DIR_MAX * 16];
         unsigned char directories[ZX_SYS_DIR_MAX];
         zx_u32 sizes[ZX_SYS_DIR_MAX];
-        int count = disk_ready ? fat16_list_directory(resolved_path, names,
+        int count = disk_ready ? vfs_list_directory(resolved_path, names,
                             directories, sizes, (zx_u32)argument3) : -1;
         if (count < 0) return (zx_u64)-1;
         unsigned char *output = (unsigned char *)argument2;
@@ -2450,7 +2483,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         }
         if (i == sizeof(path) || !normalize_path(path, resolved_path)) return (zx_u64)-1;
         zx_u32 free_bytes = 0, total_bytes = 0;
-        if (!disk_ready || !fat16_get_space(resolved_path, &free_bytes, &total_bytes))
+        if (!disk_ready || !vfs_get_space(resolved_path, &free_bytes, &total_bytes))
             return (zx_u64)-1;
         ((zx_u32 *)argument2)[0] = free_bytes;
         ((zx_u32 *)argument2)[1] = total_bytes;
@@ -2513,7 +2546,10 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         int is_rom = length >= 5 && path[length - 4] == '.' &&
             path[length - 3] == 'R' && path[length - 2] == 'O' &&
             path[length - 1] == 'M';
-        if (length == sizeof(path) || (!is_sna && !is_z80 && !is_scr && !is_rom) ||
+        int is_tap = length >= 5 && path[length - 4] == '.' &&
+            path[length - 3] == 'T' && path[length - 2] == 'A' &&
+            path[length - 1] == 'P';
+        if (length == sizeof(path) || (!is_sna && !is_z80 && !is_scr && !is_rom && !is_tap) ||
             !normalize_path(path, resolved_path)) return (zx_u64)-1;
         unsigned int resolved_length = 0;
         while (resolved_path[resolved_length]) ++resolved_length;
@@ -2572,10 +2608,10 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         if (!normalize_path(source, resolved_source) ||
             !normalize_path(destination, resolved_destination)) return (zx_u64)-1;
         int success = number == ZX_SYS_COPY_FILE ?
-            fat16_copy_file(resolved_source, resolved_destination) :
+            vfs_copy_file(resolved_source, resolved_destination) :
             number == ZX_SYS_MOVE_FILE ?
-            fat16_move_file(resolved_source, resolved_destination) :
-            fat16_rename_path(resolved_source, resolved_destination);
+            vfs_move_file(resolved_source, resolved_destination) :
+            vfs_rename_path(resolved_source, resolved_destination);
         return success ? 0 : (zx_u64)-1;
     }
     if (number == ZX_SYS_MAKE_DIRECTORY) {
@@ -2588,7 +2624,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
             if (path[i] == '\0') break;
         }
         if (i == sizeof(path) || !normalize_path(path, resolved_path)) return (zx_u64)-1;
-        return fat16_create_directory(resolved_path) ? 0 : (zx_u64)-1;
+        return vfs_create_directory(resolved_path) ? 0 : (zx_u64)-1;
     }
     if (number == ZX_SYS_DELETE_PATH) {
         char path[64], resolved_path[64];
@@ -2600,7 +2636,44 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
             if (path[i] == '\0') break;
         }
         if (i == sizeof(path) || !normalize_path(path, resolved_path)) return (zx_u64)-1;
-        return fat16_delete_path(resolved_path) ? 0 : (zx_u64)-1;
+        return vfs_delete_path(resolved_path) ? 0 : (zx_u64)-1;
+    }
+    if (number >= ZX_SYS_FILE_OPEN && number <= ZX_SYS_FILE_CLOSE) {
+        if (!disk_ready || current_process < 0 || current_process >= ZX_PROCESS_LIMIT)
+            return (zx_u64)-1;
+        zx_u32 owner = processes[current_process].pid;
+        if (number == ZX_SYS_FILE_OPEN) {
+            char path[64], resolved[64];
+            unsigned int i = 0;
+            if (!argument1 || argument2 > 31) return (zx_u64)-1;
+            for (; i < sizeof(path); ++i) {
+                if (!process_user_range_mapped(argument1 + i, 1)) return (zx_u64)-1;
+                path[i] = ((const char *)argument1)[i];
+                if (!path[i]) break;
+            }
+            if (i == sizeof(path) || !normalize_path(path, resolved)) return (zx_u64)-1;
+            /* The descriptor API must not bypass the legacy secret-file boundary. */
+            if (string_equal(resolved, "/ETC/SSH/HOSTKEY") ||
+                string_equal(resolved, "/ETC/SSH/PASSWORD")) return (zx_u64)-1;
+            if ((argument2 & ZX_O_WRITE) && !current_process_is_sshd()) {
+                static const char prefix[] = "/HOME/";
+                for (i = 0; i < sizeof(prefix) - 1; ++i)
+                    if (resolved[i] != prefix[i]) return (zx_u64)-1;
+            }
+            return (zx_u64)vfs_open(owner, resolved, (unsigned int)argument2);
+        }
+        if (argument1 > 0x7fffffffu) return (zx_u64)-1;
+        if (number == ZX_SYS_FILE_CLOSE) return (zx_u64)vfs_close(owner, (int)argument1);
+        if (number == ZX_SYS_FILE_SEEK) {
+            if (argument3 > ZX_SEEK_END) return (zx_u64)-1;
+            return (zx_u64)vfs_seek(owner, (int)argument1, (long long)argument2, (unsigned int)argument3);
+        }
+        if (argument3 > ZX_FILE_IO_MAX || (argument3 && (!argument2 ||
+            !(number == ZX_SYS_FILE_READ ? process_user_range_writable(argument2, argument3) :
+              process_user_range_mapped(argument2, argument3))))) return (zx_u64)-1;
+        return number == ZX_SYS_FILE_READ ?
+            (zx_u64)vfs_read(owner, (int)argument1, (void *)argument2, (zx_u32)argument3) :
+            (zx_u64)vfs_write(owner, (int)argument1, (const void *)argument2, (zx_u32)argument3);
     }
     if (number == ZX_SYS_REPLACE_FILE) {
         char path[64], resolved_path[64];
@@ -2615,13 +2688,14 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
             if (!path[i]) break;
         }
         if (i == sizeof(path) || !normalize_path(path, resolved_path)) return (zx_u64)-1;
-        if (!current_process_is_sshd())
+        if (!current_process_is_sshd() &&
+            !current_process_can_write_zx48_log(resolved_path, argument3))
             for (i = 0; i < sizeof(home_prefix) - 1; ++i) {
                 char ch = resolved_path[i];
                 if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
                 if (ch != home_prefix[i]) return (zx_u64)-1;
             }
-        if (!disk_ready || !fat16_replace_file(resolved_path,
+        if (!disk_ready || !vfs_replace_file(resolved_path,
                 (const void *)argument2, (zx_u32)argument3)) return (zx_u64)-1;
         return 0;
     }
@@ -2651,7 +2725,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
             access_time = ((const unsigned int *)argument4)[0];
             modification_time = ((const unsigned int *)argument4)[1];
         }
-        if (!disk_ready || !fat16_set_file_metadata(resolved_path,
+        if (!disk_ready || !vfs_set_file_metadata(resolved_path,
                 (unsigned int)argument2, (unsigned int)argument3,
                 access_time, modification_time))
             return (zx_u64)-1;
@@ -2690,7 +2764,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
                 return (zx_u64)-1;
             if (!process_user_range_writable(argument2, argument3)) return (zx_u64)-1;
             zx_u32 size = 0;
-            if (!disk_ready || !fat16_read_file(resolved_path, (void *)argument2,
+            if (!disk_ready || !vfs_read_file(resolved_path, (void *)argument2,
                                                 (zx_u32)argument3, &size))
                 return (zx_u64)-1;
             return size;
@@ -2711,7 +2785,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
             if (path_char >= 'a' && path_char <= 'z') path_char -= 'a' - 'A';
             if (path_char != home_prefix[i]) return (zx_u64)-1;
         }
-        if (!disk_ready || !fat16_write_fixed_file(resolved_path, (const void *)argument2,
+        if (!disk_ready || !vfs_write_fixed_file(resolved_path, (const void *)argument2,
                                                     (zx_u32)argument3))
             return (zx_u64)-1;
         return 0;
@@ -2939,7 +3013,7 @@ static int history_slot_valid(const unsigned char *slot) {
 static int history_load(void) {
     unsigned char file[HISTORY_FILE_SIZE];
     zx_u32 size = 0;
-    if (!fat16_read_fixed_file("/VAR/LOG/SHELL.HST", file, sizeof(file), &size) ||
+    if (!vfs_read_fixed_file("/VAR/LOG/SHELL.HST", file, sizeof(file), &size) ||
         size != HISTORY_FILE_SIZE) return 0;
     history_file_ready = 1;
     const unsigned char *slot0 = file;
@@ -2964,7 +3038,7 @@ static void history_persist(void) {
     if (!history_file_ready) return;
     unsigned char file[HISTORY_FILE_SIZE];
     zx_u32 size = 0;
-    if (!fat16_read_fixed_file("/VAR/LOG/SHELL.HST", file, sizeof(file), &size) ||
+    if (!vfs_read_fixed_file("/VAR/LOG/SHELL.HST", file, sizeof(file), &size) ||
         size != HISTORY_FILE_SIZE) {
         debug_write("ZX Fusion: cannot read shell history file\r\n");
         history_file_ready = 0;
@@ -2981,7 +3055,7 @@ static void history_persist(void) {
         for (unsigned int i = 0; i < 96; ++i)
             slot[16 + entry * 96 + i] = (unsigned char)command_history[entry][i];
     history_put_u32(slot + HISTORY_SLOT_CHECKSUM, history_checksum(slot));
-    if (!fat16_write_fixed_file("/VAR/LOG/SHELL.HST", file, sizeof(file))) {
+    if (!vfs_write_fixed_file("/VAR/LOG/SHELL.HST", file, sizeof(file))) {
         debug_write("ZX Fusion: shell history write failed\r\n");
         console_error("SHELL HISTORY SAVE FAILED");
         return;
@@ -3234,7 +3308,7 @@ static void run_command(void) {
         char names[ZX_SYS_DIR_MAX * 16];
         unsigned char directories[ZX_SYS_DIR_MAX];
         zx_u32 sizes[ZX_SYS_DIR_MAX];
-        int count = disk_ready ? fat16_list_directory(current_directory, names,
+        int count = disk_ready ? vfs_list_directory(current_directory, names,
                             directories, sizes, ZX_SYS_DIR_MAX) : -1;
         if (count < 0) {
             console_error("CANNOT READ CURRENT DIRECTORY");
@@ -3257,7 +3331,7 @@ static void run_command(void) {
             zx_u32 free_bytes = 0, total_bytes = 0;
             if (!valid) {
                 console_error("INVALID VOLUME PATH");
-            } else if (!disk_ready || !fat16_get_space(path, &free_bytes, &total_bytes)) {
+            } else if (!disk_ready || !vfs_get_space(path, &free_bytes, &total_bytes)) {
                 console_error("CANNOT READ FAT16 SPACE");
             } else {
                 char message[64] = "FREE BYTES: ";
@@ -3293,7 +3367,7 @@ static void run_command(void) {
             zx_u32 file_size = 0;
             if (!disk_ready || !normalize_path(path_argument, path)) {
                 console_error("INVALID FILE PATH");
-            } else if (!fat16_read_file(path, shell_file_buffer,
+            } else if (!vfs_read_file(path, shell_file_buffer,
                                         sizeof(shell_file_buffer), &file_size)) {
                 console_error("FILE NOT FOUND OR TOO LARGE");
             } else {
@@ -3354,10 +3428,10 @@ static void run_command(void) {
                    (expected == 2 && !normalize_path(second, destination))) {
             console_error("INVALID FILE PATH");
         } else {
-            int success = is_mkdir ? fat16_create_directory(source) :
-                          is_rm ? fat16_delete_path(source) :
-                          is_copy ? fat16_copy_file(source, destination) :
-                                    fat16_move_file(source, destination);
+            int success = is_mkdir ? vfs_create_directory(source) :
+                          is_rm ? vfs_delete_path(source) :
+                          is_copy ? vfs_copy_file(source, destination) :
+                                    vfs_move_file(source, destination);
             if (success) console_ok(is_mkdir ? "DIRECTORY CREATED" :
                                     is_rm ? "PATH DELETED" :
                                     is_copy ? "FILE COPIED" : "FILE MOVED");
@@ -3415,7 +3489,7 @@ static void run_command(void) {
                 input_line[2] == 'S' && input_line[3] == 'T' && input_line[4] == 'N' &&
                 input_line[5] == 'A' && input_line[6] == 'M' && input_line[7] == 'E')) {
         zx_u32 size = 0;
-        if (!disk_ready || !fat16_read_file("/ETC/HOSTNAME", shell_file_buffer,
+        if (!disk_ready || !vfs_read_file("/ETC/HOSTNAME", shell_file_buffer,
                                              sizeof(shell_file_buffer) - 1, &size) || size == 0) {
             console_error("CANNOT READ /ETC/HOSTNAME");
         } else {
@@ -3440,7 +3514,7 @@ static void run_command(void) {
             path_valid = normalize_path(argument, candidate);
         }
         if (path_valid) {
-            if (disk_ready && fat16_directory_exists(candidate)) {
+            if (disk_ready && vfs_directory_exists(candidate)) {
                 unsigned int i = 0;
                 do { current_directory[i] = candidate[i]; } while (candidate[i++]);
             } else {
@@ -3492,7 +3566,7 @@ static void run_command(void) {
                     if (argument[i] == '/') has_slash = 1;
                 if (!has_slash) {
                     zx_u32 image_size = 0;
-                    if (!disk_ready || !fat16_read_app(candidate, app_image,
+                    if (!disk_ready || !vfs_read_app(candidate, app_image,
                                                        sizeof(app_image), &image_size)) {
                         static const char system_bin[] = "/USR/BIN/";
                         char system_path[64];
@@ -3558,6 +3632,10 @@ static void console_timer_indicator(zx_u64 phase) {
 }
 
 static int keyboard_translate_scancode(unsigned char scan) {
+    return keyboard_translate_event(scan, 0);
+}
+
+static int keyboard_translate_event(unsigned char scan, unsigned char *pressed) {
     static int left_shift_down;
     static int right_shift_down;
     static int left_ctrl_down;
@@ -3595,6 +3673,8 @@ static int keyboard_translate_scancode(unsigned char scan) {
     int extended = extended_prefix;
     extended_prefix = 0;
     unsigned int key_index = code | (extended ? 0x80u : 0u);
+    if (pressed && !released && !keyboard_held[key_index])
+        pressed[key_index >> 3] |= (unsigned char)(1u << (key_index & 7u));
     if (code == 0x1d) {
         if (extended) right_ctrl_down = !released;
         else left_ctrl_down = !released;
@@ -3883,7 +3963,7 @@ static void shell_complete_input(void) {
             char names[ZX_SYS_DIR_MAX * 16];
             unsigned char directories[ZX_SYS_DIR_MAX];
             zx_u32 sizes[ZX_SYS_DIR_MAX];
-            int count = fat16_list_directory(resolved, names, directories, sizes,
+            int count = vfs_list_directory(resolved, names, directories, sizes,
                                              ZX_SYS_DIR_MAX);
             if (count > 0) {
                 for (int i = 0; i < count; ++i)
@@ -4053,15 +4133,19 @@ void kernel_main(zx_boot_info *boot) {
     } else {
         debug_write("ZX Fusion: AHCI controller not found\r\n");
     }
-    if (ahci_ready && fat16_init()) {
+    if (ahci_ready && vfs_init()) {
         disk_ready = 1;
         debug_write("ZX Fusion: AHCI disk and GPT/FAT16 ready\r\n");
         console_ok("DISK READY: AHCI GPT FAT16");
-        if (fat16_vdisk_available()) {
+        if (vfs_vdisk_available()) {
             debug_write("ZX Fusion: VDISK snapshot mounted as FAT16\r\n");
             console_ok("VDISK READY: FAT16 SNAPSHOT");
         } else {
             debug_write("ZX Fusion: optional VDISK not available\r\n");
+        }
+        if (vfs_home_available()) {
+            debug_write("ZX Fusion: persistent HOME mounted as FAT16\r\n");
+            console_ok("HOME READY: PERSISTENT FAT16");
         }
         if (history_load()) console_ok("SHELL HISTORY READY");
         else console_error("SHELL HISTORY UNAVAILABLE");

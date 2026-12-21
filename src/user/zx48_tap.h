@@ -20,6 +20,10 @@ enum {
     ZX48_TAP_BAD_ADDRESS = -3
 };
 
+typedef int (*zx48_tap_reader)(void *context, zx48_tap_block *block);
+int zx48_load_code_blocks(zx48_tap_reader next, void *context,
+                          unsigned char memory[65536], zx48_tap_result *result);
+
 /* Load standard Spectrum CODE header/data pairs into the private 48K RAM.
  * This is a direct CODE loader, not ROM cassette signal emulation. */
 int zx48_load_code_tap(const unsigned char *tape, unsigned int size,

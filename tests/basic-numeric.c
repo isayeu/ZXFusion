@@ -24,6 +24,12 @@ unsigned long zx_ticks(void) { return 0; }
 int zx_write_file(const char *path, const char *buffer, zx_size_t length) {
     (void)path; (void)buffer; (void)length; return -1;
 }
+static unsigned char saved_file[65536];
+static unsigned int saved_size;
+int zx_replace_file(const char *path, const char *buffer, zx_size_t length) {
+    if (strncmp(path,"/HOME/",6) || length>sizeof(saved_file)) return -1;
+    memcpy(saved_file,buffer,length); saved_size=(unsigned int)length; return 0;
+}
 int zx_delete_path(const char *path) { (void)path; return -1; }
 int zx_gfx_border(int color) { (void)color; return 0; }
 int zx_gfx_plot(int x, int y) { (void)x; (void)y; return 0; }
@@ -531,6 +537,28 @@ int main(void) {
         fprintf(stderr, "GO TO past the last line should finish normally: %s\n", test_output);
         return 1;
     }
-    puts("BASIC numeric expressions, screen attributes, INKEY$, and SCREEN$ OK");
+    if (save_program("/HOME/NEW.BAS") != BASIC_OK ||
+        saved_size != strlen("10 GO TO 9999\n20 LET A=1/0\n") ||
+        memcmp(saved_file,"10 GO TO 9999\n20 LET A=1/0\n",saved_size)) {
+        fputs("BASIC atomic program save failed\n",stderr); return 1;
+    }
+    test_file_data=saved_file; test_file_size=saved_size;
+    program_count=0;
+    if (load_program("/HOME/NEW.BAS") != BASIC_OK || program_count!=2) {
+        fputs("BASIC saved program reload failed\n",stderr); return 1;
+    }
+    numeric_array_set[0]=1; numeric_array_counts[0]=1;
+    numeric_array_extents[0][0]=2;
+    numeric_arrays[0][0]=42; numeric_arrays[0][1]=99;
+    if (execute_array_file("/HOME/NEW.DAT DATA A()",1)!=BASIC_OK || saved_size!=32) {
+        fputs("BASIC atomic array save failed\n",stderr); return 1;
+    }
+    test_file_data=saved_file; test_file_size=saved_size;
+    numeric_arrays[0][0]=numeric_arrays[0][1]=0;
+    if (execute_array_file("/HOME/NEW.DAT DATA A()",0)!=BASIC_OK ||
+        numeric_arrays[0][0]!=42 || numeric_arrays[0][1]!=99) {
+        fputs("BASIC compact array reload failed\n",stderr); return 1;
+    }
+    puts("BASIC numeric expressions, screen attributes, INKEY$, SCREEN$, atomic program/array SAVE OK");
     return 0;
 }
