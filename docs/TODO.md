@@ -292,6 +292,12 @@
       сравнивает нормализованные boot-экраны с `ROM48.PPM`, `ROM128.PPM` и
       `ROMPLUS2.PPM`; 3 кейса проходят. Проверка ловит чёрный промежуточный
       кадр между инициализацией ROM и отрисовкой приглашения/меню.
+- [x] Snapshot completeness: потери SNA (tape position, AY, interrupt-delay,
+      различие 128K/+2) и Z80 (tape position, audio phase) явно закреплены в
+      `docs/ZX48_RUNTIME.md`; AY-состояние сохраняется в `.Z80` для 48K AY,
+      Fuller Box, 128K и +2. Host-тест `make test-zx48-interrupts` проверяет
+      roundtrip всех 16 AY-регистров и select-регистра для этих четырёх
+      режимов вместе с фазой кадра, paging и сжатием RAM.
 - [x] ZXFM F4: полноэкранный ASCII-редактор с курсором, прокруткой,
       insert/overwrite, поиском, переходом к строке, сохранением и запросом
       при несохранённых изменениях. Добавлены `PageUp`/`PageDown`/`Insert`
@@ -377,12 +383,6 @@ ZX Fusion развивается одновременно как совреме�
       режимов: +2A/+3, Interface 1/MGT/Multiface, 16K hardware modifier,
       SamRom и paged TR-DOS ROM; для каждого добавить понятную диагностику и
       тесты (`docs/ZX48_RUNTIME.md`).
-- [ ] **Полнота снимков.** SNA не хранит tape position, AY-регистры и
-      interrupt-delay, не различает 128K/+2, а Z80 не хранит tape position и
-      audio phase. Сохранять/восстанавливать недостающее через расширение или
-      sidecar либо явно закрепить потери и использовать формат, сохраняющий AY;
-      добавить roundtrip-тесты (`docs/ZX48_RUNTIME.md`).
-
 ### 2. Совместимость Spectrum: BASIC
 
 - [ ] **Бинарные строки, символы и импорт TAP.** Сделать строки

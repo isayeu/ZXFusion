@@ -253,7 +253,12 @@ reduces disk traffic for compressible snapshots without changing their guest
 state. See the [Z80 compression specification](https://worldofspectrum.net/faq/reference/z80format.htm).
 SNA does not identify whether a 128K machine was a +2, so loading a 128K SNA
 uses the original 128K ROM. Neither snapshot format records tape position or
-the beeper/AY mixer and DC-filter phase, so those resume from defaults.
+the beeper/AY mixer and DC-filter phase, so those resume from defaults. This
+is an explicit format boundary: use `.Z80` when AY state must survive, and
+treat the remaining SNA/Z80 omissions as accepted losses rather than pending
+snapshot features. `make test-zx48-interrupts` covers the restored frame
+phase, compressed/raw RAM, paging and AY register/selection roundtrip for
+48K AY, Fuller Box, 128K and +2.
 Version-3 `.Z80` snapshots store the current T-state within the frame. ZX48
 restores that position and runs only the remaining part of the frame before
 the next INT; older `.Z80` versions and `.SNA` begin at frame start. Sub-frame

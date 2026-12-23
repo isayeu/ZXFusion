@@ -77,10 +77,11 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img ./scripts/run-qemu.sh
   test-zx48-pulse-rom` завершается с кодом 0. Проверяются TAP/TZX-тайминги
   pilot/sync/data и загрузка заголовка `PULSEBAS.TAP` реальной процедурой
   `LD-BYTES` 48K ROM через pulse-engine.
-- [ ] **H-09 — Fuller Box на хосте.** `make test-zx48-audio
+- [ ] **H-09 — Fuller Box и AY-снимки на хосте.** `make test-zx48-audio
   test-zx48-interrupts` проверяет AY-порты `0x3F`/`0x5F`, joystick `0x7F`,
-  частоту AY 1.63819 MHz, биты Fuller в F6-снимке и отказ 128K-снимка с
-  Fuller.
+  частоту AY 1.63819 MHz, биты Fuller в F6-снимке, отказ 128K-снимка с
+  Fuller и roundtrip всех AY-регистров/select-регистра для 48K AY, Fuller,
+  128K и +2.
 
 Эти команды запускают существующие проверки проекта. Они не заменяют проверки
 в ВМ и не утверждают совместимость с произвольной программой Spectrum.
@@ -437,7 +438,8 @@ QEMU, KVM/TCG, аудиобэкенд, хостовые порты:
   чтение созданного файла после остановки ВМ. Host-тесты проверили также
   сохранение/загрузку программ и массивов компактного размера.
 - Прошли `test-basic-numeric`, `test-basic-snake`, `test-basic-space`,
-  `test-zx48-interrupts` (включая RLE/raw roundtrip памяти 48K/128K/+2).
+  `test-zx48-interrupts` (включая RLE/raw roundtrip памяти 48K/128K/+2 и
+  AY-регистров для 48K AY/Fuller/128K/+2).
 
 Это проверка конкретных сценариев блока хранения. Полный протокол выше,
 все профили управления и совместимость снимков с независимым эмулятором

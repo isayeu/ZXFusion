@@ -318,8 +318,9 @@ See [CHANGELOG.md](CHANGELOG.md) for the major development milestones.
 
 For host-side ZX48 timing and snapshot checks, run `make test-zx48-interrupts`.
 This verifies the 48K and 128K/+2 INT windows, `EI`/`DI`, `HALT`, IM0/IM1/IM2,
-NMI priority, and version-3 `.Z80` frame-phase restoration. It does not replace
-the interactive VM checks in [FULL_VERIFICATION_RU.md](docs/FULL_VERIFICATION_RU.md).
+NMI priority, version-3 `.Z80` frame-phase restoration, and AY
+register/selection roundtrip for 48K AY, Fuller Box, 128K and +2. It does not
+replace the interactive VM checks in [FULL_VERIFICATION_RU.md](docs/FULL_VERIFICATION_RU.md).
 
 ## Repository layout
 

@@ -225,6 +225,45 @@ static void fuller_flags(void) {
     assert(zx48_load_z80(snapshot, size, ram, &cpu, &border) == ZX48_Z80_OK);
 }
 
+static void ay_roundtrip(void) {
+    static const unsigned char masks[16] = {
+        0xff, 0x0f, 0xff, 0x0f, 0xff, 0x0f, 0x1f, 0xff,
+        0x1f, 0x1f, 0x1f, 0xff, 0xff, 0x0f, 0xff, 0xff
+    };
+    for (int mode = 0; mode < 4; ++mode) {
+        int banked = mode >= 2;
+        int plus2 = mode == 3;
+        int fuller = mode == 1;
+        z80 cpu;
+        unsigned char border = 0, paging = (unsigned char)(0x30u + (unsigned)mode);
+        unsigned char selected = (unsigned char)(5 + mode);
+        unsigned char paging_out = 0;
+        reset(&cpu, banked);
+        for (unsigned int i = 0; i < 16u; ++i)
+            ay[i] = (unsigned char)((i * 37u + 9u + (unsigned int)mode) &
+                                    masks[i]);
+        unsigned int size = zx48_save_z80(snapshot, sizeof(snapshot), ram,
+            banks, &cpu, border, banked, plus2, 1, fuller, paging,
+            selected, ay);
+        assert(size);
+        assert(zx48_z80_has_ay(snapshot, size));
+        assert(zx48_z80_is_fuller(snapshot, size) == fuller);
+        assert(zx48_z80_is_128(snapshot, size) == banked);
+        assert(zx48_z80_is_plus2(snapshot, size) == plus2);
+        assert((snapshot[38] & 15u) == selected);
+        for (unsigned int i = 0; i < 16u; ++i)
+            assert(snapshot[39 + i] == ay[i]);
+        if (banked) {
+            assert(zx48_load_z80_128(snapshot, size, banks, &cpu, &border,
+                                     &paging_out) == ZX48_Z80_OK);
+            assert(paging_out == (paging & 0x3fu));
+        } else {
+            assert(zx48_load_z80(snapshot, size, ram, &cpu, &border) ==
+                   ZX48_Z80_OK);
+        }
+    }
+}
+
 int main(void) {
     pulse_boundaries();
     ei_delay_and_expiry();
@@ -233,6 +272,7 @@ int main(void) {
     restored_phase();
     compressed_roundtrip();
     fuller_flags();
-    puts("ZX48 interrupt checks passed: pulse edges, EI/DI, HALT, IM0/1/2, NMI, snapshot phase, compressed/raw RAM and Fuller flags roundtrip");
+    ay_roundtrip();
+    puts("ZX48 interrupt checks passed: pulse edges, EI/DI, HALT, IM0/1/2, NMI, snapshot phase, compressed/raw RAM, Fuller flags and AY register/selection roundtrip");
     return 0;
 }

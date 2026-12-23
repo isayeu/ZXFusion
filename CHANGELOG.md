@@ -3,6 +3,16 @@
 This file records the major ZX Fusion development milestones. The dates mark
 the state of the project snapshot, not a promise of release stability.
 
+## 2026-12-23 — Snapshot completeness policy and AY roundtrip test
+
+- Document the accepted SNA/Z80 omissions as an explicit format boundary:
+  tape position, audio phase and SNA's lack of AY/interrupt-delay, and the
+  SNA 128K/+2 ambiguity are not silently treated as pending snapshot work.
+  `.Z80` remains the AY-preserving format.
+- Extend `make test-zx48-interrupts` with a roundtrip of all 16 AY registers
+  and the selected register across 48K AY, Fuller Box, 128K and +2, together
+  with frame phase, paging and RAM roundtrip checks.
+
 ## 2026-12-23 — ZX48 ROM boot conformance test
 
 - Add `scripts/test-zx48-rom-vm.py`: boots `48.ROM`, `128.ROM` and
