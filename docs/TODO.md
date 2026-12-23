@@ -287,6 +287,11 @@
       красный border и сравнивает нормализованный кадр 256x192 с
       `tests/fixtures/zx48-golden/Z80DEMO.PPM`; все четыре формата дают
       одинаковый SHA-256, 4 кейса проходят.
+- [x] ROM boot conformance: `scripts/test-zx48-rom-vm.py` загружает
+      `48.ROM`, `128.ROM` и `PLUS2.ROM`, ждёт стабильный белый border и
+      сравнивает нормализованные boot-экраны с `ROM48.PPM`, `ROM128.PPM` и
+      `ROMPLUS2.PPM`; 3 кейса проходят. Проверка ловит чёрный промежуточный
+      кадр между инициализацией ROM и отрисовкой приглашения/меню.
 - [x] ZXFM F4: полноэкранный ASCII-редактор с курсором, прокруткой,
       insert/overwrite, поиском, переходом к строке, сохранением и запросом
       при несохранённых изменениях. Добавлены `PageUp`/`PageDown`/`Insert`
@@ -360,7 +365,9 @@ ZX Fusion развивается одновременно как совреме�
       полный проход и звук; fast-start SNA и рабочий набор QAOP+Space уже
       проверены (см. «Сделано»). Для Z80DEMO добавлен golden-frame тест, а
       Fuller Box получил host/VM-проверки. Остаются лицензионно чистые игры и
-      аудио-эталоны, а также полный ROM/peripheral conformance для 48K/128K/+2.
+      аудио-эталоны, а также расширенный peripheral conformance; базовые
+      boot-экраны 48K/128K/+2 уже закреплены golden-тестом
+      `scripts/test-zx48-rom-vm.py`.
 - [ ] **Остаточная точность ULA.** Закрыть оставшиеся instruction-internal
       bus-idle случаи, точный per-slot memory contention и floating bus для
       sub-frame raster-эффектов; добавить VM-тесты этих фаз и явно зафиксировать
@@ -482,7 +489,8 @@ ZX Fusion развивается одновременно как совреме�
 - [ ] **Полный прогон FULL_VERIFICATION_RU.** Провести и записать
       H/K/F/M/B/G/Z/N-пункты и блок хранения на текущем образе; добавить в
       протокол ID для F4 full-frame border, OGG и WAV path (H-07/H-08/H-09,
-      Z-08/Z-09/Z-10/Z-11 для аудио/ввода/waveform/golden уже добавлены);
+      Z-08/Z-09/Z-10/Z-11/Z-12 для аудио/ввода/waveform/golden/ROM уже
+      добавлены);
       отметить ожидаемые ограничения (TZX control-flow/direct-recording,
       keyboard rollover и т. д.)
       и по возможности автоматизировать повторяемые проверки.

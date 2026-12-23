@@ -301,6 +301,12 @@ Escape или Ctrl+C и проверьте возврат к `ZX>`.
   `tests/fixtures/zx48-golden/Z80DEMO.PPM`. Ожидаемый результат: 4 cases
   passed. Фикстуры генерирует `scripts/make-z80-demo.py`; эталон обновляется
   только после проверенного изменения рендерера через `--update-golden`.
+- [ ] **Z-12 — ROM boot screens.** `python3 scripts/test-zx48-rom-vm.py`
+  загружает `48.ROM`, `128.ROM` и `PLUS2.ROM` без программы, ждёт
+  стабильный белый border и сравнивает нормализованный кадр 256x192 с
+  `ROM48.PPM`, `ROM128.PPM` и `ROMPLUS2.PPM`. Ожидаемый результат: 3 cases
+  passed. Эталоны обновляются через `--update-golden` после проверенного
+  изменения ROM-набора или рендерера.
 
 Теперь beeper и AY сводятся в единый 44.1 kHz PCM-поток при наличии AC'97;
 без AC'97 остаётся одноголосный PC-speaker fallback. Ожидаемыми ограничениями

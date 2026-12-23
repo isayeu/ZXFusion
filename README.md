@@ -161,6 +161,9 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
 - Run `python3 scripts/test-zx48-golden-vm.py` to load the project-owned
   `Z80DEMO.TAP`/`SNA`/`Z80` fixtures and compare their normalized 256x192
   screen with `tests/fixtures/zx48-golden/Z80DEMO.PPM`.
+- Run `python3 scripts/test-zx48-rom-vm.py` to boot `48.ROM`, `128.ROM` and
+  `PLUS2.ROM` and compare their normalized boot screens with
+  `tests/fixtures/zx48-golden/ROM48.PPM`, `ROM128.PPM` and `ROMPLUS2.PPM`.
 - Run `python3 scripts/test-zxfm-editor-vm.py` for the ZXFM F4 text editor:
   open `EDIT.TXT` in `/HOME`, append text and a second line, save with F2,
   exit with Esc and compare the written bytes.

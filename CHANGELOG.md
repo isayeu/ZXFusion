@@ -3,6 +3,13 @@
 This file records the major ZX Fusion development milestones. The dates mark
 the state of the project snapshot, not a promise of release stability.
 
+## 2026-12-23 — ZX48 ROM boot conformance test
+
+- Add `scripts/test-zx48-rom-vm.py`: boots `48.ROM`, `128.ROM` and
+  `PLUS2.ROM`, waits for a stable 256x192 picture and compares it with
+  `ROM48.PPM`, `ROM128.PPM` and `ROMPLUS2.PPM`. The reference screens are
+  checked in and can be refreshed with `--update-golden`.
+
 ## 2026-12-23 — ZXFM F4 text editor
 
 - Replace the F4 BASIC importer shortcut with a full-screen ASCII editor:
