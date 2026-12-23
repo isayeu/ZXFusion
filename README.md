@@ -91,7 +91,8 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   user applications and a 100 Hz preemptive round-robin scheduler for up to four
   concurrent processes.
 - Shell commands: `help`, `ls`, `cat`, `df`, `cd`, `pwd`, `mkdir`, `rm`, `cp`,
-  `mv`, `basic`, `zxfm`, `sshd`, `run`, `clear`, `mem`, `uptime`, and `hostname`.
+  `mv`, `basic`, `zxfm`, `playwav`, `sshd`, `run`, `clear`, `mem`, `uptime`, and
+  `hostname`.
 - VFS with FAT16 system disk, persistent `/HOME` data disk, process-owned
   streaming file handles, and a read-only `/MNT/VDISK` volume. The QEMU launcher creates
   `/MNT/VDISK` from the host `vdisk/` folder on each run; it is read-only to the
@@ -101,6 +102,9 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   `BEEP`. `Ctrl+C` interrupts a running program; `CONTINUE` resumes it.
 - `ZXFM`, a two-panel file manager with navigation, BASIC open/view/edit,
   copy, move, directory creation, marking, and delete operations.
+- `PLAYWAV` plays integer PCM WAV, Ogg Vorbis and compiled STC Sound Tracker
+  modules. STC uses a native 50 Hz AY engine and the same 44.1 kHz AC'97
+  output; Ctrl+C stops playback.
 - Native graphics API and PC-speaker tones generated through PIT channel 2.
 - `ZX48.ELF`, a separate user process that runs 48K/128K/+2 `.SNA` and `.Z80`
   snapshots and standalone CODE blocks from `.TAP` files. It has private
@@ -158,6 +162,9 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   loads and runs `PULSEBAS.TAP`/`PULSEBAS.TZX` and the custom-EAR
   `EARLOAD.TAP`/`EARLOAD.TZX` fixtures through the ROM using explicit
   `PULSE`/`TZX` modes (four VM cases).
+- Run `make test-stc-player` for the native STC parser/player event-stream
+  regression and `python3 scripts/test-playstc-vm.py` for shell/ZXFM launch,
+  completion/cancellation and QEMU audio capture.
 - Run `python3 scripts/test-zx48-golden-vm.py` to load the project-owned
   `Z80DEMO.TAP`/`SNA`/`Z80` fixtures and compare their normalized 256x192
   screen with `tests/fixtures/zx48-golden/Z80DEMO.PPM`.
@@ -262,6 +269,12 @@ rm OLD.TXT
 copying from it to the boot disk is supported, while moving or deleting files
 there is not. Copy and move destinations must be new filenames, not existing
 directories. Copies support empty files and files up to 32 KiB.
+
+The bundled synthetic STC module is a quick player check:
+
+```text
+PLAYWAV /MNT/VDISK/STCDEMO.STC
+```
 
 In BASIC, load and run a sample:
 
@@ -373,16 +386,20 @@ TCP/IP общего назначения и расширение SSH shell ос�
 Original ZX Fusion code, documentation, and examples in this repository are
 licensed under the MIT License. See [LICENSE](LICENSE). The vendored Z80 CPU
 core is also MIT licensed; its copyright notice and license are preserved in
-[`src/user/z80/LICENSE`](src/user/z80/LICENSE). The bundled original Spectrum
-ROM images have [separate redistribution terms](docs/ROM_LICENSE.md) and are
-not MIT-licensed. The bundled fixed-point Ogg Vorbis decoder is Tremor and its
-framing/bitreader is libogg; both are BSD-licensed. Their notices are preserved
-in [`src/user/ogg/COPYING`](src/user/ogg/COPYING) and
+[`src/user/z80/LICENSE`](src/user/z80/LICENSE). The STC parser/player is a
+port of ReVerieTracker's MIT-licensed `stcformat` and `stcengine` packages;
+attribution and the MIT notice are preserved in
+[`src/user/stc_LICENSE.txt`](src/user/stc_LICENSE.txt). The bundled original
+Spectrum ROM images have [separate redistribution terms](docs/ROM_LICENSE.md)
+and are not MIT-licensed. The bundled fixed-point Ogg Vorbis decoder is Tremor
+and its framing/bitreader is libogg; both are BSD-licensed. Their notices are
+preserved in [`src/user/ogg/COPYING`](src/user/ogg/COPYING) and
 [`src/user/ogg/COPYING.libogg`](src/user/ogg/COPYING.libogg). Other third-party
 materials are excluded unless their redistribution terms are documented. The
-local [`vdisk/RTYPE.TAP`](vdisk/RTYPE.TAP) compatibility fixture contains
-third-party game material without a documented redistribution license and is
-not part of the license-cleared corpus.
+local [`vdisk/RTYPE.TAP`](vdisk/RTYPE.TAP) game fixture and
+[`vdisk/ACDC_Variations.stc`](vdisk/ACDC_Variations.stc) Sound Tracker module
+have no documented redistribution terms in this repository and are not part of
+the license-cleared corpus.
 
 ### Persistent user disk
 

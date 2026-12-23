@@ -32,7 +32,7 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img make image
 sha256sum build/ZXFusion-verify.img
 ```
 
-После хостовых проверок H-01–H-09 запустите ВМ в отдельном терминале и
+После хостовых проверок H-01–H-10 запустите ВМ в отдельном терминале и
 дождитесь `ZX>`:
 
 ```sh
@@ -82,6 +82,11 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img ./scripts/run-qemu.sh
   частоту AY 1.63819 MHz, биты Fuller в F6-снимке, отказ 128K-снимка с
   Fuller и roundtrip всех AY-регистров/select-регистра для 48K AY, Fuller,
   128K и +2.
+- [ ] **H-10 — STC-плеер на хосте.** `make test-stc-player` разбирает
+  `vdisk/STCDEMO.STC`, выполняет 100 кадров и сверяет поток AY-регистров
+  (14 записей) с эталонным хешем MIT-движка ReVerieTracker `stcengine`.
+  Ожидаемый результат: тест завершается с кодом 0 и печатает
+  `STC player: 100 frames, 14 register writes`.
 
 Эти команды запускают существующие проверки проекта. Они не заменяют проверки
 в ВМ и не утверждают совместимость с произвольной программой Spectrum.
@@ -308,6 +313,11 @@ Escape или Ctrl+C и проверьте возврат к `ZX>`.
   `ROM48.PPM`, `ROM128.PPM` и `ROMPLUS2.PPM`. Ожидаемый результат: 3 cases
   passed. Эталоны обновляются через `--update-golden` после проверенного
   изменения ROM-набора или рендерера.
+- [ ] **Z-13 — STC playback.** `python3 scripts/test-playstc-vm.py` запускает
+  `STCDEMO.STC` через shell (до завершения) и через ZXFM (с отменой Ctrl+C),
+  захватывает AC'97 PCM и проверяет непустой звук. Ожидаемый результат:
+  2 cases passed; для ручной проверки можно использовать
+  `ACDC_Variations.stc`. Сам поток AY-регистров проверяет H-10.
 
 Теперь beeper и AY сводятся в единый 44.1 kHz PCM-поток при наличии AC'97;
 без AC'97 остаётся одноголосный PC-speaker fallback. Ожидаемыми ограничениями

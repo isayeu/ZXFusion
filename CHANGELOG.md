@@ -13,6 +13,18 @@ the state of the project snapshot, not a promise of release stability.
   and the selected register across 48K AY, Fuller Box, 128K and +2, together
   with frame phase, paging and RAM roundtrip checks.
 
+## 2026-12-23 — STC Sound Tracker playback
+
+- Add a freestanding MIT-licensed port of ReVerieTracker `stcformat` and
+  `stcengine` (`src/user/stc_player.c`) that produces AY register writes per
+  50 Hz frame.
+- Extend `PLAYWAV` and ZXFM to play `.STC` modules through the existing AY
+  mixer and AC'97 PCM path. Playback runs one pass and Ctrl+C stops it;
+  ZXFM labels the type as STC and launches it on Enter.
+- Add `vdisk/STCDEMO.STC` (synthetic two-second tone), the host regression
+  `make test-stc-player` and the two-case VM test
+  `scripts/test-playstc-vm.py`. `ACDC_Variations.stc` was verified locally.
+
 ## 2026-12-23 — ZX48 ROM boot conformance test
 
 - Add `scripts/test-zx48-rom-vm.py`: boots `48.ROM`, `128.ROM` and

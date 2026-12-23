@@ -113,7 +113,7 @@ int zx_basic_take_path(char *buffer, zx_size_t capacity);
 int zx_spectrum_open(const char *path);
 /* Consume the Spectrum file path when ZX48 starts; zero for manual launch. */
 int zx_spectrum_take_path(char *buffer, zx_size_t capacity);
-/* Ask the system to play a WAV/OGG file in PLAYWAV after this application exits. */
+/* Ask the system to play a WAV/OGG/STC file in PLAYWAV after this application exits. */
 int zx_playwav_open(const char *path);
 /* Consume the audio path when PLAYWAV starts; zero selects the default file. */
 int zx_playwav_take_path(char *buffer, zx_size_t capacity);

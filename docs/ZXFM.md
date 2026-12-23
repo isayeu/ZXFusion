@@ -28,9 +28,9 @@ follows Midnight Commander's visual conventions: blue panel field, cyan
 directory names, a yellow active selection, a status row, and a bottom action
 bar. It uses the checked `zx_console_draw_at` API to paint panel spans while the
 kernel retains control of framebuffer access.
-Files ending in `.WAV` or `.OGG` are identified as audio fixtures. Enter on a
-`.WAV` or `.OGG` launches it in `PLAYWAV` and returns to the same panels when
-playback ends; F3 shows its audio type. ZXFM never loads either container into
+Files ending in `.WAV`, `.OGG` or `.STC` are identified as audio fixtures.
+Enter on one launches it in `PLAYWAV` and returns to the same panels when
+playback ends; F3 shows its audio type. ZXFM never loads these containers into
 its text viewer.
 
 Use `PLAYWAV` (default `/MNT/VDISK/PCMTEST.WAV`) or `PLAYWAV PATH` from the
@@ -47,6 +47,12 @@ float and extensible WAV are unsupported; the format and data headers must fit
 within the first 4096 bytes.
 The player validates RIFF bounds, frame alignment and byte rate, waits for DMA
 completion, and clears queued audio when cancelled or on a read error.
+STC (ST Song Compiler / Sound Tracker) modules are played natively by a port of
+ReVerieTracker's `stcformat`/`stcengine` (MIT). The engine produces AY register
+writes per 50 Hz frame for the existing 44.1 kHz AY mixer; playback runs one
+complete pass and Ctrl+C cancels it. AC'97 is required; there is no PC-speaker
+fallback for STC. ZXFM labels `.STC` items as `STC` and F3 identifies them as
+an AY music module.
 The panel viewport shows 27 entries on the standard 1280x800 QEMU display and
 keeps up to 512 directory entries in memory, so scrolling can browse beyond
 the visible rows. Directories with more than 512 entries are currently capped.
@@ -56,8 +62,8 @@ ASCII letter case.
 - Arrow keys move the selection in the active panel; Tab switches panels.
 - Enter opens a directory, loads a selected `.BAS` file in BASIC, mounts a
   `.TAP` in ZX48 with automatic direct block loading, runs
-  a `.SNA`/`.Z80` snapshot, displays a 6912-byte `.SCR` screen, plays a `.WAV`
-  in PLAYWAV, or boots a
+  a `.SNA`/`.Z80` snapshot, displays a 6912-byte `.SCR` screen, plays a
+  `.WAV`/`.OGG`/`.STC` file in PLAYWAV, or boots a
   16 KiB 48K or 32 KiB 128K `.ROM` in the
   separate ZX48 Spectrum process. Escape exits ZX48 and returns to ZXFM with
   both panel directories and selections restored. F3 previews text files and

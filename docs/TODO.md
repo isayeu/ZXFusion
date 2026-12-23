@@ -292,6 +292,13 @@
       сравнивает нормализованные boot-экраны с `ROM48.PPM`, `ROM128.PPM` и
       `ROMPLUS2.PPM`; 3 кейса проходят. Проверка ловит чёрный промежуточный
       кадр между инициализацией ROM и отрисовкой приглашения/меню.
+- [x] STC Sound Tracker: портирован MIT-плеер ReVerieTracker
+      (`stcformat`/`stcengine`) в `src/user/stc_player.c`; PLAYWAV играет
+      `.STC` через существующий AY-микшер и AC'97, ZXFM открывает их по Enter.
+      `STCDEMO.STC` — синтетический эталон; host-тест `make test-stc-player`
+      сверяет 100 кадров/14 регистровых записей, VM-тест
+      `scripts/test-playstc-vm.py` проверяет shell и ZXFM. ACDC_Variations.stc
+      проверен локально вручную.
 - [x] Snapshot completeness: потери SNA (tape position, AY, interrupt-delay,
       различие 128K/+2) и Z80 (tape position, audio phase) явно закреплены в
       `docs/ZX48_RUNTIME.md`; AY-состояние сохраняется в `.Z80` для 48K AY,
@@ -489,8 +496,8 @@ ZX Fusion развивается одновременно как совреме�
 - [ ] **Полный прогон FULL_VERIFICATION_RU.** Провести и записать
       H/K/F/M/B/G/Z/N-пункты и блок хранения на текущем образе; добавить в
       протокол ID для F4 full-frame border, OGG и WAV path (H-07/H-08/H-09,
-      Z-08/Z-09/Z-10/Z-11/Z-12 для аудио/ввода/waveform/golden/ROM уже
-      добавлены);
+      Z-08/Z-09/Z-10/Z-11/Z-12/Z-13 для аудио/ввода/STC/waveform/golden/ROM
+      уже добавлены);
       отметить ожидаемые ограничения (TZX control-flow/direct-recording,
       keyboard rollover и т. д.)
       и по возможности автоматизировать повторяемые проверки.

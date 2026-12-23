@@ -2897,7 +2897,11 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
             (path[length - 3] == 'O' || path[length - 3] == 'o') &&
             (path[length - 2] == 'G' || path[length - 2] == 'g') &&
             (path[length - 1] == 'G' || path[length - 1] == 'g');
-        if (length == sizeof(path) || (!is_wav && !is_ogg) ||
+        int is_stc = length >= 5 && path[length - 4] == '.' &&
+            (path[length - 3] == 'S' || path[length - 3] == 's') &&
+            (path[length - 2] == 'T' || path[length - 2] == 't') &&
+            (path[length - 1] == 'C' || path[length - 1] == 'c');
+        if (length == sizeof(path) || (!is_wav && !is_ogg && !is_stc) ||
             !normalize_path(path, resolved_path)) return (zx_u64)-1;
         unsigned int resolved_length = 0;
         while (resolved_path[resolved_length]) ++resolved_length;
@@ -3653,7 +3657,7 @@ static void run_command(void) {
         console_text("CD    CHANGE DIRECTORY");
         console_text("BASIC START ZX FUSION BASIC");
         console_text("ZXFM  START TWO-PANEL FILE MANAGER");
-        console_text("PLAYWAV [PATH] PLAY PCM WAV/OGG");
+        console_text("PLAYWAV [PATH] PLAY WAV/OGG/STC");
         console_text("SSHD  START TEMPORARY SSH SERVICE PLACEHOLDER");
         console_text("RUN NAME  CURRENT DIRECTORY OR /USR/BIN");
         console_text("RUN PATH  START ELF BY PATH");

@@ -222,12 +222,13 @@ queues an absolute `.SNA`, `.Z80`, `.SCR`, or `.ROM` path and ZX48 consumes it o
 so its interactive path prompt remains available. The file-manager state is
 restored when the ZX48 process exits.
 PLAYWAV uses the same pattern for audio files: `zx_playwav_open()` (syscall 89)
-queues a normalized `.WAV` or `.OGG` path for the next PLAYWAV launch and
-`zx_playwav_take_path()` (syscall 90) consumes it once. The shell's
+queues a normalized `.WAV`, `.OGG` or `.STC` path for the next PLAYWAV launch
+and `zx_playwav_take_path()` (syscall 90) consumes it once. The shell's
 `PLAYWAV [PATH]` command sets that startup path directly and otherwise selects
 `/MNT/VDISK/PCMTEST.WAV`. PLAYWAV decodes Ogg Vorbis with the bundled fixed-point
-Tremor decoder (mono/stereo, 22.05/44.1/48 kHz, seekable single-stream files)
-and sends the same mono 44.1 kHz stream to AC'97.
+Tremor decoder (mono/stereo, 22.05/44.1/48 kHz, seekable single-stream files),
+plays STC Sound Tracker modules through a native 50 Hz AY engine ported from
+ReVerieTracker, and sends the same mono 44.1 kHz stream to AC'97.
 
 ## Building and installing
 

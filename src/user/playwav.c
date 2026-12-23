@@ -1,5 +1,7 @@
 #include "zxos.h"
 #include "ogg/ogg_decode.h"
+#include "ay_mixer.h"
+#include "stc_player.h"
 
 #include <stdint.h>
 
@@ -9,6 +11,8 @@
 #define PLAYWAV_OUTPUT_FRAMES (PLAYWAV_BLOCK_FRAMES * 2u + 4u)
 #define PLAYWAV_FIR_TAPS 63u
 #define PLAYWAV_OUTPUT_RATE 44100u
+#define PLAYWAV_STC_FRAME_SAMPLES 882u
+#define PLAYWAV_STC_CLOCK 1773400u
 
 static uint16_t le16(const unsigned char *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
@@ -54,6 +58,15 @@ static void message(const char *text) {
     zx_size_t length = 0;
     while (text[length]) ++length;
     zx_write(text, length);
+}
+
+static int path_has_stc_extension(const char *path) {
+    unsigned int length = 0;
+    while (path && path[length]) ++length;
+    if (length < 5u || path[length - 4u] != '.') return 0;
+    char a = path[length - 3u], b = path[length - 2u], c = path[length - 1u];
+    return (a == 'S' || a == 's') && (b == 'T' || b == 't') &&
+           (c == 'C' || c == 'c');
 }
 
 static int parse_wav(int fd, unsigned int *channels, unsigned int *rate,
@@ -243,6 +256,74 @@ static int playwav_send(const int16_t *samples, unsigned int count, int *interru
     return 0;
 }
 
+static void playwav_play_stc(const char *path) {
+    static unsigned char stc_file[ZX_STC_MAX_FILE_SIZE];
+    static zx_stc_player player;
+    int size = zx_read_file(path, (char *)stc_file, sizeof(stc_file));
+    if (size < 0) {
+        message("PLAYWAV: cannot read STC module\n");
+        return;
+    }
+    if (zx_stc_player_init(&player, stc_file, (uint32_t)size) < 0) {
+        message("PLAYWAV: unsupported STC module\n");
+        return;
+    }
+    zx_ay_mixer mixer;
+    zx_ay_mixer_init(&mixer, PLAYWAV_STC_CLOCK, PLAYWAV_OUTPUT_RATE);
+    int16_t samples[PLAYWAV_STC_FRAME_SAMPLES];
+    int interrupted = 0;
+    int error = 0;
+    int looped = 0;
+    message("PLAYWAV: STC output started; Ctrl+C stops\n");
+    for (;;) {
+        if (zx_check_break()) {
+            interrupted = 1;
+            break;
+        }
+        zx_stc_frame frame;
+        if (zx_stc_player_frame(&player, &frame) < 0) {
+            error = 1;
+            break;
+        }
+        for (unsigned int i = 0; i < frame.count; ++i)
+            zx_ay_mixer_write(&mixer, frame.writes[i].reg,
+                              frame.writes[i].value);
+        zx_ay_mixer_render(&mixer, samples, PLAYWAV_STC_FRAME_SAMPLES);
+        if (playwav_send(samples, PLAYWAV_STC_FRAME_SAMPLES, &interrupted) < 0) {
+            error = 1;
+            break;
+        }
+        if (interrupted) break;
+        if (player.looped) {
+            looped = 1;
+            break;
+        }
+    }
+    if (error) {
+        zx_pcm_stop();
+        message("PLAYWAV: STC decode error\n");
+        return;
+    }
+    if (interrupted) {
+        zx_pcm_stop();
+        message("PLAYWAV: playback stopped\n");
+        return;
+    }
+    if (looped) {
+        message("PLAYWAV: playback queued\n");
+        while (zx_pcm_pending() > 0) {
+            if (zx_check_break()) {
+                zx_pcm_stop();
+                message("PLAYWAV: playback stopped\n");
+                return;
+            }
+            zx_yield();
+        }
+        zx_pcm_stop();
+        message("PLAYWAV: STC playback complete\n");
+    }
+}
+
 static void playwav_play_ogg(int fd) {
     ogg_stream ogg;
     if (ogg_decode_open(&ogg, fd) < 0) {
@@ -342,6 +423,10 @@ void zx_main(void) {
             ++i;
         }
         path[i] = '\0';
+    }
+    if (path_has_stc_extension(path)) {
+        playwav_play_stc(path);
+        zx_exit();
     }
     int fd = zx_file_open(path, ZX_O_READ);
     if (fd < 0) {

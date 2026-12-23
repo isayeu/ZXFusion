@@ -5,13 +5,13 @@ LICENSE CLASSIFICATION
   RASTERT*.SNA, SUBRAS.SNA, TOPBORDER.SNA, AUDIOBEP.SNA, AY48.Z80, AY128.Z80,
   AYP2.Z80, FULLER.Z80, MIX48.Z80, MIX128.Z80, MIXP2.Z80, INPUTJOY.SNA,
   INPUTKEY.SNA, PULSEBAS.TAP, PULSEBAS.TZX, EARLOAD.TAP, EARLOAD.TZX,
-  OGGTEST.OGG and OGG48.OGG.
+  OGGTEST.OGG, OGG48.OGG and STCDEMO.STC.
 - Explicit third-party license: ZXDIAG.TAP (LGPL-3.0-or-later),
   ZQLOAD48/128.TAP (MIT), PCMTEST.WAV (CC0).
 - External free fixtures with terms on their source pages (not a blanket
   project license): SNAKE10.TAP, SPACE10.TAP, ZZZNAKE.TAP.
-- Local compatibility fixture with no documented redistribution license:
-  RTYPE.TAP.
+- Local compatibility fixtures with no documented redistribution license:
+  RTYPE.TAP, ACDC_Variations.stc.
 ROM images have separate terms in docs/ROM_LICENSE.md.
 
 SNAKE10.TAP — Snake! (ZX Spectrum), by mcphail; published by BASIC 10Liner.
