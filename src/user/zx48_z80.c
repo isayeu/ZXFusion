@@ -118,8 +118,12 @@ static int fuller_audio(const unsigned char *file) {
 }
 
 int zx48_z80_has_ay(const unsigned char *file, unsigned int size) {
-    if (!extended_header(file, size) || fuller_audio(file)) return 0;
+    if (!extended_header(file, size)) return 0;
     return zx48_z80_is_128(file, size) || (file[37] & 4u) != 0;
+}
+
+int zx48_z80_is_fuller(const unsigned char *file, unsigned int size) {
+    return extended_header(file, size) && fuller_audio(file);
 }
 
 int zx48_z80_is_128(const unsigned char *file, unsigned int size) {
@@ -195,7 +199,7 @@ int zx48_load_z80(const unsigned char *file, unsigned int size,
         if (!extra) return ZX48_Z80_BAD_FILE;
         /* Bit 7 turns the 48K model into 16K, not a regular 48K machine. */
         if (file[34] != 0 || (file[37] & 0x80u) ||
-            peripheral_rom_paged(file, extra) || fuller_audio(file))
+            peripheral_rom_paged(file, extra))
             return ZX48_Z80_UNSUPPORTED_MACHINE;
         pc = word_at(file, 32);
         if (!load_pages(file, size, 32 + extra, memory))
@@ -295,7 +299,7 @@ unsigned int zx48_save_z80(unsigned char *file, unsigned int capacity,
                            const unsigned char memory[65536],
                            const unsigned char banks[8][16384],
                            const z80 *cpu, unsigned char border, int mode128,
-                           int mode_plus2, int ay_present,
+                           int mode_plus2, int ay_present, int ay_fuller,
                            unsigned char paging, unsigned char ay_selected,
                            const unsigned char ay_registers[16]) {
     unsigned int pages = mode128 ? 8u : 3u;
@@ -331,12 +335,13 @@ unsigned int zx48_save_z80(unsigned char *file, unsigned int capacity,
     put_word(file, 55, quarter - 1u - phase % quarter);
     file[57] = (unsigned char)(((phase / quarter) + 3u) & 3u);
     if (mode128) file[35] = paging & 0x3fu;
-    if (mode128 || ay_present) {
+    if (mode128 || ay_present || ay_fuller) {
         file[37] |= 4u;
         file[38] = ay_selected & 15u;
         for (unsigned int i = 0; i < 16u; ++i)
             file[39 + i] = ay_registers[i];
     }
+    if (ay_fuller) file[37] |= 0x40u;
     unsigned int offset = 86u;
     if (mode128) {
         for (unsigned int bank = 0; bank < 8u; ++bank)

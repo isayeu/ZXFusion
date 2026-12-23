@@ -4090,6 +4090,9 @@ static int keyboard_translate_event(unsigned char scan, unsigned char *pressed) 
         else if (code == 0x4d) key = ZX_KEY_RIGHT;
         else if (code == 0x47) key = ZX_KEY_HOME;
         else if (code == 0x4f) key = ZX_KEY_END;
+        else if (code == 0x52) key = ZX_KEY_INSERT;
+        else if (code == 0x49) key = ZX_KEY_PAGEUP;
+        else if (code == 0x51) key = ZX_KEY_PAGEDOWN;
         else if (code == 0x53) key = ZX_KEY_DELETE;
         keyboard_held[key_index] = 1;
         keyboard_held_character[key_index] = (unsigned char)(

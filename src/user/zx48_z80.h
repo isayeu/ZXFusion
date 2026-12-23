@@ -19,8 +19,10 @@ int zx48_load_z80(const unsigned char *file, unsigned int size,
 /* Return true for 128K and original +2 hardware modes of v2/v3 images. */
 int zx48_z80_is_128(const unsigned char *file, unsigned int size);
 int zx48_z80_is_plus2(const unsigned char *file, unsigned int size);
-/* Standard AY port mapping; Fuller Audio Box is not implemented. */
+/* AY present for a standard AY expansion or a Fuller Audio Box. */
 int zx48_z80_has_ay(const unsigned char *file, unsigned int size);
+/* Fuller Audio Box mode is a 48K-only extension. */
+int zx48_z80_is_fuller(const unsigned char *file, unsigned int size);
 
 int zx48_load_z80_128(const unsigned char *file, unsigned int size,
                       unsigned char banks[8][16384], z80 *cpu,
@@ -39,7 +41,7 @@ unsigned int zx48_save_z80(unsigned char *file, unsigned int capacity,
                            const unsigned char memory[65536],
                            const unsigned char banks[8][16384],
                            const z80 *cpu, unsigned char border, int mode128,
-                           int mode_plus2, int ay_present,
+                           int mode_plus2, int ay_present, int ay_fuller,
                            unsigned char paging, unsigned char ay_selected,
                            const unsigned char ay_registers[16]);
 

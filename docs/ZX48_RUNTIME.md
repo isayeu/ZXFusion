@@ -192,18 +192,23 @@ The bootstrap follows
 [SET-MIN](https://skoolkid.github.io/rom/asm/16B0.html), and rejects an unexpected
 ROM/editor layout rather than writing into an arbitrary address.
 
-F4 in ZXFM still imports a TAP into native BASIC. That importer is suitable
-for BASIC programs, not arbitrary machine code stored in REM lines. Enter
+F4 on a TAP in ZXFM still imports it into native BASIC; F4 on a text file
+opens the ZXFM editor. That importer is suitable for BASIC programs, not
+arbitrary machine code stored in REM lines. Enter
 on an empty ZX48 prompt still launches the bundled CODE demo directly.
 
 ## Z80 snapshot loading
 
 Extended 48K snapshots can enable a standard AY expansion using bit 2 of
-header byte 37. ZX48 restores its register selection and all 16 registers,
-decodes the usual `0xFFFD`/`0xBFFD` ports, and retains the expansion when
-saving with F6. RAM layout and frame timing remain 48K. Fuller Audio Box
-snapshots (bits 2 and 6 set) are rejected because their port mapping is not
-implemented. Plain 48K snapshots keep AY disabled; 128K/+2 always have AY.
+header byte 37, or a Fuller Audio Box when bits 2 and 6 are set. ZX48
+restores the AY register selection and all 16 registers. The standard
+`0xFFFD`/`0xBFFD` pair and the Fuller `0x3F`/`0x5F` pair are decoded; reading
+the select port returns the selected register pointer and reading the data
+port returns the register value. Fuller Box also provides the dedicated
+`0x7F` joystick port (active-low F--RLDU) and uses the 1.63819 MHz AY clock;
+the standard AY uses 1.75 MHz on 48K and 1.7734 MHz on 128K/+2. F6 retains the
+selected mode. RAM layout and frame timing remain 48K. Plain 48K snapshots
+keep AY disabled; 128K/+2 always have AY.
 With AC'97, 48K AY and 128K/+2 use the three-channel AY mixer (tone, noise and
 envelope) together with the T-state beeper stream; without AC'97 the
 single-voice PC-speaker fallback remains. Envelope phase is not stored in

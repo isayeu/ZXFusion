@@ -61,8 +61,9 @@ ASCII letter case.
   16 KiB 48K or 32 KiB 128K `.ROM` in the
   separate ZX48 Spectrum process. Escape exits ZX48 and returns to ZXFM with
   both panel directories and selections restored. F3 previews text files and
-  identifies binary TAP, snapshot, screen, and ROM images; F4 opens a BASIC or TAP
-  program in BASIC for editing/loading.
+  identifies binary TAP, snapshot, screen, and ROM images; F4 opens an ASCII
+  text or `.BAS` file in the full-screen editor, while F4 on a `.TAP` still
+  opens the native BASIC importer for editing/loading.
   BASIC-loader TAPs automatically submit LOAD to the original 48K ROM after
   initialization; ROM reads are supplied from file blocks without cassette
   timing. CODE-only TAPs retain direct launch. No manual LOAD command is
@@ -71,6 +72,14 @@ ASCII letter case.
   explicit `PULSE`/`TZX` waveform modes.
 - F9 shows the selected item's name, kind, and size in bytes. Directories
   report their type; their aggregate contents are not scanned for a total size.
+- F4 opens the full-screen ASCII editor. Arrow keys, Home/End, PageUp/PageDown,
+  Enter, Backspace and Delete edit and navigate; Insert or F6 toggles
+  insert/overwrite mode; F2 saves, F3 searches, F5 jumps to a line, F7 finds
+  the next match, F9 shows help and Esc exits with an unsaved-change prompt.
+  Tabs, LF and CRLF are handled; files with non-ASCII/control bytes or mixed
+  line endings are rejected. Files outside `/HOME` open read-only, so the
+  editor refuses to save them. Undo, block cut/copy/paste and Save As are not
+  implemented yet.
 - F2 renames the selected file or directory in place. Enter a new 8.3 name in
   the centered dialog. `/MNT/VDISK` is read-only; an existing destination name is
   never overwritten.
@@ -126,5 +135,5 @@ system volume is writable; `/MNT/VDISK` remains a read-only host snapshot.
 ### Large TAP images
 
 Enter on a TAP uses ZX48's streaming loader and is not subject to the 256 KiB
-whole-file limit. Snapshot preflight limits still apply. F4 continues to use
-the native BASIC importer with its existing size and format constraints.
+whole-file limit. Snapshot preflight limits still apply. F4 on a TAP continues
+to use the native BASIC importer with its existing size and format constraints.

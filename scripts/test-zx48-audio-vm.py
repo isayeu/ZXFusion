@@ -26,6 +26,7 @@ FRAME_48 = 69888
 FRAME_128 = 70908
 AY48_FREQ = 1750000.0 / (16.0 * 250.0)
 AY128_FREQ = 1773450.0 / (16.0 * 250.0)
+AYFULLER_FREQ = 1638190.0 / (16.0 * 250.0)
 BEEP48_FREQ = (FRAME_48 * 50.0) / 3507.0
 BEEP128_FREQ = (FRAME_128 * 50.0) / 3507.0
 
@@ -45,6 +46,11 @@ CASES = {
     "ayp2": {
         "snapshot": "AYP2.Z80", "model": 128, "pcm": "ac97",
         "expect_ay": True, "expect_beeper": False,
+    },
+    "fuller": {
+        "snapshot": "FULLER.Z80", "model": 48, "pcm": "ac97",
+        "expect_ay": True, "expect_beeper": False,
+        "ay_freq": AYFULLER_FREQ,
     },
     "mix48": {
         "snapshot": "MIX48.Z80", "model": 48, "pcm": "ac97",
@@ -318,7 +324,8 @@ def run_case(name, case):
 
     rate, samples = read_qemu_wav(capture)
     window, rms = best_window(samples, rate)
-    ay_freq = AY48_FREQ if case["model"] == 48 else AY128_FREQ
+    ay_freq = case.get("ay_freq",
+                       AY48_FREQ if case["model"] == 48 else AY128_FREQ)
     beep_freq = BEEP48_FREQ if case["model"] == 48 else BEEP128_FREQ
     ay_amp = band_amplitude(window, rate, ay_freq)
     beep_amp = band_amplitude(window, rate, beep_freq)

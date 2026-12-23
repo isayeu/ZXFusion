@@ -61,6 +61,7 @@ typedef struct {
     unsigned char mode_plus2;
     unsigned char paging;
     unsigned char ay_present;
+    unsigned char ay_fuller;
     unsigned char ay_selected;
     unsigned char ay_registers[16];
     unsigned char pulse_mode;
@@ -84,6 +85,12 @@ typedef struct {
 } zx48_machine;
 
 static zx48_machine machine;
+
+static unsigned int ay_clock_hz(const zx48_machine *m) {
+    if (m->ay_fuller) return 1638190u;
+    return m->mode128 ? 1773450u : 1750000u;
+}
+
 static const unsigned char ay_register_masks[16] = {
     0xff, 0x0f, 0xff, 0x0f, 0xff, 0x0f, 0x1f, 0xff,
     0x1f, 0x1f, 0x1f, 0xff, 0xff, 0x0f, 0xff, 0xff
@@ -97,7 +104,7 @@ static int ay_pcm_submit(void *context, const int16_t *samples, uint32_t count) 
 static void ay_pcm_setup(zx48_machine *m) {
     if (!m->ay_present)
         for (unsigned int reg = 0; reg < 16; ++reg) m->ay_registers[reg] = 0;
-    zx_ay_mixer_init(&m->ay_mixer, m->mode128 ? 1773450u : 1750000u, 44100u);
+    zx_ay_mixer_init(&m->ay_mixer, ay_clock_hz(m), 44100u);
     for (unsigned int reg = 0; reg < 16; ++reg)
         zx_ay_mixer_write(&m->ay_mixer, (unsigned char)reg,
                           m->ay_registers[reg]);
@@ -323,10 +330,37 @@ static unsigned int io_contention(z80 *cpu, uint16_t port, bool write) {
     return zx48_ula_contention_delay(cpu->bus_cyc, m->mode128);
 }
 
+static int ay_register_port(const zx48_machine *m, uint16_t port) {
+    if (m->ay_fuller) return (port & 0xffu) == 0x3fu;
+    return (port & 0xc002u) == 0xc000u;
+}
+
+static int ay_data_port(const zx48_machine *m, uint16_t port) {
+    if (m->ay_fuller) return (port & 0xffu) == 0x5fu;
+    return (port & 0xc002u) == 0x8000u;
+}
+
+static unsigned char fuller_joystick(const zx48_machine *m) {
+    unsigned char value = 0xffu;
+    unsigned char controls = m->input.controls;
+    if (controls & ZX_GAME_FIRE) value &= (unsigned char)~0x80u;
+    if (controls & ZX_GAME_RIGHT) value &= (unsigned char)~0x10u;
+    if (controls & ZX_GAME_LEFT) value &= (unsigned char)~0x08u;
+    if (controls & ZX_GAME_DOWN) value &= (unsigned char)~0x04u;
+    if (controls & ZX_GAME_UP) value &= (unsigned char)~0x02u;
+    return value;
+}
+
 static unsigned char port_read(z80 *cpu, uint16_t port) {
     zx48_machine *m = (zx48_machine *)cpu->userdata;
-    if (m->ay_present && (port & 0xc002u) == 0xc000u)
-        return m->ay_registers[m->ay_selected & 15u];
+    if (m->ay_present) {
+        if (ay_register_port(m, port))
+            return (unsigned char)(m->ay_selected & 15u);
+        if (ay_data_port(m, port))
+            return m->ay_registers[m->ay_selected & 15u];
+        if (m->ay_fuller && (port & 0xffu) == 0x7fu)
+            return fuller_joystick(m);
+    }
     if ((port & 1u) && (port & 0xe0u))
         return floating_bus(m, cpu->cyc);
     int value = zx_spectrum_input_read(&m->input, port);
@@ -342,14 +376,16 @@ static unsigned char port_read(z80 *cpu, uint16_t port) {
 
 static void port_write(z80 *cpu, uint16_t port, unsigned char value) {
     zx48_machine *m = (zx48_machine *)cpu->userdata;
-    if (m->ay_present && (port & 0xc002u) == 0xc000u)
-        m->ay_selected = value & 15u;
-    else if (m->ay_present && (port & 0xc002u) == 0x8000u) {
-        unsigned int reg = m->ay_selected & 15u;
-        m->ay_registers[reg] = value & ay_register_masks[reg];
-        zx_ay_mixer_write(&m->ay_mixer, (unsigned char)reg,
-                          m->ay_registers[reg]);
-        if (reg == 13) m->ay_envelope_start_cyc = cpu->cyc;
+    if (m->ay_present) {
+        if (ay_register_port(m, port))
+            m->ay_selected = value & 15u;
+        else if (ay_data_port(m, port)) {
+            unsigned int reg = m->ay_selected & 15u;
+            m->ay_registers[reg] = value & ay_register_masks[reg];
+            zx_ay_mixer_write(&m->ay_mixer, (unsigned char)reg,
+                              m->ay_registers[reg]);
+            if (reg == 13) m->ay_envelope_start_cyc = cpu->cyc;
+        }
     }
     if (m->mode128 && (port & 0x8002u) == 0 && !(m->paging & 0x20u))
         m->paging = value & 0x3fu;
@@ -398,8 +434,7 @@ static unsigned int ay_tone_frequency(const zx48_machine *m) {
     unsigned int best_frequency = 0;
     unsigned int noise_period = m->ay_registers[6] & 0x1fu;
     if (!noise_period) noise_period = 1;
-    unsigned int noise_frequency = (m->mode128 ? 1773450u : 1750000u) /
-                                   (16u * noise_period);
+    unsigned int noise_frequency = ay_clock_hz(m) / (16u * noise_period);
     unsigned int mixer = m->ay_registers[7];
     unsigned int envelope_level = ay_envelope_level(m);
     for (unsigned int channel = 0; channel < 3; ++channel) {
@@ -415,8 +450,7 @@ static unsigned int ay_tone_frequency(const zx48_machine *m) {
             unsigned int period = m->ay_registers[2 * channel] |
                                   ((unsigned int)m->ay_registers[2 * channel + 1] << 8);
             if (!period) period = 1;
-            unsigned int clock = m->mode128 ? 1773450u : 1750000u;
-            frequency = clock / (16u * period);
+            frequency = ay_clock_hz(m) / (16u * period);
         } else if (noise_enabled) {
             /* The PC speaker backend cannot mix a true LFSR noise stream;
              * use the AY noise clock as the closest audible fallback. */
@@ -585,7 +619,7 @@ static void save_snapshot(zx48_machine *m, int z80_format) {
     unsigned int length = z80_format ?
         zx48_save_z80(m->snapshot, sizeof(m->snapshot), m->memory,
                       m->ram128, &m->cpu, m->border, m->mode128,
-                      m->mode_plus2, m->ay_present,
+                      m->mode_plus2, m->ay_present, m->ay_fuller,
                       m->paging, m->ay_selected, m->ay_registers) :
         serialize_sna(m);
     if (!length) {
@@ -1144,6 +1178,7 @@ static void run_machine(void) {
         machine.mode128 = (unsigned char)(boot128 || boot_plus2);
         machine.mode_plus2 = (unsigned char)boot_plus2;
         machine.ay_present = machine.mode128;
+        machine.ay_fuller = 0;
         machine.input_mode = direct_tape ? ZX_INPUT_CURSOR : ZX_INPUT_ROM_CURSOR;
         init_cpu(&machine);
         if (mount_tape) {
@@ -1212,6 +1247,8 @@ static void run_machine(void) {
             say("FILE UNREADABLE OR TOO LARGE (MAX 262144 BYTES)\n");
             return;
         }
+        machine.ay_present = 0;
+        machine.ay_fuller = 0;
         if (has_extension(path, "TAP")) {
             int status = load_tap(&machine, size);
             if (status != ZX48_TAP_OK) {
@@ -1240,6 +1277,7 @@ static void run_machine(void) {
                 return;
             }
             machine.ay_present = zx48_z80_has_ay(machine.file, (unsigned int)size);
+            machine.ay_fuller = zx48_z80_is_fuller(machine.file, (unsigned int)size);
             if (machine.ay_present) {
                 machine.ay_selected = machine.file[38] & 15u;
                 for (unsigned int i = 0; i < 16; ++i)

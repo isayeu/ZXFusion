@@ -57,6 +57,9 @@
 #define ZX_KEY_BREAK 0x10e
 #define ZX_KEY_F2 0x10f
 #define ZX_KEY_F9 0x110
+#define ZX_KEY_PAGEUP 0x111
+#define ZX_KEY_PAGEDOWN 0x112
+#define ZX_KEY_INSERT 0x113
 #define ZX_INPUT_START 0x200
 
 #define ZX_SYS_WRITE_MAX 95

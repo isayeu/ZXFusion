@@ -150,7 +150,8 @@ static void restored_phase(void) {
             cpu.iff1 = cpu.iff2 = 1;
             cpu.cyc = phases[i];
             unsigned int size = zx48_save_z80(snapshot, sizeof(snapshot),
-                ram, banks, &cpu, 0, model != 0, model == 2, model != 0, 0, 0, ay);
+                ram, banks, &cpu, 0, model != 0, model == 2, model != 0,
+                0, 0, 0, ay);
             assert(size);
             assert(zx48_z80_is_128(snapshot, size) == (model != 0));
             assert(zx48_z80_is_plus2(snapshot, size) == (model == 2));
@@ -185,7 +186,7 @@ static void compressed_roundtrip(void) {
         memcpy(expected_ram,ram,sizeof(ram));
         memcpy(expected_banks,banks,sizeof(banks));
         unsigned int size=zx48_save_z80(snapshot,sizeof(snapshot),ram,banks,&cpu,
-            3,model!=0,model==2,model!=0,0,0,ay);
+            3,model!=0,model==2,model!=0,0,0,0,ay);
         assert(size);
         if (pattern==0) assert(size<4096);
         memset(ram,0,sizeof(ram)); memset(banks,0,sizeof(banks));
@@ -198,6 +199,32 @@ static void compressed_roundtrip(void) {
     }
 }
 
+static void fuller_flags(void) {
+    z80 cpu;
+    unsigned char border, paging;
+    reset(&cpu, 0);
+    unsigned int size = zx48_save_z80(snapshot, sizeof(snapshot), ram, banks,
+        &cpu, 0, 0, 0, 1, 1, 0, 5, ay);
+    assert(size && (snapshot[37] & 0x44u) == 0x44u);
+    assert(zx48_z80_has_ay(snapshot, size));
+    assert(zx48_z80_is_fuller(snapshot, size));
+    assert(zx48_load_z80(snapshot, size, ram, &cpu, &border) == ZX48_Z80_OK);
+
+    reset(&cpu, 1);
+    size = zx48_save_z80(snapshot, sizeof(snapshot), ram, banks,
+        &cpu, 0, 1, 0, 1, 1, 0, 5, ay);
+    assert(size && zx48_z80_is_fuller(snapshot, size));
+    assert(zx48_load_z80_128(snapshot, size, banks, &cpu, &border, &paging) ==
+           ZX48_Z80_UNSUPPORTED_MACHINE);
+
+    reset(&cpu, 0);
+    size = zx48_save_z80(snapshot, sizeof(snapshot), ram, banks,
+        &cpu, 0, 0, 0, 1, 0, 0, 5, ay);
+    assert(size && zx48_z80_has_ay(snapshot, size));
+    assert(!zx48_z80_is_fuller(snapshot, size));
+    assert(zx48_load_z80(snapshot, size, ram, &cpu, &border) == ZX48_Z80_OK);
+}
+
 int main(void) {
     pulse_boundaries();
     ei_delay_and_expiry();
@@ -205,6 +232,7 @@ int main(void) {
     nmi_priority();
     restored_phase();
     compressed_roundtrip();
-    puts("ZX48 interrupt checks passed: pulse edges, EI/DI, HALT, IM0/1/2, NMI, snapshot phase, compressed/raw RAM roundtrip");
+    fuller_flags();
+    puts("ZX48 interrupt checks passed: pulse edges, EI/DI, HALT, IM0/1/2, NMI, snapshot phase, compressed/raw RAM and Fuller flags roundtrip");
     return 0;
 }

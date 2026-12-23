@@ -123,7 +123,7 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   been loaded in QEMU in 48K, 128K and +2 modes; `TAPE128`/`TAPEPLUS2` select
   the banked models for manual ROM loading.
 - In ZXFM, Enter on a `.TAP` automatically loads it in ZX48 using file blocks
-  through the original ROM (no cassette pulses or manual LOAD); F4 retains
+  through the original ROM (no cassette pulses or manual LOAD); F4 on a TAP retains
   native BASIC import. Custom loaders that bypass ROM can use the explicit
   `PULSE`/`TZX` waveform modes.
   Enter on a `.SNA` or `.Z80` file launches it in ZX48; Enter on a
@@ -147,7 +147,8 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   `python3 scripts/sshd-check.py` for OpenSSH integration.
 - Run `make test-beeper-mixer test-zx48-audio test-ay-mixer` for the host
   beeper/AY PCM checks. `python3 scripts/test-zx48-audio-vm.py` captures and
-  checks 48K beeper, 48K/128K/+2 AY, mixed audio and the no-AC'97 fallback.
+  checks 48K beeper, 48K/128K/+2 AY, Fuller Box AY, mixed audio and the
+  no-AC'97 fallback.
 - Run `python3 scripts/test-zx48-input-vm.py` for deterministic Kempston and
   Cursor/QAOP profile checks with `INPUTJOY.SNA`/`INPUTKEY.SNA`. The
   [tap-audit.py](scripts/tap-audit.py) tool audits TAP block boundaries and
@@ -157,6 +158,12 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   loads and runs `PULSEBAS.TAP`/`PULSEBAS.TZX` and the custom-EAR
   `EARLOAD.TAP`/`EARLOAD.TZX` fixtures through the ROM using explicit
   `PULSE`/`TZX` modes (four VM cases).
+- Run `python3 scripts/test-zx48-golden-vm.py` to load the project-owned
+  `Z80DEMO.TAP`/`SNA`/`Z80` fixtures and compare their normalized 256x192
+  screen with `tests/fixtures/zx48-golden/Z80DEMO.PPM`.
+- Run `python3 scripts/test-zxfm-editor-vm.py` for the ZXFM F4 text editor:
+  open `EDIT.TXT` in `/HOME`, append text and a second line, save with F2,
+  exit with Esc and compare the written bytes.
 - Run `make test-zx48-interrupts test-zx48-tap-stream test-basic-numeric` for
   the current ZX48/BASIC host regressions. Run `make test-z80-reference` for
   all six Z80 reference suites, including strict flags and MEMPTR. The MIT
@@ -273,8 +280,12 @@ interactive stop/continue and break actions. `DEMO.BAS`, `GESS.BAS`,
 `GRAPHICS.BAS`, and the golf course utilities remain standalone examples.
 
 Run `zxfm` from the shell to open the file manager. Use Tab to switch panels,
-the arrow keys to navigate, Enter to open, F3 to view, F4 to edit a BASIC
-program, F5 to copy, F6 to move, F7 to create a directory, and F8 to delete.
+the arrow keys to navigate, Enter to open, F3 to view, F4 to edit an ASCII
+text or `.BAS` file in the built-in editor, F5 to copy, F6 to move, F7 to
+create a directory, and F8 to delete. F4 on a `.TAP` still imports the
+native BASIC program. The editor supports arrows, Home/End, PageUp/PageDown,
+Insert, search, go-to-line and save/exit confirmation; binary and non-ASCII
+files are rejected, and VDISK files open read-only.
 After a BASIC program opened from ZXFM exits with `EXIT`, ZXFM resumes with its
 panel paths and selection restored. The guest's `/MNT/VDISK` remains read-only.
 F9 shows the selected file's type and size.

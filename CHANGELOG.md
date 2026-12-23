@@ -3,6 +3,33 @@
 This file records the major ZX Fusion development milestones. The dates mark
 the state of the project snapshot, not a promise of release stability.
 
+## 2026-12-23 — ZXFM F4 text editor
+
+- Replace the F4 BASIC importer shortcut with a full-screen ASCII editor:
+  cursor movement, scrolling, insert/overwrite, Home/End, PageUp/PageDown,
+  Delete, tab/LF/CRLF handling, search, go-to-line, save, and an unsaved-change
+  prompt. F4 on a TAP still uses the native BASIC importer.
+- Add `ZX_KEY_PAGEUP`, `ZX_KEY_PAGEDOWN` and `ZX_KEY_INSERT` to the keyboard
+  ABI, and cover editing/saving through `scripts/test-zxfm-editor-vm.py`.
+
+## 2026-12-23 — Z80DEMO golden-frame test
+
+- Add `scripts/test-zx48-golden-vm.py`: load `Z80DEMO.TAP`, `Z80DEMO.SNA`,
+  `Z80DEMO.Z80` and `Z80V3.Z80`, verify the red border, and compare the
+  normalized 256x192 picture with `tests/fixtures/zx48-golden/Z80DEMO.PPM`.
+  All four formats currently produce the same SHA-256 screen hash.
+
+## 2026-12-23 — Fuller Audio Box snapshot support
+
+- Accept 48K `.Z80` snapshots with AY and Fuller Box mode bits. Restore the
+  Fuller port pair `0x3F`/`0x5F`, the active-low `0x7F` joystick port and the
+  1.63819 MHz AY clock; preserve the mode in F6 snapshots and keep rejecting
+  Fuller mode on 128K images.
+- Correct AY reads to match the hardware: the register-select port returns
+  the selected register pointer and the data port returns the register value.
+  Extend `tests/zx48-audio.c` and `tests/zx48-interrupts.c` accordingly, and
+  add `FULLER.Z80` plus the `fuller` audio VM case (409.55 Hz AY tone).
+
 ## 2026-12-23 — RTYPE fast-start experiment
 
 - Add `scripts/make-rtype-faststart.py`, a QMP developer tool that drives the

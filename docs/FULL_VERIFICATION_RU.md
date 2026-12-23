@@ -32,7 +32,7 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img make image
 sha256sum build/ZXFusion-verify.img
 ```
 
-После хостовых проверок H-01–H-08 запустите ВМ в отдельном терминале и
+После хостовых проверок H-01–H-09 запустите ВМ в отдельном терминале и
 дождитесь `ZX>`:
 
 ```sh
@@ -77,6 +77,10 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img ./scripts/run-qemu.sh
   test-zx48-pulse-rom` завершается с кодом 0. Проверяются TAP/TZX-тайминги
   pilot/sync/data и загрузка заголовка `PULSEBAS.TAP` реальной процедурой
   `LD-BYTES` 48K ROM через pulse-engine.
+- [ ] **H-09 — Fuller Box на хосте.** `make test-zx48-audio
+  test-zx48-interrupts` проверяет AY-порты `0x3F`/`0x5F`, joystick `0x7F`,
+  частоту AY 1.63819 MHz, биты Fuller в F6-снимке и отказ 128K-снимка с
+  Fuller.
 
 Эти команды запускают существующие проверки проекта. Они не заменяют проверки
 в ВМ и не утверждают совместимость с произвольной программой Spectrum.
@@ -170,6 +174,11 @@ rm /HOME/VERIFY
   показать полосатое изображение в цветах Spectrum и оставаться на экране до
   Escape. После выхода ZXFM должен восстановить обе панели. F3 должен
   определить файл как двоичный экран, а файл SCR неверной длины — отклоняться.
+- [ ] **M-09 — редактор F4.** В `/HOME` откройте текстовый файл через F4,
+  измените текст, сохраните через F2 и выйдите через Esc; проверьте файл.
+  Проверьте также запрос при несохранённых изменениях, отказ сохранения в
+  `/MNT/VDISK` и отклонение бинарного/не-ASCII файла. Автоматически:
+  `python3 scripts/test-zxfm-editor-vm.py` — ожидается 1 case passed.
 
 ## 6. BASIC: язык, экран, звук и TAP
 
@@ -263,13 +272,15 @@ Escape или Ctrl+C и проверьте возврат к `ZX>`.
   должны загружаться и корректно переключать банки памяти.
 - [ ] **Z-08 — beeper/AY PCM и fallback.** Запустите
   `python3 scripts/test-zx48-audio-vm.py` (или отдельные кейсы `beep`, `ay48`,
-  `ay128`, `ayp2`, `mix48`, `mix128`, `mixp2`, `fallback-beep`,
+  `ay128`, `ayp2`, `fuller`, `mix48`, `mix128`, `mixp2`, `fallback-beep`,
   `fallback-ay`). Скрипт проверяет QEMU WAV-захват для AC'97 (наличие
   `AC97 PCM user samples accepted`, ожидаемые AY/beeper-тоны и отсутствие
   лишнего тона) и для `ZXFUSION_PCM_DEVICE=none` (звук через PC speaker,
-  отсутствие PCM-сообщения). Ожидаемый результат: все 9 кейсов проходят.
+  отсутствие PCM-сообщения). Ожидаемый результат: все 10 кейсов проходят;
+  `fuller` проверяет частоту 409.55 Hz, соответствующую 1.63819 MHz AY-частоте
+  Fuller Box.
   Фикстуры `AUDIOBEP.SNA`, `AY48.Z80`, `AY128.Z80`, `AYP2.Z80`,
-  `MIX48.Z80`, `MIX128.Z80`, `MIXP2.Z80` генерирует
+  `FULLER.Z80`, `MIX48.Z80`, `MIX128.Z80`, `MIXP2.Z80` генерирует
   `scripts/make-zx48-audio-demo.py`.
 - [ ] **Z-09 — QMP input.** `python3 scripts/test-zx48-input-vm.py` запускает
   `INPUTJOY.SNA` и `INPUTKEY.SNA` через ZXFM, передаёт QMP key-down/key-up и
@@ -284,6 +295,12 @@ Escape или Ctrl+C и проверьте возврат к `ZX>`.
   Фикстуры генерируют `scripts/make-zx48-pulse-demo.py` и
   `scripts/make-zx48-ear-loader-demo.py`; direct TAP при этом остаётся быстрым
   блочным путём.
+- [ ] **Z-11 — Z80DEMO golden frame.** `python3 scripts/test-zx48-golden-vm.py`
+  загружает `Z80DEMO.TAP`, `Z80DEMO.SNA`, `Z80DEMO.Z80` и `Z80V3.Z80`, ждёт
+  красный border и сравнивает нормализованный кадр 256x192 с
+  `tests/fixtures/zx48-golden/Z80DEMO.PPM`. Ожидаемый результат: 4 cases
+  passed. Фикстуры генерирует `scripts/make-z80-demo.py`; эталон обновляется
+  только после проверенного изменения рендерера через `--update-golden`.
 
 Теперь beeper и AY сводятся в единый 44.1 kHz PCM-поток при наличии AC'97;
 без AC'97 остаётся одноголосный PC-speaker fallback. Ожидаемыми ограничениями

@@ -274,6 +274,26 @@
       `INPUT: QAOP + SPACE`; для ZX48 этому соответствует профиль QAOP (F8×4).
       `RTYPE.TAP` не изменялся, снимки локальные и не входят в публикуемый
       лицензионно чистый корпус. Полный проход и звук остаются открытыми.
+- [x] Fuller Audio Box: 48K `.Z80`-снимки с битами 2+6 загружаются; AY
+      работает через порты `0x3F`/`0x5F`, joystick через `0x7F`, частота AY
+      1.63819 MHz. F6 сохраняет режим; 128K-снимок с Fuller по-прежнему
+      отклоняется. Исправлено чтение AY: select-порт возвращает номер
+      регистра, data-порт — значение. Тесты расширены в
+      `tests/zx48-audio.c` и `tests/zx48-interrupts.c`; добавлен
+      `FULLER.Z80` и кейс `fuller` в `scripts/test-zx48-audio-vm.py`
+      (частота 409.55 Hz подтверждает Fuller-часы 1.63819 MHz).
+- [x] Z80DEMO golden frame: `scripts/test-zx48-golden-vm.py` загружает
+      `Z80DEMO.TAP`, `Z80DEMO.SNA`, `Z80DEMO.Z80` и `Z80V3.Z80`, проверяет
+      красный border и сравнивает нормализованный кадр 256x192 с
+      `tests/fixtures/zx48-golden/Z80DEMO.PPM`; все четыре формата дают
+      одинаковый SHA-256, 4 кейса проходят.
+- [x] ZXFM F4: полноэкранный ASCII-редактор с курсором, прокруткой,
+      insert/overwrite, поиском, переходом к строке, сохранением и запросом
+      при несохранённых изменениях. Добавлены `PageUp`/`PageDown`/`Insert`
+      в keyboard ABI; поддерживаются tab/LF/CRLF, файлы вне `/HOME`
+      открываются read-only, бинарные/не-ASCII отвергаются. F4 на `.TAP`
+      сохраняет импорт в native BASIC. VM-тест `scripts/test-zxfm-editor-vm.py`
+      редактирует `/HOME/EDIT.TXT`, сохраняет и проверяет байты.
 
 Состояние на 2026-12-23: все шесть suites `z80test` проходят полностью; TAP, VFS,
 FAT16 и interrupt-регрессии проходят. `BLOCKIO.SNA` проверен в VM, а
@@ -338,16 +358,18 @@ ZX Fusion развивается одновременно как совреме�
       QMP-ввод, TAP-аудит, причины CHECKSUM и влияние профиля Cursor на
       вступление разобраны (см. «Сделано»). Для локального RTYPE остаются
       полный проход и звук; fast-start SNA и рабочий набор QAOP+Space уже
-      проверены (см. «Сделано»).
+      проверены (см. «Сделано»). Для Z80DEMO добавлен golden-frame тест, а
+      Fuller Box получил host/VM-проверки. Остаются лицензионно чистые игры и
+      аудио-эталоны, а также полный ROM/peripheral conformance для 48K/128K/+2.
 - [ ] **Остаточная точность ULA.** Закрыть оставшиеся instruction-internal
       bus-idle случаи, точный per-slot memory contention и floating bus для
       sub-frame raster-эффектов; добавить VM-тесты этих фаз и явно зафиксировать
       в протоколе, что pending INT delay не входит в SNA/Z80
       (`docs/ZX48_RUNTIME.md`, `docs/ARCHITECTURE.md`).
 - [ ] **Модели и расширения.** Реализовать поддержку отклонённых сейчас
-      режимов: +2A/+3, Interface 1/MGT/Multiface, Fuller Audio Box, 16K
-      hardware modifier, SamRom и paged TR-DOS ROM; для каждого добавить
-      понятную диагностику и тесты (`docs/ZX48_RUNTIME.md`).
+      режимов: +2A/+3, Interface 1/MGT/Multiface, 16K hardware modifier,
+      SamRom и paged TR-DOS ROM; для каждого добавить понятную диагностику и
+      тесты (`docs/ZX48_RUNTIME.md`).
 - [ ] **Полнота снимков.** SNA не хранит tape position, AY-регистры и
       interrupt-delay, не различает 128K/+2, а Z80 не хранит tape position и
       audio phase. Сохранять/восстанавливать недостающее через расширение или
@@ -394,6 +416,10 @@ ZX Fusion развивается одновременно как совреме�
 - [ ] **ZXFM: большие каталоги и UI.** Снять лимит 512 записей, добавить
       рекурсивное удаление, сохранение отметок между сессиями, action menu и
       агрегатный размер каталога; обновить stage list в `docs/ZXFM.md`.
+- [ ] **ZXFM: расширенный редактор.** Добавить undo/redo, выделение и
+      cut/copy/paste, Save As, поддержку UTF-8/кириллического шрифта и
+      подсветку синтаксиса; текущий F4-редактор работает с ASCII, tab/LF/CRLF
+      и read-only предупреждениями (`docs/ZXFM.md`).
 - [ ] **LFN и длинные пути.** Реализовать создание/переименование/копирование
       длинных имён, а не только lookup; увеличить лимит пути с 64 байт;
       обновить VFS, shell, ZXFM и SSH (`docs/FILESYSTEM.md`).
@@ -455,7 +481,8 @@ ZX Fusion развивается одновременно как совреме�
       уже синхронизированы.
 - [ ] **Полный прогон FULL_VERIFICATION_RU.** Провести и записать
       H/K/F/M/B/G/Z/N-пункты и блок хранения на текущем образе; добавить в
-      протокол ID для F4 full-frame border, OGG и WAV path (H-07/H-08,
-      Z-08/Z-09/Z-10 для аудио/ввода/waveform уже добавлены); отметить ожидаемые
-      ограничения (TZX control-flow/direct-recording, keyboard rollover и т. д.)
+      протокол ID для F4 full-frame border, OGG и WAV path (H-07/H-08/H-09,
+      Z-08/Z-09/Z-10/Z-11 для аудио/ввода/waveform/golden уже добавлены);
+      отметить ожидаемые ограничения (TZX control-flow/direct-recording,
+      keyboard rollover и т. д.)
       и по возможности автоматизировать повторяемые проверки.

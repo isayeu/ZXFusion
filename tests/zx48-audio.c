@@ -64,7 +64,7 @@ static void tone_a_registers(unsigned char registers[16]) {
     registers[8] = 15;      /* channel A volume */
 }
 
-static void setup_machine(int mode128, int ay_present,
+static void setup_machine(int mode128, int ay_present, int ay_fuller,
                           const unsigned char *registers,
                           const unsigned char *code, unsigned int code_length) {
     memset(&machine, 0, sizeof(machine));
@@ -75,6 +75,7 @@ static void setup_machine(int mode128, int ay_present,
     tone_last = 0;
     machine.mode128 = (unsigned char)mode128;
     machine.ay_present = (unsigned char)ay_present;
+    machine.ay_fuller = (unsigned char)ay_fuller;
     if (registers)
         for (unsigned int i = 0; i < 16; ++i)
             machine.ay_registers[i] = registers[i];
@@ -103,10 +104,15 @@ static unsigned long run_frame(unsigned long frame_start,
     return frame_end;
 }
 
-static void ay_reference(int mode128, const unsigned char *registers,
+static unsigned int ay_test_clock(int mode128, int ay_fuller) {
+    if (ay_fuller) return 1638190u;
+    return mode128 ? 1773450u : 1750000u;
+}
+
+static void ay_reference(unsigned int clock, const unsigned char *registers,
                          int16_t *samples, unsigned int count) {
     zx_ay_mixer reference;
-    zx_ay_mixer_init(&reference, mode128 ? 1773450u : 1750000u, 44100u);
+    zx_ay_mixer_init(&reference, clock, 44100u);
     for (unsigned int i = 0; i < 16; ++i)
         zx_ay_mixer_write(&reference, (unsigned char)i, registers[i]);
     zx_ay_mixer_render(&reference, samples, count);
@@ -142,7 +148,7 @@ static void check_beeper_first_frame(unsigned long frame_tstates) {
 static void check_pcm_ay_only(int mode128) {
     unsigned char registers[16];
     tone_a_registers(registers);
-    setup_machine(mode128, 1, registers, idle_code, sizeof(idle_code));
+    setup_machine(mode128, 1, 0, registers, idle_code, sizeof(idle_code));
     unsigned long frame_tstates = mode128 ? ZX128_FRAME_TSTATES :
                                            ZX48_FRAME_TSTATES;
     run_frame(0, frame_tstates);
@@ -151,12 +157,13 @@ static void check_pcm_ay_only(int mode128) {
     assert(tone_calls == 0);
     assert(machine.ay_pcm_state == 1);
     static int16_t expected[2 * ZX48_AUDIO_SAMPLES];
-    ay_reference(mode128, registers, expected, 2u * ZX48_AUDIO_SAMPLES);
+    ay_reference(ay_test_clock(mode128, 0), registers, expected,
+                 2u * ZX48_AUDIO_SAMPLES);
     assert(memcmp(captured, expected, sizeof(expected)) == 0);
 }
 
 static void check_pcm_beeper_only(void) {
-    setup_machine(0, 0, 0, beeper_code, sizeof(beeper_code));
+    setup_machine(0, 0, 0, 0, beeper_code, sizeof(beeper_code));
     zx_beeper_mixer reference;
     zx_beeper_mixer_init(&reference, ZX48_BEEPER_AMPLITUDE, 0);
     run_frame(0, ZX48_FRAME_TSTATES);
@@ -176,7 +183,7 @@ static void check_pcm_beeper_only(void) {
 static void check_pcm_mixed(int mode128) {
     unsigned char registers[16];
     tone_a_registers(registers);
-    setup_machine(mode128, 1, registers, beeper_code, sizeof(beeper_code));
+    setup_machine(mode128, 1, 0, registers, beeper_code, sizeof(beeper_code));
     unsigned long frame_tstates = mode128 ? ZX128_FRAME_TSTATES :
                                            ZX48_FRAME_TSTATES;
     run_frame(0, frame_tstates);
@@ -184,7 +191,8 @@ static void check_pcm_mixed(int mode128) {
     assert(tone_calls == 0);
     check_beeper_first_frame(frame_tstates);
     int16_t ay[ZX48_AUDIO_SAMPLES];
-    ay_reference(mode128, registers, ay, ZX48_AUDIO_SAMPLES);
+    ay_reference(ay_test_clock(mode128, 0), registers, ay,
+                 ZX48_AUDIO_SAMPLES);
     zx_beeper_mixer reference;
     zx_beeper_mixer_init(&reference, ZX48_BEEPER_AMPLITUDE, 0);
     for (unsigned int i = 0; i < ZX48_AUDIO_SAMPLES; ++i) {
@@ -199,14 +207,21 @@ static void check_fallback(void) {
     tone_a_registers(registers);
 
     /* AY-only: the single-voice fallback remains available without AC'97. */
-    setup_machine(0, 1, registers, idle_code, sizeof(idle_code));
+    setup_machine(0, 1, 0, registers, idle_code, sizeof(idle_code));
     pcm_available = 0;
     run_frame(0, ZX48_FRAME_TSTATES);
     assert(captured_count == 0 && tone_calls == 1 && tone_last == 437);
     assert(machine.ay_pcm_state == -1);
 
+    /* Fuller Box AY clock is 1.63819 MHz, so the same period sounds lower. */
+    setup_machine(0, 1, 1, registers, idle_code, sizeof(idle_code));
+    pcm_available = 0;
+    run_frame(0, ZX48_FRAME_TSTATES);
+    assert(captured_count == 0 && tone_calls == 1 && tone_last == 409);
+    assert(machine.ay_pcm_state == -1);
+
     /* Beeper: fallback uses the measured bit-4 frequency. */
-    setup_machine(0, 0, 0, beeper_code, sizeof(beeper_code));
+    setup_machine(0, 0, 0, 0, beeper_code, sizeof(beeper_code));
     pcm_available = 0;
     run_frame(0, ZX48_FRAME_TSTATES);
     assert(captured_count == 0 && tone_calls == 1);
@@ -214,20 +229,67 @@ static void check_fallback(void) {
     assert(machine.ay_pcm_state == -1);
 
     /* With both sources, the single-voice fallback follows the beeper. */
-    setup_machine(0, 1, registers, beeper_code, sizeof(beeper_code));
+    setup_machine(0, 1, 0, registers, beeper_code, sizeof(beeper_code));
     pcm_available = 0;
     run_frame(0, ZX48_FRAME_TSTATES);
     assert(captured_count == 0 && tone_calls == 1);
     assert(tone_last >= 900 && tone_last <= 1100);
 }
 
+static void check_pcm_ay_only_fuller(void) {
+    unsigned char registers[16];
+    tone_a_registers(registers);
+    setup_machine(0, 1, 1, registers, idle_code, sizeof(idle_code));
+    run_frame(0, ZX48_FRAME_TSTATES);
+    run_frame(ZX48_FRAME_TSTATES, ZX48_FRAME_TSTATES);
+    assert(captured_count == 2u * ZX48_AUDIO_SAMPLES);
+    assert(tone_calls == 0);
+    assert(machine.ay_pcm_state == 1);
+    static int16_t expected[2 * ZX48_AUDIO_SAMPLES];
+    ay_reference(1638190u, registers, expected, 2u * ZX48_AUDIO_SAMPLES);
+    assert(memcmp(captured, expected, sizeof(expected)) == 0);
+}
+
+static void check_ay_ports(void) {
+    unsigned char registers[16] = {0};
+
+    for (int mode128 = 0; mode128 < 2; ++mode128) {
+        setup_machine(mode128, 1, 0, registers, idle_code, sizeof(idle_code));
+        port_write(&machine.cpu, 0xFFFD, 7);
+        port_write(&machine.cpu, 0xBFFD, 0x7E);
+        assert(machine.ay_selected == 7);
+        assert(port_read(&machine.cpu, 0xFFFD) == 7);
+        assert(port_read(&machine.cpu, 0xBFFD) == 0x7E);
+    }
+
+    setup_machine(0, 1, 1, registers, idle_code, sizeof(idle_code));
+    port_write(&machine.cpu, 0x003F, 7);
+    port_write(&machine.cpu, 0x005F, 0x7E);
+    assert(machine.ay_selected == 7);
+    assert(port_read(&machine.cpu, 0x003F) == 7);
+    assert(port_read(&machine.cpu, 0x005F) == 0x7E);
+    /* The standard 128K ports are not decoded on a Fuller Box. */
+    port_write(&machine.cpu, 0xFFFD, 0);
+    port_write(&machine.cpu, 0xBFFD, 0x12);
+    assert(machine.ay_selected == 7);
+    assert(machine.ay_registers[7] == 0x7E);
+    /* Fuller joystick: active low F--RLDU; bits 6, 5 and 0 stay high. */
+    machine.input.controls = ZX_GAME_FIRE | ZX_GAME_RIGHT |
+                             ZX_GAME_LEFT | ZX_GAME_DOWN | ZX_GAME_UP;
+    assert(port_read(&machine.cpu, 0x007F) == 0x61);
+    machine.input.controls = 0;
+    assert(port_read(&machine.cpu, 0x007F) == 0xFF);
+}
+
 int main(void) {
     check_pcm_ay_only(0);
     check_pcm_ay_only(1);
+    check_pcm_ay_only_fuller();
     check_pcm_beeper_only();
     check_pcm_mixed(0);
     check_pcm_mixed(1);
     check_fallback();
-    puts("ZX48 audio: T-state beeper, AY phase, mixed PCM and PC-speaker fallback passed");
+    check_ay_ports();
+    puts("ZX48 audio: T-state beeper, AY phase, mixed PCM, Fuller Box ports/clocks and PC-speaker fallback passed");
     return 0;
 }

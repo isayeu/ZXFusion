@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Generate ZX48 beeper/AY audio diagnostics for the host VM tests.
 
-AUDIOBEP.SNA is a 48K machine without AY.  The .Z80 files preload an AY
-tone; 48K images enable the extended AY flag, while 128K and +2 images use
-all eight pages and the extended hardware mode.  The beeper loop writes bit 4
-of port 0xFE with a 3507-T-state period (133 DJNZ iterations per half).
+AUDIOBEP.SNA is a 48K machine without AY.  The .Z80 files preload or write an
+AY tone; 48K images enable the extended AY flag, while 128K and +2 images use
+all eight pages and the extended hardware mode.  FULLER.Z80 uses the Fuller
+Box ports #3F/#5F and its 1.63819 MHz clock.  The beeper loop writes bit 4 of
+port 0xFE with a 3507-T-state period (133 DJNZ iterations per half).
 """
 
 from pathlib import Path
@@ -30,6 +31,19 @@ BEEPER_CODE = bytes([
 
 IDLE_CODE = bytes([
     0xF3,                   # DI
+    0x18, 0xFE              # JR $
+])
+
+FULLER_CODE = bytes([
+    0xF3,                   # DI
+    0x3E, 0x00, 0xD3, 0x3F, # R0 select
+    0x3E, 250, 0xD3, 0x5F,  # R0 = 250
+    0x3E, 0x01, 0xD3, 0x3F, # R1 select
+    0xAF, 0xD3, 0x5F,       # R1 = 0
+    0x3E, 0x07, 0xD3, 0x3F, # R7 select
+    0x3E, 0xFE, 0xD3, 0x5F, # tone A enabled
+    0x3E, 0x08, 0xD3, 0x3F, # R8 select
+    0x3E, 15, 0xD3, 0x5F,   # channel A volume
     0x18, 0xFE              # JR $
 ])
 
@@ -62,13 +76,13 @@ def z80_header(sp: int) -> bytearray:
 
 
 def extended_header(hardware_mode: int, ay: bool,
-                    eight_pages: bool) -> bytearray:
+                    eight_pages: bool, fuller: bool) -> bytearray:
     extra = bytearray(55 if eight_pages else 23)
     extra[0:2] = CODE_START.to_bytes(2, "little")
     extra[2] = hardware_mode
     extra[3] = 0                   # port 0x7FFD: bank 0 at 0xC000
     extra[4] = 0                   # no Interface 1 ROM paging
-    extra[5] = 0x04 if ay else 0   # AY present (48K extension)
+    extra[5] = (0x04 if ay else 0) | (0x40 if fuller else 0)
     extra[6] = 0                   # selected AY register
     extra[7:23] = AY_REGS if ay else bytes(16)
     if eight_pages:
@@ -79,9 +93,9 @@ def extended_header(hardware_mode: int, ay: bool,
 
 
 def z80_file(code: bytes, hardware_mode: int, ay: bool,
-             eight_pages: bool) -> bytes:
+             eight_pages: bool, fuller: bool = False) -> bytes:
     header = z80_header(STACK)
-    extra = extended_header(hardware_mode, ay, eight_pages)
+    extra = extended_header(hardware_mode, ay, eight_pages, fuller)
     header.extend(len(extra).to_bytes(2, "little"))
     header.extend(extra)
     if eight_pages:
@@ -113,6 +127,7 @@ def main() -> None:
     fixtures = {
         "AUDIOBEP.SNA": beeper_sna(),
         "AY48.Z80": z80_file(IDLE_CODE, 0, True, False),
+        "FULLER.Z80": z80_file(FULLER_CODE, 0, True, False, True),
         "AY128.Z80": z80_file(IDLE_CODE, 4, True, True),
         "AYP2.Z80": z80_file(IDLE_CODE, 12, True, True),
         "MIX48.Z80": z80_file(BEEPER_CODE, 0, True, False),

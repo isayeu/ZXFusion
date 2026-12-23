@@ -58,7 +58,7 @@ consumer when every short press matters.
 | --- | ---: | --- |
 | `int zx_write(const char *text, zx_size_t length)` | 1 | Writes one console record, up to 95 bytes. Returns `0` on success or `-1` for an invalid range/length. |
 | `void zx_exit(void)` | 2 | Terminates the current process; the shell resumes when all processes from the launch have ended. |
-| `int zx_get_key(void)` | 3 | Non-blocking key read. Returns ASCII, `\n`, `\b`, `ZX_KEY_UP`, `ZX_KEY_DOWN`, or `0` when the queue is empty. |
+| `int zx_get_key(void)` | 3 | Non-blocking key read. Returns ASCII, `\n`, `\b`, `ZX_KEY_*` editing/arrow/function constants, or `0` when the queue is empty. |
 | `int zx_inkey(void)` | 27 | Returns a held printable key without consuming it only when exactly one non-modifier key is down; returns `0` when none, a non-printing key, or multiple keys are held. PC arrows are represented by Spectrum cursor digits `5`–`8`. |
 | `int zx_check_break(void)` | 28 | Consumes pending keyboard scans and reports whether Ctrl+C was pressed. |
 | `int zx_beep(unsigned int frequency_hz, unsigned int ticks)` | 26 | Plays a blocking PC-speaker tone; time is measured in 100 Hz PIT ticks. |
@@ -165,9 +165,11 @@ directories recursively.
 The ZX display uses a 256x192 bitmap and a 32x24 attribute map with 8x8 color
 cells. The bitmap bytes use the classic Spectrum interleaved row layout. The
 screen is enlarged with nearest-neighbor pixels and centered in the framebuffer.
-The SDK provides the same screen to native apps. `ZX_KEY_UP`, `ZX_KEY_DOWN`,
-`ZX_KEY_LEFT`, `ZX_KEY_RIGHT`, `ZX_KEY_ESCAPE`, and `ZX_KEY_F3` through
-`ZX_KEY_F8` are returned by `zx_get_key`.
+The SDK provides the same screen to native apps. `zx_get_key` also returns
+`ZX_KEY_UP`, `ZX_KEY_DOWN`, `ZX_KEY_LEFT`, `ZX_KEY_RIGHT`, `ZX_KEY_HOME`,
+`ZX_KEY_END`, `ZX_KEY_PAGEUP`, `ZX_KEY_PAGEDOWN`, `ZX_KEY_DELETE`,
+`ZX_KEY_INSERT`, `ZX_KEY_ESCAPE`, `ZX_KEY_F2` through `ZX_KEY_F9`, and
+`ZX_KEY_BREAK`.
 For raster border effects, `zx_gfx_border_raster(lines, right, first_line,
 total_lines)` (syscall 91) submits one border colour per Spectrum scanline and
 a separate right-border colour for each of the 192 visible lines; the kernel
