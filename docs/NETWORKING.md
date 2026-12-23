@@ -6,6 +6,8 @@ ZX Fusion currently targets QEMU's emulated Intel 82540EM (`e1000`) adapter.
 The kernel finds it on PCI, configures bus mastering and MMIO, initializes
 transmit and receive descriptor rings, and reads the adapter MAC address.
 The QEMU launcher attaches it to QEMU user-mode networking.
+Networking is part of the modern general-purpose OS track; DHCP/routing,
+production TCP reliability and interrupt-driven NIC support are on the roadmap.
 
 The first IP configuration is fixed to QEMU's default user-mode network:
 guest `10.0.2.15/24`, gateway `10.0.2.2`. The shell commands are:

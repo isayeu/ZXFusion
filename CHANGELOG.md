@@ -3,6 +3,187 @@
 This file records the major ZX Fusion development milestones. The dates mark
 the state of the project snapshot, not a promise of release stability.
 
+## 2026-12-23 — RTYPE fast-start experiment
+
+- Add `scripts/make-rtype-faststart.py`, a QMP developer tool that drives the
+  RTYPE intro and stores local `RTYPE_START.SNA`/`RTYPE_PLAY.SNA` snapshots
+  below `build/rtype-faststart`. The game's own on-screen prompt confirms
+  `INPUT: QAOP + SPACE`; use the ZX48 QAOP profile (F8×4) for arrow keys.
+- The experiment does not modify `RTYPE.TAP`. The generated snapshots are
+  local-only derivatives because RTYPE has no documented redistribution
+  license.
+
+## 2026-12-22 — Opt-in PULSE/TZX waveform loading
+
+- Re-enable the explicit `PULSE` (TAP) and `TZX` commands for custom EAR
+  loaders. They drive port `0xFE` bit 6 from the retained waveform engine,
+  while direct `.TAP` opening keeps the fast ROM block path. The commands use
+  the whole-file 256 KiB ZX48 buffer and require the normal ROM loader to be
+  started by the user.
+- Fix TAP pause handling so the final data edge is not masked; previously the
+  pulse engine forced the idle level at the same cycle and the 48K ROM lost the
+  last data byte of a block. Add `tests/zx48-pulse.c` and
+  `tests/zx48-pulse-rom.c`, the latter exercising the real 48K ROM `LD-BYTES`
+  routine through the waveform engine.
+- Add `PULSEBAS.TAP`/`PULSEBAS.TZX` with the required hidden 5-byte BASIC
+  numeric representation, plus `scripts/test-zx48-pulse-vm.py`; both explicit
+  PULSE and TZX cases load and RUN the program through the ROM.
+- Add `EARLOAD.TAP`/`EARLOAD.TZX`: an autostart BASIC loader loads a CODE block
+  through the ROM and runs a custom Z80 routine that reads port `0xFE` directly.
+  Extend the VM test to four cases, including TAP and TZX custom-ear runs.
+- Clarify that ROM `LD-BYTES` reads `DE` data bytes plus the following checksum
+  byte; any tail of a physical TAP block is outside that call and is skipped by
+  the next leader sync, so the fast adapter intentionally consumes the whole
+  block. Raw waveform access for custom EAR loaders is provided by PULSE/TZX.
+
+## 2026-12-22 — Beeper/AY PCM, TAP audit and QMP input diagnostics
+
+- Capture the port `0xFE` beeper state at exact I/O T-states and mix the
+  AC-coupled beeper with all three AY channels into one 44.1 kHz PCM stream;
+  retain the PC-speaker fallback when AC'97/PCM is unavailable. Add Q12
+  high-pass/saturating mixer helpers, correct the AY tone rate to
+  `clock/(16*period)`, and cover beeper, AY, mixed output and fallback with
+  host tests plus nine named VM audio cases.
+- Add `scripts/tap-audit.py` to audit TAP block boundaries and match ZX48
+  LD-BYTES journals to payload requests. The RTYPE audit distinguishes its
+  genuinely bad block checksum at offset 7726 from the extra trailing byte
+  after the requested DE at offset 30940; the other local TAP fixtures pass
+  strict checksum auditing.
+- Add `INPUTJOY.SNA`/`INPUTKEY.SNA` and `scripts/test-zx48-input-vm.py` for
+  deterministic QMP key-down/key-up tests of Kempston, Cursor and QAOP
+  keyboard profiles (two VM cases pass).
+- Document the RTYPE intro and input-profile findings and flag `RTYPE.TAP` as
+  a local compatibility fixture without a documented redistribution license.
+
+## 2026-12-22 — ULA raster timing, border raster and PLAYWAV path
+
+- Correct the ULA contention model to the 128 active display-fetch T-states of
+  each visible line, starting at T=14335 (48K) or T=14361 (128K); the
+  border/retrace remainder of a line is uncontended. Extend
+  `make test-zx48-timing` to cover the window and phase at both models.
+- Capture border colour per scanline in ZX48 (including a right-border sample
+  for every visible line) and paint those bands through the new
+  `ZX_SYS_GFX_BORDER_RASTER` syscall. Add `RASTER.SNA` and
+  `scripts/test-zx48-raster-vm.py`, which compares the VM border boundary with
+  an independent timing model (5/5 stable frames).
+- Resample 48 kHz to 44.1 kHz through a 63-tap Q15 anti-alias FIR filter and
+  use linear interpolation for 22.05 kHz; `make test-playwav` now checks 23 kHz
+  rejection and passband retention. Update the VM capture reference.
+- Pass `PLAYWAV PATH` from the shell and from a `.WAV` selection in ZXFM using
+  `ZX_SYS_PLAYWAV_OPEN`/`ZX_SYS_PLAYWAV_TAKE_PATH`. Verify the explicit path in
+  a VM with `scripts/test-playwav-path-vm.py`.
+- Make the PLAYWAV VM reference comparison strip capture-inserted silence
+  gaps before exact sample matching; note occasional AC'97 underruns for large
+  VDISK blocks as a follow-up.
+- Connect the AHCI controller's PCI IRQ (IRQ10 in QEMU), enable its port and
+  global interrupts, and acknowledge port status in the handler. This removes
+  the 10 ms timer-sleep fallback per sector that occasionally starved the
+  AC'97 producer and inserted silence into 48 kHz captures.
+- Account for internal T-states before stack/IO bus accesses in
+  CALL/CALL cc/RST/PUSH/PUSH IX/RET cc and at the end of DJNZ/JR. Add
+  `make test-z80-internal-wait` with uncontended and contended-stack phase
+  checks.
+- Add `RASTERT.SNA` (CALL/RST/PUSH/POP/RET/DJNZ/JR with a contended stack) and
+  the `rastert` mode of `scripts/test-zx48-raster-vm.py`; the VM test supplies
+  a minimal 48K ROM containing RET at the RST 0x38 vector.
+- Account for the internal T-states in EX (SP),HL/IX and the four internal
+  T-states between the read and write of RLD/RRD. Extend
+  `make test-z80-internal-wait` with EX (SP),HL/IX, RLD/RRD and RETI/RETN bus
+  phases.
+- Add 128K snapshots `RASTER128.SNA` and `RASTERT128.SNA` (bank 5 for the
+  contended code/stack, bank 2 for main/IM2, bank 0 at 0xC000) and the
+  `raster128`/`rastert128` modes of `scripts/test-zx48-raster-vm.py`.
+- Add per-T-state detail for the left and right border of every visible line
+  (24 samples per side), the `ZX_SYS_GFX_BORDER_RASTER_DETAIL` syscall, and
+  `SUBRAS.SNA` with the `subras` VM mode. The VM checker now verifies every
+  side-border sample against the timing model.
+- Add a full-frame border view (F4) with a 3x bitmap and 112-pixel top/bottom
+  borders. ZX48 submits per-T-state colours for every scanline through
+  `ZX_SYS_GFX_BORDER_RASTER_FULL`; `ZX_SYS_GFX_SCALE` selects the view. Add
+  `TOPBORDER.SNA` and the `topborder` VM mode, which verifies both the 4x and
+  3x views against the timing model.
+- Add Ogg Vorbis playback to PLAYWAV using the vendored fixed-point Tremor
+  decoder and libogg (pinned revisions, BSD Xiph licenses). PLAYWAV detects
+  OggS, accepts mono/stereo 22.05/44.1/48 kHz seekable streams, downmixes to
+  mono and feeds the existing AC'97 path; ZXFM now launches `.OGG` files in
+  PLAYWAV. Add a host reference decoder and `scripts/test-playwav-ogg-vm.py`.
+
+## 2026-12-21 — PCM format VM checks and AC'97 restart
+
+- Verify four synthetic 8/24-bit mono/stereo WAV combinations at 22.05/48 kHz
+  through SSH and QEMU recording, including two consecutive playbacks per file.
+  Captured samples match the repeat/drop rate-conversion reference.
+- Reset AC'97 hardware descriptor indices on stop so repeated playback does
+  not traverse stale silent descriptors; enforce the DMA buffer size in the driver.
+- Add `scripts/test-playwav-vm.py` and `ZXFUSION_VDISK_DIR` for isolated fixtures.
+- Correct the documentation: `PLAYWAV PATH` currently ignores its path argument;
+  selecting arbitrary WAV files remains an open TODO.
+
+## 2026-12-21 — Z80 I/O bus phase accounting
+
+- Account for the nominal 4T I/O bus slot in `bus_cyc` after the optional
+  contention wait for both `IN` and `OUT` operations.
+- Update repeated block-I/O phase checks for `INIR` and `OTIR`; memory-wait,
+  interrupt, and standalone I/O regressions remain green.
+
+## 2026-12-21 — Raster contention phase helper
+
+- Centralize the 48K/128K ULA contention delay formula for memory and I/O in
+  `zx48_ula_contention_delay`.
+- Add `make test-zx48-timing` coverage for scanline boundaries, visible-area
+  limits, the 6,5,4,3,2,1,0,0 pattern, and frame wrapping.
+
+## 2026-12-21 — LFN Unicode matching refinement
+
+- Extend FAT16 long-name comparison with Greek case-folding, including common
+  tonos and diaeresis forms reduced to their base letters.
+- Reject truncated UTF-8 sequences while folding lookup names.
+- Add Greek-name coverage to `make test-fat16-lfn-fold`; full Unicode tables
+  remain an explicit follow-up item in `docs/TODO.md`.
+- Extend Cyrillic folding through U+045F and cover Ukrainian upper/lower pairs
+  such as Є/є, І/і and Ї/ї in the same regression.
+- Add adjacent upper/lower pair handling for the covered Cyrillic Extended
+  ranges U+0460–U+052F, with regression cases from U+0460 and U+04F0.
+- Raise the folded LFN comparison capacity to cover the full 255-character FAT
+  name, including multi-codepoint `ß -> ss` expansion, and add long-name
+  regression coverage.
+- Fold fullwidth Latin A–Z/a–z compatibility forms to ASCII during LFN lookup,
+  with regression coverage for a fullwidth-entered filename.
+- Generalize common multi-codepoint LFN folds (`ß -> ss`, `Æ/æ -> ae`,
+  `Œ/œ -> oe`, `Ĳ/ĳ -> ij`, `Þ/þ -> th`) and add regression coverage.
+- Add common compatibility folds for long s (`ſ`), Kelvin sign (`K`) and
+  Angstrom sign (`Å`) during LFN lookup, with regression coverage.
+- Replace the partial Latin Extended-A heuristic with a complete compact
+  U+0100–U+017F ASCII-base table, including stroked and dotless letters.
+- Add canonical-decomposition ASCII folding for the covered Latin Extended-B
+  range U+0180–U+024F, with regression coverage for horn and accented forms.
+- Add canonical-decomposition ASCII folding for Latin Extended Additional
+  U+1E00–U+1EFF, covering extended diacritics and Vietnamese forms.
+- Generate the complete FAT16 LFN Unicode fold table from Python `unicodedata`:
+  every Unicode scalar value is processed with NFKD and Unicode case-folding,
+  combining marks are removed for the established accent-insensitive lookup
+  policy, and multi-codepoint compatibility folds are retained. The generated
+  table is linked into the kernel and covered by compatibility and
+  supplementary-plane regressions in `make test-fat16-lfn-fold`.
+- Raise the UEFI kernel image read limit to 2 MiB so the generated table is
+  loadable; the reserved 4 MiB kernel region remains unchanged.
+
+## 2026-12-21 — ZX48 ULA scanline phase
+
+- Reset the ULA contention fetch phase at each scanline. This fixes the 128K
+  228-T-state line, whose non-eight-aligned length previously shifted the
+  `6,5,4,3,2,1,0,0` pattern on every subsequent line.
+- Extend `make test-zx48-timing` with second-scanline checks for the 128K model.
+
+## 2026-12-21 — AY mixer block rendering
+
+- Add `zx_ay_mixer_render` for contiguous mono PCM blocks while preserving tone,
+  noise, and envelope phase across calls.
+- Extend `make test-ay-mixer` to verify block generation; a hardware/system PCM
+  sink is still required before replacing the PC-speaker fallback.
+- Add an OS-independent PCM sink callback and bounded AY stream renderer;
+  `make test-ay-stream` verifies block splitting and continuous mixer phase.
+
 ## 2026-12-21 — Upstream reference review and Z80 diagnostics
 
 - Review the supplied OS, Z80, AY, networking, and filesystem projects in
@@ -13,8 +194,30 @@ the state of the project snapshot, not a promise of release stability.
   undocumented flags and MEMPTR compatibility gaps for the next Z80 work block.
 - Implement duplicate IM 0/2 ED encodings, quiet undefined ED two-byte NOPs,
   X/Y flags for `IN r,(C)` and `LD A,I/R`, and shared NMOS block-I/O flag
-  calculation. The documented suites remain green; the strict suites still
-  report 16 failures and are not marked complete.
+  calculation. The documented suites remain green; the strict flags suite still
+  reports 12 failures and is not marked complete.
+- Add the internal Q-latch value used by NMOS SCF/CCF X/Y flags, correct C±1 inputs
+  for INI/IND, and the extra-cycle flags for repeated block instructions. The
+  strict flags suite initially exposed 2 failures in repeated `INIR/INDR -> NOP`
+  behavior; the MEMPTR suite passes completely.
+- Correct the repeat block-I/O P/V calculation so B is counted once in the
+  carry branch and cancelled in the no-carry branch. All six `z80test` suites
+  now pass. `make test-z80-reference` runs the full set.
+- Boot the rebuilt image in QEMU and launch `RTYPE.TAP` through ZX48's direct
+  TAP path: its title screen appears. The bundled `Z80DEMO.TAP` also displays
+  its graphics. Broader machine-TAP and game-control coverage remains open.
+- Add an optional Z80 memory-wait callback and the first ULA contention layer in
+  ZX48. Contended RAM now uses the visible-frame `6,5,4,3,2,1,0,0` delay
+  pattern for 48K and 128K maps. Track a separate `bus_cyc` phase between
+  successive memory accesses; exact internal T-state phasing remains tracked in
+  `docs/TODO.md`.
+- Add `test-z80-block-repeat-wait` for repeated `LDIR`, `CPIR`, `INIR` and
+  `OTIR` phases. Repeat-only 5T intervals now advance `bus_cyc`, and `IND`/
+  `INDR` include the 4T I/O-to-memory interval used by `INI`/`INIR`.
+- Fix explicit `.ELF` application lookup: the FAT16 loader now accepts both
+  `/USR/BIN/SSHD.ELF` and the suffix-omitted `/USR/BIN/SSHD` form. Add
+  `test-fat16-app-read` against the real system image; SSHD now reaches its
+  background start path in the rebuilt VM.
 
 ## 2026-12-21 — Direct TAP loader regression coverage
 
@@ -25,6 +228,54 @@ the state of the project snapshot, not a promise of release stability.
 - Fix ZX48 log authorization for case-insensitive executable names and omitted
   .ELF suffixes, as accepted by the FAT application loader.
 - Print TAP exit statistics as complete lines instead of one syscall per digit.
+
+## 2026-12-21 — Additional TAP fixtures verified in VM
+
+- Add `ZXDIAG.TAP`, `ZQLOAD48.TAP` and `ZQLOAD128.TAP` to the VDISK with
+  source and license records in `vdisk/TAP_SOURCES.TXT`.
+- Launch `ZXDIAG.TAP` through the direct file loader in QEMU. The diagnostic
+  screen reports PASS for integrity, lower 16K, upper RAM walk, inversion,
+  march and random tests, then reaches `*** Testing Completed ***`.
+- Check `ZQLOAD48.TAP` as a legacy compatibility fixture. Its BASIC wrapper
+  starts, then waits for its custom turbo tape loader; this is expected because
+  ZX Fusion intentionally does not emulate sound/pulse cassette loading.
+- Check `ZQLOAD128.TAP` in the VM. The file is present on the VDISK, but the
+  FAT16 VFS now resolves its nine-character basename through the LFN chain;
+  the BASIC wrapper starts and reaches the expected legacy turbo-loader wait.
+- Add ASCII FAT16 LFN lookup while retaining short 8.3 matching. The VM check
+  opens `ZQLOAD128.TAP` by its full name; Unicode normalization and malformed
+  LFN-chain diagnostics remain future filesystem work.
+- Validate FAT16 LFN slot order, continuity and short-name checksum before
+  accepting a long-name match; incomplete or corrupted chains are ignored.
+- Decode valid FAT16 LFN UTF-16 sequences to UTF-8, including surrogate pairs;
+  malformed surrogate sequences are rejected during lookup.
+- Clear stale LFN fragments when scanning unrelated directory entries, so a
+  malformed or interrupted LFN sequence cannot make a later short-name entry
+  resolve to the previous long name.
+- Run the VFS storage and FAT consistency regression after the LFN changes;
+  migration, nested files, repeated preparation and `fsck.fat` all pass.
+- Add `test-z80-memory-wait` to lock down memory-wait callback addresses and
+  `cyc`/`bus_cyc` accounting for a contended `LD A,(nn)` access.
+- Extend the wait regression with monotonic bus-phase tracing across opcode,
+  operand and data accesses; this is the baseline for the pending raster-level
+  timing comparison.
+- Refine `bus_cyc` to use Z80 M-cycle widths: opcode and prefix fetches are 4T,
+  data reads and writes are 3T. The wait regression now locks down phases
+  `0,4,7,10` for `LD A,(nn)` while preserving the architectural `cyc` count.
+- Account for internal bus-idle T-states in `INC/DEC (HL)`, CB memory modify
+  operations and DDCB writes, placing their write cycle at the correct phase.
+- Stop issuing a spurious write bus cycle for `BIT n,(HL)`; the instruction now
+  only performs its documented memory read.
+- Place DD/FD indexed write cycles after their internal T-states for
+  `INC/DEC (IX/IY+d)`, `LD (IX/IY+d),n` and register-to-indexed-memory loads.
+- Place block transfer and input writes after their internal cycles: `LDI/LDD`
+  now inserts 2T and `INI/IND` inserts the 4T I/O interval before RAM writes.
+- Account for NMI and IM1/IM2 acknowledge phases before stack/vector memory
+  accesses, keeping interrupt contention aligned without changing `cyc` totals.
+- Account for the two-T IM0 acknowledge extension before executing the supplied
+  interrupt opcode.
+- Correct AY channel selection to honor separate tone/noise mixer bits and
+  provide a register-6 noise-frequency fallback for noise-only channels.
 
 ## 2026-12-21 — Direct TAP loading for 128K and +2
 
@@ -436,5 +687,44 @@ the state of the project snapshot, not a promise of release stability.
   RFC 4253 key expansion. Crypto primitives are checked against known vectors.
 - Continued ZX Spectrum BASIC compatibility, including PRINT formatting and
   control codes, arrays, strings, graphics, sound, and bundled sample programs.
+- Added ROM-independent `BLOCKIO.SNA` for VM/raster verification of repeated
+  `LDIR/CPIR/INIR/OTIR`; it leaves a stable screen marker after all four
+  instructions complete. The snapshot was launched through ZXFM in a fresh VM
+  and reached the final `OTIR` stage; raster-sensitive contention comparison
+  remains tracked separately.
+- Added an OS-independent AY sample mixer core with three tone channels,
+  tone/noise gating, envelope levels, and a 17-bit noise LFSR. `make
+  test-ay-mixer` covers tone and noise generation; connecting it to a PCM sink
+  remains the next audio step.
+- Extended FAT16 LFN comparison with strict UTF-8 decoding, Latin base-letter
+  normalization, combining-mark skipping, `ß -> ss`, and Cyrillic case-folding.
+  Added `make test-fat16-lfn-fold`; full Unicode decomposition tables remain
+  a separate TODO item.
+- Added an optional Z80 I/O contention callback and connected ZX48's ULA phase
+  delay for even-port accesses. `make test-z80-io-wait` verifies wait and bus
+  phase accounting while existing block-I/O regressions remain unchanged.
 - Expanded ZXFM with two-panel navigation and file operations, and documented
   system layout, BASIC compatibility, application APIs, and networking.
+
+## 2026-12-21
+
+- Added an optional QEMU AC'97 device path and a kernel PCI probe. A fresh VM
+  detects the controller at NAM `0x6000` / NABM `0x6400` and enables I/O plus
+  bus mastering; PCM DMA playback remains a separate follow-up.
+- Added the first AC'97 PCM-out DMA ring bring-up: 32 cyclic 4 KiB buffers,
+  44.1 kHz codec setup, and stream start. VM debug output confirms the ring
+  starts with silence; user sample submission and completion IRQs remain open.
+- Added bounded `ZX_SYS_PCM_WRITE` / `zx_pcm_write` submission with mapped-range
+  validation, 2048-sample blocks, and DMA-ring backpressure. The syscall is
+  compiled into the system ABI; AY stream wiring and completion IRQ handling
+  remain open.
+- Wired `ZX48.ELF` AY register writes to the mixer and render 882 samples per
+  frame through the PCM syscall. Systems without AC'97 automatically retain
+  the PC-speaker fallback; completion IRQs and audible VM verification remain.
+- Added AC'97 completion IRQ handling on legacy IRQ11, including PIC unmasking
+  and stream-status acknowledgement. A fresh VM reports one completion IRQ
+  without an interrupt storm.
+- Verified a clean UEFI boot with fresh `OVMF_VARS` after raising the loader
+  limit for the generated kernel above 512 KiB. The kernel now reaches SSHD
+  initialization without the previous reset loop, and an OpenSSH password
+  login to port 2322 succeeds.

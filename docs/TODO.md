@@ -1,0 +1,461 @@
+План развития ZX Fusion
+
+## Сделано
+
+- [x] Реализовать корректную модель Q для SCF/CCF и аппаратных X/Y-флагов.
+- [x] Исправить MEMPTR/WZ, флаги block-I/O, дублирующиеся IM и undefined ED-NOP.
+- [x] Прогнать все шесть suites `z80test` и interrupt-регрессии.
+- [x] Прогнать host-side TAP-регрессии и прямую загрузку реальных TAP в VM.
+- [x] Добавить `ZXDIAG.TAP`, `ZQLOAD48.TAP`, `ZQLOAD128.TAP` и записать
+      источники и лицензии в `vdisk/TAP_SOURCES.TXT`.
+- [x] Добавить FAT16 LFN lookup с сохранением коротких 8.3-имён.
+- [x] Добавить `test-z80-memory-wait` для адресов callback и учёта `cyc`/`bus_cyc`.
+- [x] Разнести фазовый счётчик по M-циклам: opcode fetch — 4T, data cycle — 3T;
+      регрессия фиксирует фазы `0,4,7,10`.
+- [x] Учесть внутренние T-state в `INC/DEC (HL)`, CB-операциях над `(HL)` и
+      DDCB-записях, а также индексированных DD/FD-записях.
+- [x] Учесть bus-idle интервалы block memory/I/O: `LDI/LDD` — 2T перед записью,
+      `INI/IND` — 4T после I/O перед записью RAM.
+- [x] Учесть acknowledge-интервалы NMI и IM1/IM2: bus phase проходит 5T/7T
+      acknowledge перед стековыми и векторными memory access.
+- [x] Проверить порядок, непрерывность и checksum цепочки FAT16 LFN-слотов.
+- [x] Декодировать FAT16 LFN UTF-16 в UTF-8, включая суррогатные пары;
+      некорректные UTF-16 последовательности отклоняются.
+- [x] Проверить `/VAR/LOG/ZX48.LOG`: чтения TAP завершаются `result=OK`.
+
+- [x] Сверить фазовые интервалы одиночных block memory/I/O и interrupt
+      acknowledge на host-регрессиях; повторные `LDIR/CPIR/INIR/OTIR` требуют
+      отдельной raster-sensitive проверки в VM.
+- [x] Добавить host-регрессию повторных `LDIR/CPIR/INIR/OTIR`: внутренние 5T
+      повторения теперь продвигают `bus_cyc`, а `IND/INDR` учитывают 4T между
+      I/O и записью памяти.
+- [x] Исправить явное разрешение имён `.ELF` в FAT16 и добавить проверку
+      загрузки `SSHD.ELF` и `ZX48.ELF` из собранного системного образа.
+- [x] Добавить ROM-independent `BLOCKIO.SNA`: диагностический снимок
+      последовательно выполняет `LDIR/CPIR/INIR/OTIR` и оставляет стабильную
+      экранную отметку для проверки в ZXFM.
+- [x] Проверить `BLOCKIO.SNA` непосредственно в VM через ZXFM: снимок дошёл
+      до финальной стадии `OTIR` (экранная рамка этапа 5), без возврата в
+      оболочку или ошибки загрузки.
+- [x] Добавить независимое ядро AY sample mixer: три tone-канала, раздельные
+      tone/noise enable-биты, 17-битный LFSR и envelope level; покрыть его
+      host-регрессией `make test-ay-mixer`.
+- [x] Добавить компактное Unicode-сопоставление LFN: UTF-8 decode, базовая
+      Latin normalization, `ß -> ss`, combining marks и кириллический
+      case-folding; покрыть его `make test-fat16-lfn-fold`.
+- [x] Расширить LFN-сопоставление греческими буквами, включая tonos и
+      diaeresis, и отклонять оборванные UTF-8 последовательности; добавить
+      регрессию греческого case-folding в `make test-fat16-lfn-fold`.
+- [x] Дополнить кириллический case-folding базовым диапазоном U+0400–U+045F
+      (включая Ё, Є, І и Ї) и покрыть его регрессией LFN.
+- [x] Добавить проверенные парные регистровые соответствия расширенной
+      кириллицы U+0460–U+052F для LFN и покрыть их host-регрессией.
+- [x] Устранить искусственный лимит в 126 folded codepoints: LFN lookup
+      теперь резервирует место для полного 255-символьного имени и расширения
+      `ß -> ss`; добавить регрессию длинного имени.
+- [x] Сопоставлять fullwidth Latin A–Z/a–z с ASCII-формами в LFN и добавить
+      регрессию имени, введённого fullwidth-клавиатурой.
+- [x] Обобщить многосимвольные LFN-fold: `ß -> ss`, `Æ/æ -> ae`,
+      `Œ/œ -> oe`, `Ĳ/ĳ -> ij`, `Þ/þ -> th`; добавить регрессию.
+- [x] Добавить распространённые Unicode compatibility/case-fold формы
+      `ſ -> s`, `K -> k`, `Å -> a` и покрыть их LFN-регрессией.
+- [x] Полностью покрыть однозначные ASCII-нормализации Latin Extended-A
+      (U+0100–U+017F) компактной таблицей и добавить регрессию специальных
+      форм `Đ/đ`, `Ł/ł`, `Ŧ/ŧ`, `ı`.
+- [x] Добавить компактную таблицу однозначных canonical-decomposition форм
+      Latin Extended-B (U+0180–U+024F) и регрессию для `Ơ/Ư/Ǵ`.
+- [x] Добавить таблицу однозначных canonical-decomposition форм Latin Extended
+      Additional (U+1E00–U+1EFF) и регрессию для расширенных диакритик.
+- [x] Подключить генерируемую полную Unicode-таблицу LFN: `scripts/gen-unicode-fold.py`
+      строит для всех Unicode scalar values NFKD + Unicode case-folding с
+      многосимвольными расширениями и удалением combining marks; таблица
+      компилируется в ядро и покрыта compatibility/supplementary-plane тестами.
+- [x] Увеличить лимит UEFI-загрузчика для `KERNEL.BIN` до 2 MiB: полная
+      Unicode-таблица увеличила образ ядра выше прежнего лимита 512 KiB.
+- [x] Добавить блочный API `zx_ay_mixer_render` с сохранением фазы между
+      вызовами и покрыть генерацию PCM-блока в `make test-ay-mixer`.
+- [x] Добавить OS-independent PCM sink callback и bounded AY stream renderer;
+      покрыть разбиение потока на блоки в `make test-ay-stream`.
+- [x] Добавить optional I/O contention callback в Z80 core и подключить ULA
+      phase-delay для even-port I/O в ZX48; покрыть `make test-z80-io-wait`.
+- [x] Продвинуть `bus_cyc` на полный 4T slot для каждого `IN/OUT` после
+      optional I/O wait; обновить проверки `INIR/OTIR` и отдельную I/O
+      регрессию фаз.
+- [x] Вынести общую ULA contention-фазу в `zx48_ula_contention_delay` для
+      memory и I/O callbacks; покрыть границы видимой области, scanline и
+      переход через frame в `make test-zx48-timing`.
+- [x] Исправить сброс ULA fetch-фазы на каждой scanline: для 128K строка
+      занимает 228 T-state и не должна наследовать остаток фазы предыдущей
+      строки; добавить проверки начала второй строки.
+- [x] Проверить свежий UEFI-запуск после роста `KERNEL.BIN` выше 512 KiB:
+      чистые `OVMF_VARS` загружают ядро за один проход, ядро доходит до
+      инициализации SSHD, а вход по SSH на порт 2322 отвечает.
+- [x] Повторить объединённую регрессию после изменений загрузчика и ULA:
+      `test-z80-memory-wait`, `test-z80-block-repeat-wait`, `test-z80-io-wait`,
+      `test-zx48-timing`, `test-ay-mixer`, `test-ay-stream` и
+      `test-fat16-lfn-fold` проходят.
+- [x] Добавить PCI-пробу AC'97 и опциональное устройство `-device ac97` в
+      `scripts/run-qemu.sh`: свежая VM подтвердила `NAM=0x6000`, `NABM=0x6400`,
+      контроллер получает I/O и bus mastering enable.
+- [x] Поднять AC'97 PCM-out DMA ring из ядра: 32 циклических буфера по 4096
+      байт, codec rate 44.1 kHz и запуск stream control проверены в VM по
+      журналу `AC97 PCM-out DMA ring started (silence)`.
+- [x] Добавить bounded `ZX_SYS_PCM_WRITE`/`zx_pcm_write`: user-буфер проверяется
+      по mapped range, принимаются блоки до 1024 mono samples, а заполнение
+      DMA ring возвращает `0` при backpressure. Syscall собран вместе со всеми
+      системными приложениями и загрузка VM остаётся успешной.
+- [x] Подключить `ZX48.ELF` к AY mixer/stream: записи AY-регистров синхронизируют
+      mixer, а 882 samples на кадр отправляются через `zx_pcm_write`; при
+      отсутствии PCM backend автоматически сохраняется PC-speaker fallback.
+      Образ собран и свежая VM с AC'97 загрузилась без ошибок.
+- [x] Подключить AC'97 completion IRQ: PCI IRQ11 разблокируется через PIC,
+      stream status очищается write-one-to-clear, а свежая VM подтвердила
+      `AC97 PCM completion IRQ received` без IRQ storm.
+- [x] Добавить внешний PCM smoke-test fixture `vdisk/PCMTEST.WAV`: CC0,
+      44.1 kHz/16-bit stereo, источник и SHA-256 зафиксированы в
+      `vdisk/TAP_SOURCES.TXT`.
+- [x] Сделать ZXFM устойчивым к открытию бинарного PCM-файла: `.WAV` и `.OGG`
+      показываются как аудиофикстуры вместо ошибочного `FILE READ FAILED`.
+- [x] Добавить `PLAYWAV.ELF` и команду `PLAYWAV`: потоковое чтение WAV,
+      проверка PCM 16-bit/44.1 kHz, stereo-to-mono downmix и передача блоков
+      через `zx_pcm_write`. В свежей VM команда отработала до
+      `PLAYWAV: playback queued`, а debug-log подтвердил `AC97 PCM user samples
+      accepted`.
+- [x] Сделать AC'97 устройством QEMU по умолчанию для `scripts/run-qemu.sh` и
+      принимать необязательный путь после команды `PLAYWAV`; явный запуск
+      `PLAYWAV /MNT/VDISK/PCMTEST.WAV` больше не даёт `UNKNOWN COMMAND`.
+- [x] Исправить формат AC'97 PCM-out: mono samples из user ABI теперь
+      дублируются в 16-bit L/R frames, а размер блока ограничен 1024 samples
+      (4096-byte DMA buffer). ABI и размер кадра теперь согласованы; VM
+      подтвердила `AC97 PCM user samples accepted`.
+- [x] Добавить host-side WAV захват QEMU через
+      `ZXFUSION_AUDIO_DRIVER=wav`/`ZXFUSION_AUDIO_WAV` для сравнения реального
+      выхода с исходным PCM-файлом. Первый захват имеет формат 44.1 kHz,
+      16-bit stereo, но содержит в аудиопотоке байты BDL-дескрипторов и почти
+      одну тишину; это зафиксировало оставшийся дефект AC'97 DMA, а не доказало
+      корректное воспроизведение.
+- [x] Исправить единицы длины AC'97 BDL: контроллер принимает число 16-битных
+      PCM-слов, а не байты. Повторный захват содержит ровно 9.345 секунды
+      полезного сигнала, оба канала идентичны, в потоке больше нет BDL-байтов;
+      остаток записи — ожидаемая задержка и тишина кольцевого буфера.
+- [x] Проверить обычный PulseAudio backend после исправления BDL: на текущем
+      хосте QEMU выдаёт только предупреждения об optional volume/mute API,
+      а PCM на слух воспроизводится корректно. Эти предупреждения относятся к
+      host mixer и не меняют данные гостевого PCM-потока.
+- [x] Запускать AC'97 поток только после записи первого PCM-дескриптора:
+      кольцо больше не проигрывает стартовую тишину до полезного сигнала.
+      Повторный WAV-захват дал задержку около 0.276 секунды вместо прежних
+      11.3 секунд, а полезный сигнал сохранился на 9.345 секунды.
+- [x] Добавить `ZX_SYS_PCM_PENDING` и `ZX_SYS_PCM_STOP`: `PLAYWAV` теперь
+      ожидает опустошения AC'97 DMA после записи последнего блока, возвращает
+      управление с `PLAYWAV: playback complete` и очищает очередь. Ctrl+C и
+      ошибка чтения останавливают поток немедленно; VM-проверка вернула WAV
+      после полного drain с задержкой около 0.276 секунды и без BDL-байтов,
+      а отдельная SSH-проверка Ctrl+C вернула `playback stopped` и обрезала
+      захват примерно на 1.23 секунде.
+
+- [x] Расширить `PLAYWAV` до PCM 8/16/24-bit mono/stereo с частотами
+      22.05/44.1/48 kHz. Исправить переполнение буфера для mono 22.05 kHz
+      и ограничить каждый syscall 1024 отсчётами. Добавить проверку RIFF,
+      block alignment, byte rate, размера данных и коротких чтений.
+      `make test-playwav` проверяет 54 сочетания форматов/уровней, stereo
+      downmix, частичный приём PCM, backpressure, отмену и повреждённые WAV.
+      Новые 8/24-bit форматы проверены на host с настоящим кодом PLAYWAV
+      и отдельно в VM, результаты приведены ниже.
+- [x] Проверить PCM 8/24-bit и 22.05/48 kHz в VM: четыре сочетания
+      mono/stereo, каждое проиграно дважды. Все восемь запусков завершились
+      `playback complete`; каналы совпадают, записанные отсчёты совпадают
+      с эталоном текущего преобразования (0 различий). Синтетический тон
+      длится 0.8 секунды в каждой записи. В конце захвата QEMU может
+      отсутствовать часть завершающей тишины; полезный сигнал сохранён.
+      Воспроизводимая проверка: `python3 scripts/test-playwav-vm.py`, отчёт
+      и записи находятся в `build/pcm-vm-test/`.
+- [x] Исправить повторный старт AC'97: PCM STOP сбрасывает аппаратные
+      CIV/PIV вместе с программным индексом. Исчезла лишняя пауза около
+      0.46 секунды перед вторым файлом; начала тона в захвате — 0.1 и 1.1 с.
+      Внутренний драйвер также ограничивает блок размером DMA-буфера.
+- [x] Исправить окно и фазу ULA contention: активны только 128 T-тактов
+      display-fetch каждой из 192 видимых строк; окно начинается на 48K с
+      T=14335 и на 128K с T=14361, а остальная часть строки (border/retrace)
+      не создаёт задержек. Границы и фаза покрыты `make test-zx48-timing`.
+- [x] Добавить per-scanline border: ZX48 захватывает цвет левого/верхнего/
+      нижнего border по строкам и отдельный цвет правого border для каждой
+      видимой строки, а ядро рисует его через `ZX_SYS_GFX_BORDER_RASTER`.
+- [x] Добавить `RASTER.SNA` (IM2-обработчик, красный border, длинная цепочка
+      NOP в contended RAM, синий border) и `scripts/test-zx48-raster-vm.py`.
+      VM-кадры стабильно совпадают с независимой timing-моделью (5/5).
+- [x] Добавить 63-tap FIR anti-alias фильтр для снижения 48 kHz -> 44.1 kHz,
+      линейную интерполяцию для остальных частот и обновить host/VM-эталоны.
+      `make test-playwav` проверяет подавление 23 kHz и сохранение passband.
+- [x] Передавать путь `PLAYWAV PATH` приложению из shell и ZXFM через
+      `ZX_SYS_PLAYWAV_OPEN`/`ZX_SYS_PLAYWAV_TAKE_PATH`; ZXFM открывает `.WAV`
+      в PLAYWAV. `scripts/test-playwav-path-vm.py` подтвердил путь в VM.
+- [x] Подключить PCI IRQ AHCI (в QEMU — IRQ10) и включить port/global
+      interrupts с acknowledge в обработчике. Убран 10-мс `hlt`-таймаут на
+      сектор; три подряд VM-прогона `scripts/test-playwav-vm.py` дали
+      непрерывные 48 kHz записи без underrun-пауз.
+- [x] Учесть внутренние T-states для `CALL/CALL cc/RST/PUSH/PUSH IX/RET cc/
+      DJNZ/JR` перед стековыми и последующими bus-доступами; добавить
+      `make test-z80-internal-wait` с проверкой фаз contended-стека.
+- [x] Добавить `RASTERT.SNA` с `CALL/RST/PUSH/POP/RET/DJNZ/JR`, стеком в
+      contended RAM и минимальным ROM (`RET` по вектору 0x38). Режим
+      `scripts/test-zx48-raster-vm.py rastert` проверяет границу 5/5.
+- [x] Учесть внутренние T-states в `EX (SP),HL/IX` (1T после второго чтения и
+      2T после второй записи) и `RLD/RRD` (4T между чтением и записью);
+      `RETI/RETN` проверены и не требуют дополнительных циклов. Расширена
+      host-регрессия `make test-z80-internal-wait`.
+- [x] Добавить 128K-снимки `RASTER128.SNA` и `RASTERT128.SNA`: bank 5 для
+      contended-кода/стека, bank 2 для main/IM2, bank 0 в `0xC000`. Режимы
+      `scripts/test-zx48-raster-vm.py raster128` и `rastert128` проверяют
+      границу 5/5.
+- [x] Добавить sub-scanline детализацию левого/правого border: 24 T-выборки
+      на сторону для каждой видимой строки, syscall
+      `ZX_SYS_GFX_BORDER_RASTER_DETAIL` и диагностику `SUBRAS.SNA` (синий
+      переход в середине right-border строки 173). Режим `subras` проверяет
+      все 24 выборки сторон и проходит 5/5.
+- [x] Добавить full-frame border view (F4): bitmap 3x и 112 px верхнего/
+      нижнего border, полный per-T захват всех строк через
+      `ZX_SYS_GFX_BORDER_RASTER_FULL`, syscall `ZX_SYS_GFX_SCALE` и
+      диагностику `TOPBORDER.SNA`. Режим `topborder` проверяет large-screen
+      и full-frame по 5/5, включая переход в середине top-border строки 32.
+- [x] Реализовать воспроизведение OGG Vorbis: вендорены Tremor (commit
+      `820fb3237ea8`) и libogg (commit `06a5e0262cdc`) с BSD-лицензиями;
+      добавлены фиксированный декодер без libm, freestanding shim'ы
+      памяти/сортировки, поддержка `.OGG` в `PLAYWAV` и ZXFM. VM-проверка
+      `scripts/test-playwav-ogg-vm.py` сравнивает 44.1 kHz mono и 48 kHz
+      stereo с эталоном и подтверждает запуск OGG из ZXFM.
+- [x] Реализовать единый beeper + AY PCM-микс: захват bit 4 порта `0xFE` на
+      точном bus-цикле, 882 выборки на 50 Hz кадр, AC-связь 1-битного DAC и
+      суммирование с трёхканальным AY (tone/noise/envelope) в 44.1 kHz PCM для
+      AC'97. Исправлен tone-rate AY mixer: теперь `clock/(16*period)` вместо
+      прежнего вывода на октаву ниже; добавлен `src/user/beeper_mixer.c`. Без AC'97 сохранён
+      одноголосный PC-speaker fallback. Host-проверки: `make test-beeper-mixer`,
+      `make test-zx48-audio`, `make test-ay-mixer`; VM-проверка
+      `scripts/test-zx48-audio-vm.py` покрывает AUDIOBEP.SNA,
+      AY48/128/+2, MIX48/128/+2 и fallback beep/AY (9 кейсов). Диагностики
+      генерирует `scripts/make-zx48-audio-demo.py`.
+- [x] Добавить аудит TAP и разобрать CHECKSUM в `RTYPE.TAP`: создан
+      `scripts/tap-audit.py` с сопоставлением журнала LD-BYTES с блоками;
+      подтверждено, что блок 7726 имеет неверную XOR-сумму, а блок 30940
+      содержит лишний байт после запрошенных 9030 данных (surplus=1).
+      Остальные TAP-фикстуры (SNAKE10, SPACE10, ZZZNAKE, Z80DEMO,
+      ZQLOAD48/128, ZXDIAG) проходят `--strict`.
+      Добавлены `INPUTJOY.SNA`/`INPUTKEY.SNA` и детерминированный QMP-тест
+      `scripts/test-zx48-input-vm.py` для Kempston и профилей Cursor/QAOP
+      (2 кейса; генератор `scripts/make-zx48-input-demo.py`). В
+      `docs/RTYPE_VM_CHECK.md` описаны причины CHECKSUM, длинное вступление и
+      влияние профиля Cursor на прежние наблюдения ввода; `RTYPE.TAP` помечен
+      как локальный материал без документированной лицензии.
+- [x] Добавить waveform-загрузку для custom EAR: снова доступны явные команды
+      `PULSE` (TAP) и `TZX`; direct TAP остаётся быстрым блочным путём.
+      Исправлена пауза TAP: она больше не маскирует последний data-фронт, иначе
+      ROM терял последний байт блока. Добавлены `tests/zx48-pulse.c`,
+      `tests/zx48-pulse-rom.c` (реальный 48K ROM `LD-BYTES` через pulse-engine),
+      VM-тест `scripts/test-zx48-pulse-vm.py` (PULSE/TZX; PULSEBAS-кейсы) и фикстуры
+      `PULSEBAS.TAP/TZX` с корректным 5-байтовым представлением числа.
+      Уточнено, что ROM `LD-BYTES` читает `DE` байт данных и следующий checksum;
+      остаток физического TAP-блока остаётся за вызовом и пропускается
+      leader-синком, поэтому переносить его в следующий вызов не нужно. Для
+      сырого waveform теперь есть PULSE/TZX, поэтому отдельный пункт о
+      «потоковом TAP-адаптере» удалён.
+- [x] Добавить TAP/TZX с собственным EAR-загрузчиком: сгенерированы
+      `EARLOAD.TAP/TZX`. BASIC-программа с autostart загружает CODE-блок через
+      ROM и запускает Z80-код, который читает порт FE напрямую; после восьми
+      EAR-фронтов он меняет border с синего на зелёный. VM-тест
+      `scripts/test-zx48-pulse-vm.py` расширен кейсами `earload-pulse`/
+      `earload-tzx` (всего 4 кейса). Waveform по-прежнему стартует на ROM
+      LD-BYTES или по F9 — это отмечено в документации; загрузчик в фикстуре
+      достигается через обычную ROM-цепочку LOAD.
+- [x] Локальный RTYPE fast-start: добавлен
+      `scripts/make-rtype-faststart.py`, который через QMP проходит вступление
+      игры и сохраняет `build/rtype-faststart/RTYPE_START.SNA` (старт первого
+      уровня с кораблём и счётом 0) и `RTYPE_PLAY.SNA` (через 8 секунд после
+      загрузки стартового снимка). Игра сама показывает
+      `INPUT: QAOP + SPACE`; для ZX48 этому соответствует профиль QAOP (F8×4).
+      `RTYPE.TAP` не изменялся, снимки локальные и не входят в публикуемый
+      лицензионно чистый корпус. Полный проход и звук остаются открытыми.
+
+Состояние на 2026-12-23: все шесть suites `z80test` проходят полностью; TAP, VFS,
+FAT16 и interrupt-регрессии проходят. `BLOCKIO.SNA` проверен в VM, а
+`RASTER.SNA`, `RASTERT.SNA`, `RASTER128.SNA`, `RASTERT128.SNA`, `SUBRAS.SNA`
+и `TOPBORDER.SNA` подтвердили border и рассчитанную независимой моделью
+границу red/blue; все шесть режимов `scripts/test-zx48-raster-vm.py`
+стабильно получают 5/5 кадров, а
+`make test-z80-internal-wait` проверяет фазы внутренних T-states. AY mixer
+исправлен и проходит `make test-ay-mixer`/`make test-ay-stream`; ZX48 сводит
+T-state beeper и AY в PCM (`make test-beeper-mixer`, `make test-zx48-audio`), а
+`scripts/test-zx48-audio-vm.py` проверяет AC'97 и fallback. `PLAYWAV` проверен
+в VM с AC'97
+(`scripts/test-playwav-vm.py`), явный путь — `scripts/test-playwav-path-vm.py`,
+а OGG Vorbis — `scripts/test-playwav-ogg-vm.py` (44.1 kHz mono, 48 kHz stereo,
+запуск из ZXFM).
+`scripts/tap-audit.py` разбирает TAP-блоки и журнал, а
+`scripts/test-zx48-input-vm.py` проверяет QMP-ввод (Kempston, Cursor/QAOP,
+2 кейса).
+`make test-zx48-pulse test-zx48-pulse-rom` и
+`scripts/test-zx48-pulse-vm.py` проверяют явную waveform-загрузку PULSE/TZX
+(4 VM-кейса, включая собственный EAR-загрузчик); direct TAP остаётся быстрым
+блочным путём.
+LFN Unicode-регрессия проходит (`make test-fat16-lfn-fold`) на генерируемой
+таблице для всех Unicode scalar values: NFKD, Unicode case-folding,
+многосимвольные fold, combining marks, fullwidth/compatibility формы и
+supplementary-plane символы. Генератор и результат подключены к сборке ядра.
+Формула границ frame/scanline, 128-T окно contention и сброс фазы на всех 192
+строках зафиксированы в `make test-zx48-timing`.
+
+Строгие проверки флагов и MEMPTR закрыты. Диагностические снимки `BLOCKIO.SNA`,
+`RASTER.SNA`, `RASTERT.SNA`, `RASTER128.SNA`, `RASTERT128.SNA`, `SUBRAS.SNA`
+и `TOPBORDER.SNA` проверены в VM; `scripts/test-zx48-raster-vm.py` (все шесть
+режимов),
+`scripts/test-playwav-vm.py`, `scripts/test-playwav-path-vm.py`,
+`scripts/test-playwav-ogg-vm.py`, `scripts/test-zx48-audio-vm.py`,
+`scripts/test-zx48-input-vm.py` и `scripts/test-zx48-pulse-vm.py`
+воспроизводимо проверяют новые возможности; `make test-beeper-mixer`,
+`make test-zx48-audio`, `make test-zx48-pulse` и `make test-zx48-pulse-rom`
+проверяют PCM-микс и waveform-загрузку на хосте.
+
+## Следующие шаги
+
+ZX Fusion развивается одновременно как современная ОС общего назначения и как
+платформа совместимости ZX Spectrum; это две равноправные цели. Совместимость
+со Spectrum — пользовательская нагрузка на эту ОС, а не её единственное
+назначение. Ниже — следующий этап, собранный по `README.md`,
+`docs/ARCHITECTURE.md`, `docs/NETWORKING.md`, `docs/FILESYSTEM.md`,
+`docs/SDK.md`, `docs/ZX48_RUNTIME.md`, `docs/ZXFM.md`,
+`docs/BASIC_COMPATIBILITY.md`, `docs/FULL_VERIFICATION_RU.md` и
+`docs/UPSTREAM_RESEARCH.md`. Пункты сгруппированы по обоим направлениям;
+порядок внутри групп отражает приоритет. Пункт 6 (синхронизация документации)
+стоит выполнить параллельно или до начала работ,
+чтобы планирование не опиралось на устаревшие утверждения.
+
+### 1. Совместимость Spectrum: машинный код, ULA и периферия
+
+- [ ] **Корпус машинного кода и игр.** Собрать лицензионно чистый набор
+      TAP/SNA/Z80-программ с эталонными экранными/аудио кадрами и
+      автоматизированным полным проходом; добавить ROM/peripheral conformance
+      checks для 48K/128K/+2. `RTYPE.TAP` не имеет документированной лицензии
+      и не может входить в публикуемый корпус без подтверждения прав.
+      QMP-ввод, TAP-аудит, причины CHECKSUM и влияние профиля Cursor на
+      вступление разобраны (см. «Сделано»). Для локального RTYPE остаются
+      полный проход и звук; fast-start SNA и рабочий набор QAOP+Space уже
+      проверены (см. «Сделано»).
+- [ ] **Остаточная точность ULA.** Закрыть оставшиеся instruction-internal
+      bus-idle случаи, точный per-slot memory contention и floating bus для
+      sub-frame raster-эффектов; добавить VM-тесты этих фаз и явно зафиксировать
+      в протоколе, что pending INT delay не входит в SNA/Z80
+      (`docs/ZX48_RUNTIME.md`, `docs/ARCHITECTURE.md`).
+- [ ] **Модели и расширения.** Реализовать поддержку отклонённых сейчас
+      режимов: +2A/+3, Interface 1/MGT/Multiface, Fuller Audio Box, 16K
+      hardware modifier, SamRom и paged TR-DOS ROM; для каждого добавить
+      понятную диагностику и тесты (`docs/ZX48_RUNTIME.md`).
+- [ ] **Полнота снимков.** SNA не хранит tape position, AY-регистры и
+      interrupt-delay, не различает 128K/+2, а Z80 не хранит tape position и
+      audio phase. Сохранять/восстанавливать недостающее через расширение или
+      sidecar либо явно закрепить потери и использовать формат, сохраняющий AY;
+      добавить roundtrip-тесты (`docs/ZX48_RUNTIME.md`).
+
+### 2. Совместимость Spectrum: BASIC
+
+- [ ] **Бинарные строки, символы и импорт TAP.** Сделать строки
+      бинарно-безопасными (NUL), импортировать массивы и CODE-блоки из TAP,
+      закрыть полный Spectrum character set, ROM/font redirection через
+      системные переменные и полноценную запись системных переменных
+      (`docs/BASIC_COMPATIBILITY.md`).
+- [ ] **Числовая модель Spectrum.** Перейти от Q16.16 к 5-байтовому
+      формату/точности Spectrum и точному math-округлению; уменьшить
+      расхождения `LN/EXP` и дробных степеней (`docs/BASIC_COMPATIBILITY.md`).
+- [ ] **BASIC: длительности BEEP/PAUSE.** Сейчас BEEP квантуется по 10 ms PIT,
+      а PAUSE не совпадает по циклам со Spectrum; добавить более точный
+      таймер/проверку длительностей в host/VM (`docs/BASIC_COMPATIBILITY.md`).
+- [ ] **Недостающие команды, каналы и принтер.** Реализовать `OUT`, числовой
+      `USR`, `LOAD/SAVE CODE`, `CAT`, `OPEN#/CLOSE#`, `FORMAT`, `MOVE`,
+      `COPY`; добавить динамические каналы и отдельный принтер (сейчас
+      `LPRINT`/`PRINT #` делят консоль) (`docs/BASIC_COMPATIBILITY.md`).
+- [ ] **Клавиатура и управление.** Точный Spectrum matrix/rollover/scan timing
+      для `INKEY$`/`IN` (общий декодер ZX48/BASIC) и оставшиеся edge cases
+      `GOSUB`/`RETURN` (`docs/BASIC_COMPATIBILITY.md`, `docs/ZX48_RUNTIME.md`).
+
+### 3. Современная ОС: процессный ABI, приложения и файлы
+
+- [ ] **Process/SDK ABI v2.** Добавить argv/env, wait/join/kill/priority,
+      больше четырёх process slots и минимальный общий heap/allocator;
+      обновить shell/ZXFM/SSH для передачи аргументов и зафиксировать ABI v2
+      (`docs/SDK.md`, `docs/NETWORKING.md`).
+- [ ] **IPC.** Добавить базовые механизмы межпроцессного взаимодействия:
+      pipes/очереди сообщений и/или shared memory, а также наследование
+      handles между процессами; сейчас взаимодействие ограничено файлами и
+      сетевыми сокетами, а handles не наследуются при `zx_spawn`
+      (`docs/SDK.md`, `docs/NETWORKING.md`).
+- [ ] **ZXFM, shell и SFTP: большие файлы и перезапись.** Снять лимит 32 KiB
+      для copy/move и SFTP-записи, ограничение `cat` в 1400 байт и 256 KiB для
+      whole-file операций, переведя их на `zx_file_*` handles; добавить
+      overwrite confirmation для ZXFM и расширить VFS/VM-тесты (`README.md`,
+      `docs/ZXFM.md`, `docs/SDK.md`, `docs/NETWORKING.md`).
+- [ ] **ZXFM: большие каталоги и UI.** Снять лимит 512 записей, добавить
+      рекурсивное удаление, сохранение отметок между сессиями, action menu и
+      агрегатный размер каталога; обновить stage list в `docs/ZXFM.md`.
+- [ ] **LFN и длинные пути.** Реализовать создание/переименование/копирование
+      длинных имён, а не только lookup; увеличить лимит пути с 64 байт;
+      обновить VFS, shell, ZXFM и SSH (`docs/FILESYSTEM.md`).
+- [ ] **Медиа/PLAYWAV.** Расширить OGG за пределы seekable single-stream
+      mono/stereo 22.05/44.1/48 kHz (streaming/chained, не-seekable,
+      дополнительные rates/channels) и WAV за пределы PCM 8/16/24-bit
+      (float/32-bit/extensible) (`docs/ZXFM.md`, `docs/SDK.md`).
+
+### 4. Современная ОС: сеть и SSH
+
+- [ ] **Надёжный TCP.** Добавить production retransmission и congestion
+      control, сохранив bounded API и backpressure (`docs/NETWORKING.md`).
+- [ ] **DHCP и маршрутизация.** DHCP client, routing table и настраиваемая
+      адресация вместо жёсткой QEMU user-mode сети (`docs/NETWORKING.md`).
+- [ ] **E1000 и другие NIC.** Перевести RX/TX на прерывания и добавить
+      дополнительные модели NIC; сейчас драйвер синхронно опрашивает кольца
+      (`docs/NETWORKING.md`).
+- [ ] **SSH-функции.** Agent forwarding, `scp -O` и дополнительные семейства
+      алгоритмов/ключей; аргументы `exec`/shell появятся после Process ABI v2
+      (`docs/NETWORKING.md`).
+- [ ] **Удалённая графика для PTY/SSH.** Сейчас ZX bitmap и ZXFM graphics
+      calls fail for PTY-attached apps (`docs/NETWORKING.md`,
+      `docs/FULL_VERIFICATION_RU.md`, G-02). Добавить удалённый
+      framebuffer/терминальный протокол (VNC-подобный или ANSI-графику) для
+      ZX bitmap и ZXFM.
+
+### 5. Современная ОС: архитектура, безопасность и хранилище
+
+- [ ] **SMP и потоки.** Per-CPU scheduler/interrupt state, kernel spinlocks,
+      ACPI MADT/local APIC, запуск secondary CPUs, process-shared address spaces
+      и thread lifecycle API (`docs/ARCHITECTURE.md`).
+- [ ] **AVX/XSAVE.** Расширить контекст прерываний/процессов с FXSAVE64 до
+      XSAVE/AVX или явно запретить AVX в ABI (`docs/ARCHITECTURE.md`).
+- [ ] **Пользователи и права.** Multi-user accounts, ownership/permissions,
+      per-user HOME и ограничение SSH/SFTP; сейчас единственный аккаунт `zx` —
+      администратор, а FAT16 не хранит права
+      (`docs/NETWORKING.md`, `docs/FILESYSTEM.md`).
+- [ ] **Усиление безопасности.** Расширить текущую модель защиты (ring 3,
+      приватные адресные пространства, NX, read-only kernel) до современного
+      уровня: SMEP/SMAP, W^X, ASLR/KASLR/guard pages, capability/least-privilege
+      политика syscall и аудит; добавить тесты и явно задокументировать
+      ограничения, если функция CPU недоступна.
+- [ ] **ACPI, питание и модель устройств.** Разобрать ACPI-таблицы, добавить
+      управление питанием (выключение/перезагрузка/suspend/resume), таймеры
+      HPET/APIC timer и общую модель устройств/драйверов; сейчас есть
+      UEFI/PCI-обнаружение и встроенные AHCI/AC'97/E1000, но ACPI/PM/HPET не
+      реализованы. MADT/local APIC остаётся частью пункта SMP.
+- [ ] **Новый файловый движок.** FAT32/ext4/Btrfs, generic block cache, async
+      disk I/O, journaling, sparse files, symbolic links, mount namespaces и
+      SMP-safe VFS; сейчас FAT16, синхронный I/O и один CPU
+      (`docs/ARCHITECTURE.md`, `docs/FILESYSTEM.md`).
+
+### 6. Документация и проверка
+
+- [ ] **Синхронизировать документацию.** Обновить оставшиеся расхождения:
+      stage list в `docs/ZXFM.md`. Аудио- и waveform-разделы `README.md`,
+      `docs/ZX48_RUNTIME.md`, `docs/FULL_VERIFICATION_RU.md` и
+      `docs/UPSTREAM_RESEARCH.md`, а также лицензии Tremor/libogg в `README.md`
+      уже синхронизированы.
+- [ ] **Полный прогон FULL_VERIFICATION_RU.** Провести и записать
+      H/K/F/M/B/G/Z/N-пункты и блок хранения на текущем образе; добавить в
+      протокол ID для F4 full-frame border, OGG и WAV path (H-07/H-08,
+      Z-08/Z-09/Z-10 для аудио/ввода/waveform уже добавлены); отметить ожидаемые
+      ограничения (TZX control-flow/direct-recording, keyboard rollover и т. д.)
+      и по возможности автоматизировать повторяемые проверки.

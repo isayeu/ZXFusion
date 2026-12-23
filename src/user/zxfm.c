@@ -43,6 +43,9 @@ static int is_tap_file(const zx_dir_entry *entry);
 static int is_snapshot_file(const zx_dir_entry *entry);
 static int is_screen_file(const zx_dir_entry *entry);
 static int is_rom_file(const zx_dir_entry *entry);
+static int is_audio_file(const zx_dir_entry *entry);
+static int is_wav_file(const zx_dir_entry *entry);
+static int is_ogg_file(const zx_dir_entry *entry);
 static int is_key(int key, char upper, char lower);
 static void copy_text(char *target, const char *source, unsigned int capacity);
 
@@ -191,7 +194,8 @@ static void draw_entry(char line[MC_LINE_WIDTH + 1], unsigned int offset,
         (is_basic_file(entry) ? "BASIC" :
          is_snapshot_file(entry) ? "SNAP" :
          is_screen_file(entry) ? "SCREEN" :
-         is_rom_file(entry) ? "ROM" : "FILE");
+         is_rom_file(entry) ? "ROM" :
+         is_audio_file(entry) ? "AUDIO" : "FILE");
     if (!entry->is_directory) {
         unsigned int name_length = text_length(entry->name);
         if (name_length >= 4 && entry->name[name_length - 1] == 'F' &&
@@ -395,7 +399,8 @@ static void show_item_information(const mc_panel *panel) {
                        is_basic_file(entry) ? "BASIC PROGRAM" :
                        is_snapshot_file(entry) ? "SPECTRUM SNAPSHOT" :
                        is_screen_file(entry) ? "SPECTRUM SCREEN" :
-                       is_rom_file(entry) ? "SPECTRUM ROM" : "FILE";
+                       is_rom_file(entry) ? "SPECTRUM ROM" :
+                       is_audio_file(entry) ? "PCM AUDIO FILE" : "FILE";
     if (!entry->is_directory) {
         unsigned int length = text_length(entry->name);
         if (length >= 4 && entry->name[length - 4] == '.' &&
@@ -466,16 +471,20 @@ static void show_file(const mc_panel *panel) {
         return;
     }
     if (is_tap_file(entry) || is_snapshot_file(entry) ||
-        is_screen_file(entry) || is_rom_file(entry)) {
+        is_screen_file(entry) || is_rom_file(entry) || is_audio_file(entry)) {
         const char *description = is_screen_file(entry) ?
             "BINARY ZX SPECTRUM 6912-BYTE SCREEN" :
             is_snapshot_file(entry) ? "BINARY ZX SPECTRUM SNA/Z80 SNAPSHOT" :
             is_rom_file(entry) ? "BINARY ZX SPECTRUM 48K/128K ROM" :
+            is_audio_file(entry) ? "PCM AUDIO FILE (WAV/OGG)" :
             "BINARY ZX SPECTRUM CASSETTE IMAGE";
         const char *action = is_screen_file(entry) ?
             "ENTER IN FILE LIST DISPLAYS THIS SCREEN IN ZX48" :
             is_snapshot_file(entry) ? "ENTER IN FILE LIST RUNS THIS SNAPSHOT IN ZX48" :
             is_rom_file(entry) ? "ENTER IN FILE LIST BOOTS THIS ROM IN ZX48" :
+            is_audio_file(entry) ? (is_wav_file(entry) ?
+                "ENTER IN FILE LIST PLAYS THIS WAV IN PLAYWAV" :
+                "ENTER IN FILE LIST PLAYS THIS OGG IN PLAYWAV") :
             "ENTER: ZX48 ROM LOADER; F4: NATIVE BASIC";
         static const char prompt[] = "PRESS ANY KEY TO RETURN";
         char line[MC_LINE_WIDTH + 1];
@@ -620,6 +629,29 @@ static int is_rom_file(const zx_dir_entry *entry) {
            entry->name[length - 1] == 'M';
 }
 
+static int is_audio_file(const zx_dir_entry *entry) {
+    unsigned int length = text_length(entry->name);
+    if (length < 4 || entry->name[length - 4] != '.') return 0;
+    return (entry->name[length - 3] == 'W' && entry->name[length - 2] == 'A' &&
+            entry->name[length - 1] == 'V') ||
+           (entry->name[length - 3] == 'O' && entry->name[length - 2] == 'G' &&
+            entry->name[length - 1] == 'G');
+}
+
+static int is_wav_file(const zx_dir_entry *entry) {
+    unsigned int length = text_length(entry->name);
+    return length >= 4 && entry->name[length - 4] == '.' &&
+           entry->name[length - 3] == 'W' && entry->name[length - 2] == 'A' &&
+           entry->name[length - 1] == 'V';
+}
+
+static int is_ogg_file(const zx_dir_entry *entry) {
+    unsigned int length = text_length(entry->name);
+    return length >= 4 && entry->name[length - 4] == '.' &&
+           entry->name[length - 3] == 'O' && entry->name[length - 2] == 'G' &&
+           entry->name[length - 1] == 'G';
+}
+
 static int is_loadable_basic_file(const zx_dir_entry *entry) {
     return is_basic_file(entry) || is_tap_file(entry);
 }
@@ -676,6 +708,27 @@ static void open_spectrum_file(const mc_panel *panel) {
     }
     if (zx_spectrum_open(path) < 0) {
         set_status("CANNOT OPEN SPECTRUM FILE");
+        return;
+    }
+    zx_exit();
+}
+
+static void open_playwav(const mc_panel *panel) {
+    char path[64];
+    if (panel->selected < 0 || panel->selected >= panel->count ||
+        panel->entries[panel->selected].is_directory ||
+        (!is_wav_file(&panel->entries[panel->selected]) &&
+         !is_ogg_file(&panel->entries[panel->selected])) ||
+        !selected_path(path, panel)) {
+        set_status("SELECT A WAV OR OGG FILE");
+        return;
+    }
+    if (save_session_state() < 0) {
+        set_status("CANNOT SAVE FILE MANAGER STATE");
+        return;
+    }
+    if (zx_playwav_open(path) < 0) {
+        set_status("CANNOT OPEN AUDIO FILE");
         return;
     }
     zx_exit();
@@ -894,6 +947,11 @@ void zx_main(void) {
                       is_screen_file(&panel->entries[panel->selected]) ||
                       is_rom_file(&panel->entries[panel->selected])))
                 open_spectrum_file(panel);
+            else if (panel->selected >= 0 && panel->selected < panel->count &&
+                     !panel->entries[panel->selected].is_directory &&
+                     is_audio_file(&panel->entries[panel->selected])) {
+                open_playwav(panel);
+            }
             else activate_selection(panel);
         } else if (key == ZX_KEY_F3) {
             show_file(panel);

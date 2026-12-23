@@ -11,6 +11,12 @@ struct z80 {
   /* ZX Fusion passes the full Z80 address bus to Spectrum I/O devices. */
   uint8_t (*port_in)(z80*, uint16_t);
   void (*port_out)(z80*, uint16_t, uint8_t);
+  /* Optional ULA memory contention hook. It returns extra T-states for a
+   * memory bus access at the current cycle phase. */
+  unsigned int (*memory_wait)(z80*, uint16_t, bool);
+  /* Optional I/O contention hook. The core accounts only extra wait states;
+   * the instruction's nominal I/O T-states remain in its timing table. */
+  unsigned int (*io_wait)(z80*, uint16_t, bool);
   /* Optional live INT input, sampled at the completed instruction's cycle
    * count. Return true while asserted; provide the bus byte in int_data.
    * Unlike int_pending, this input is never latched for a later EI. */
@@ -18,6 +24,12 @@ struct z80 {
   void* userdata;
 
   unsigned long cyc; // cycle count (t-states)
+  /* Approximate phase of the memory bus while the current instruction is
+   * being evaluated. It lets platform callbacks distinguish successive bus
+   * accesses before the instruction's base timing is committed to cyc. */
+  unsigned long bus_cyc;
+  /* Width of the current memory transaction: 4T opcode fetch or 3T data. */
+  unsigned int bus_cycle_width;
 
   uint16_t pc, sp, ix, iy; // special purpose registers
   uint16_t mem_ptr; // "wz" register
@@ -34,6 +46,9 @@ struct z80 {
   bool iff1 : 1, iff2 : 1;
   bool halted : 1;
   bool int_pending : 1, nmi_pending : 1;
+  /* Internal NMOS Z80 Q-latch: previous F after a flag-writing instruction. */
+  uint8_t q_latch;
+  bool q_modified : 1;
 };
 
 void z80_init(z80* const z);

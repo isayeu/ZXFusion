@@ -7,6 +7,9 @@
 #include "zx48_z80.h"
 #include "zx48_timing.h"
 #include "zx48_log.h"
+#include "ay_mixer.h"
+#include "beeper_mixer.h"
+#include "pcm_sink.h"
 #include <stdint.h>
 
 /* A Spectrum machine is a user process. No Z80 address points into the
@@ -14,7 +17,8 @@
  * bytes; its PC is stored on the emulated stack. */
 enum { ZX48_RAM_START = 0x4000, ZX48_SNA_SIZE = 49179,
        ZX48_SNA128_SIZE = 131103, ZX48_SNA128_DUP_SIZE = 147487,
-       ZX48_FILE_MAX = ZX_SYS_READ_MAX };
+       ZX48_FILE_MAX = ZX_SYS_READ_MAX, ZX48_AUDIO_SAMPLES = 882,
+       ZX48_AUDIO_BLOCK = 256, ZX48_BEEPER_AMPLITUDE = 8192 };
 
 typedef struct {
     z80 cpu;
@@ -47,6 +51,11 @@ typedef struct {
     unsigned int tone_frequency;
     unsigned char beeper_edge_seen;
     unsigned char beeper_level;
+    unsigned char beeper_levels[ZX48_AUDIO_SAMPLES];
+    unsigned int beeper_sample_count;
+    unsigned long beeper_sample_start;
+    unsigned long beeper_sample_next;
+    unsigned long beeper_sample_span;
     unsigned char rom_present;
     unsigned char mode128;
     unsigned char mode_plus2;
@@ -60,9 +69,18 @@ typedef struct {
     unsigned char f9_held;
     unsigned char f5_held;
     unsigned char f6_held;
+    unsigned char f4_held;
+    unsigned char full_frame;
     unsigned char snapshot_notice_frames;
     char snapshot_notice[32];
     unsigned char border;
+    zx_border_full_frame border_frame;
+    unsigned long border_frame_start;
+    unsigned long border_sample_cycle;
+    zx_beeper_mixer beeper_mixer;
+    zx_ay_mixer ay_mixer;
+    zx_pcm_sink ay_sink;
+    int ay_pcm_state;
 } zx48_machine;
 
 static zx48_machine machine;
@@ -70,6 +88,37 @@ static const unsigned char ay_register_masks[16] = {
     0xff, 0x0f, 0xff, 0x0f, 0xff, 0x0f, 0x1f, 0xff,
     0x1f, 0x1f, 0x1f, 0xff, 0xff, 0x0f, 0xff, 0xff
 };
+
+static int ay_pcm_submit(void *context, const int16_t *samples, uint32_t count) {
+    (void)context;
+    return zx_pcm_write(samples, count) == (int)count ? 0 : -1;
+}
+
+static void ay_pcm_setup(zx48_machine *m) {
+    if (!m->ay_present)
+        for (unsigned int reg = 0; reg < 16; ++reg) m->ay_registers[reg] = 0;
+    zx_ay_mixer_init(&m->ay_mixer, m->mode128 ? 1773450u : 1750000u, 44100u);
+    for (unsigned int reg = 0; reg < 16; ++reg)
+        zx_ay_mixer_write(&m->ay_mixer, (unsigned char)reg,
+                          m->ay_registers[reg]);
+    zx_pcm_sink_init(&m->ay_sink, 44100u, ay_pcm_submit, m);
+    m->ay_pcm_state = 0;
+}
+
+static void audio_reset(zx48_machine *m) {
+    m->beeper_last_edge = 0;
+    m->beeper_period_sum = 0;
+    m->beeper_period_count = 0;
+    m->beeper_frequency = 0;
+    m->tone_frequency = 0;
+    m->beeper_edge_seen = 0;
+    m->beeper_level = 0;
+    m->beeper_sample_count = 0;
+    m->beeper_sample_start = 0;
+    m->beeper_sample_next = 0;
+    m->beeper_sample_span = 0;
+    zx_beeper_mixer_init(&m->beeper_mixer, ZX48_BEEPER_AMPLITUDE, 0);
+}
 
 static void say(const char *text) {
     zx_size_t length = 0;
@@ -133,8 +182,9 @@ static void memory_write(void *context, uint16_t address, unsigned char value) {
  * pairs occupy the first four T-states of each eight-T-state group. */
 static unsigned char floating_bus(const zx48_machine *m, unsigned long cycles) {
     unsigned long frame = m->mode128 ? ZX128_FRAME_TSTATES : ZX48_FRAME_TSTATES;
-    unsigned long first_fetch = m->mode128 ? 14364ul : 14338ul;
-    unsigned long line_length = m->mode128 ? 228ul : 224ul;
+    unsigned long first_fetch = m->mode128 ? ZX128_DISPLAY_FETCH_START :
+                                              ZX48_DISPLAY_FETCH_START;
+    unsigned long line_length = m->mode128 ? ZX128_LINE_TSTATES : ZX48_LINE_TSTATES;
     unsigned long position = cycles % frame;
     if (position < first_fetch) return 0xffu;
     position -= first_fetch;
@@ -154,6 +204,123 @@ static unsigned char floating_bus(const zx48_machine *m, unsigned long cycles) {
         m->ram128[(m->paging & 8u) ? 7 : 5] :
         m->memory + ZX48_RAM_START;
     return screen[offset];
+}
+
+/* Border samples for the current frame. ZX48 records the border colour for
+ * every T-state of every scanline; the host uses the left/right windows of
+ * visible lines and can render top/bottom border detail per T-state. */
+static unsigned int border_line_count(const zx48_machine *m) {
+    return m->mode128 ? 311u : 312u;
+}
+
+static void border_fill(zx48_machine *m, unsigned long frame_start,
+                        unsigned long cursor) {
+    unsigned int total = border_line_count(m);
+    unsigned int line_len = m->mode128 ? ZX128_LINE_TSTATES : ZX48_LINE_TSTATES;
+    for (unsigned int i = 0; i < total; ++i)
+        m->border_frame.lines[i] = m->border;
+    for (unsigned int i = 0; i < 192u; ++i)
+        m->border_frame.right[i] = m->border;
+    for (unsigned int n = 0; n < total; ++n)
+        for (unsigned int t = 0; t < line_len; ++t)
+            m->border_frame.scan[n * ZX_BORDER_SCAN_STRIDE + t] = m->border;
+    m->border_frame_start = frame_start;
+    m->border_sample_cycle = cursor;
+}
+
+static void border_sample_until(zx48_machine *m, unsigned long target) {
+    unsigned long frame_len = m->mode128 ? ZX128_FRAME_TSTATES : ZX48_FRAME_TSTATES;
+    unsigned long line_len = m->mode128 ? ZX128_LINE_TSTATES : ZX48_LINE_TSTATES;
+    unsigned long frame_start = m->border_frame_start;
+    unsigned long frame_end = frame_start + frame_len;
+    if (target > frame_end) target = frame_end;
+    if (target <= m->border_sample_cycle) return;
+    unsigned long rel_cursor = m->border_sample_cycle - frame_start;
+    unsigned long rel_target = target - frame_start;
+    unsigned int total = border_line_count(m);
+    unsigned int first_display = m->mode128 ? ZX128_DISPLAY_LINE : ZX48_DISPLAY_LINE;
+    unsigned long line_index = rel_cursor / line_len + 1u;
+    unsigned long last_line = rel_target / line_len;
+    if (last_line >= total) last_line = total - 1u;
+    while (line_index <= last_line) {
+        m->border_frame.lines[line_index] = m->border;
+        ++line_index;
+    }
+    unsigned long base_right = (unsigned long)first_display * line_len + 128ul;
+    if (rel_target >= base_right) {
+        unsigned long d_start = 0;
+        if (rel_cursor >= base_right)
+            d_start = (rel_cursor - base_right) / line_len + 1u;
+        unsigned long d_end = (rel_target - base_right) / line_len;
+        if (d_end >= 192u) d_end = 191u;
+        while (d_start <= d_end && d_start < 192u) {
+            m->border_frame.right[d_start] = m->border;
+            ++d_start;
+        }
+    }
+    unsigned long scan_first = rel_cursor / line_len;
+    unsigned long scan_last = rel_target / line_len;
+    if (scan_last >= total) scan_last = total - 1u;
+    for (unsigned long n = scan_first; n <= scan_last; ++n) {
+        unsigned long start = n * line_len;
+        unsigned long end = start + line_len;
+        unsigned long lo = rel_cursor + 1u;
+        if (lo < start) lo = start;
+        unsigned long hi = rel_target;
+        if (hi >= end) hi = end - 1u;
+        for (unsigned long r = lo; r <= hi; ++r)
+            m->border_frame.scan[n * ZX_BORDER_SCAN_STRIDE + (r - start)] =
+                m->border;
+    }
+    m->border_sample_cycle = target;
+}
+
+/* The audio frame follows the emulated CPU timeline: 882 samples per 50 Hz
+ * frame, with each sample taken at its T-state position.  Bit 4 writes fill
+ * the old level up to their exact bus cycle and the new level afterwards. */
+static void beeper_audio_begin(zx48_machine *m, unsigned long frame_start,
+                               unsigned long frame_tstates) {
+    m->beeper_sample_start = frame_start;
+    m->beeper_sample_span = frame_tstates;
+    m->beeper_sample_count = 0;
+    m->beeper_sample_next = frame_start;
+}
+
+static void beeper_sample_until(zx48_machine *m, unsigned long target) {
+    if (!m->beeper_sample_span || m->ay_pcm_state < 0) return;
+    unsigned long frame_end = m->beeper_sample_start + m->beeper_sample_span;
+    if (target > frame_end) target = frame_end;
+    while (m->beeper_sample_count < ZX48_AUDIO_SAMPLES &&
+           m->beeper_sample_next <= target) {
+        m->beeper_levels[m->beeper_sample_count++] = m->beeper_level & 1u;
+        m->beeper_sample_next = m->beeper_sample_start +
+            (unsigned long)m->beeper_sample_count * m->beeper_sample_span /
+            ZX48_AUDIO_SAMPLES;
+    }
+}
+
+/* ULA contention for the standard Spectrum memory map. The ULA steals the
+ * contended RAM bus during the 192 visible lines; each eight-T-state group
+ * uses the NMOS delay pattern 6,5,4,3,2,1,0,0. The callback is optional in
+ * the generic Z80 core, so host reference tests retain an uncontended model. */
+static unsigned int memory_contention(z80 *cpu, uint16_t address, bool write) {
+    (void)write;
+    zx48_machine *m = (zx48_machine *)cpu->userdata;
+    unsigned int contended = address >= 0x4000u && address < 0x8000u;
+    if (m->mode128 && address >= 0xc000u)
+        contended = (m->paging & 7u) & 1u;
+    if (!contended) return 0;
+    return zx48_ula_contention_delay(cpu->bus_cyc, m->mode128);
+}
+
+/* Even-port I/O shares the ULA bus during the visible display interval. The
+ * Z80 core keeps the nominal I/O time in its opcode table; this callback adds
+ * only the phase-dependent stolen T-states before the device operation. */
+static unsigned int io_contention(z80 *cpu, uint16_t port, bool write) {
+    (void)write;
+    zx48_machine *m = (zx48_machine *)cpu->userdata;
+    if (port & 1u) return 0;
+    return zx48_ula_contention_delay(cpu->bus_cyc, m->mode128);
 }
 
 static unsigned char port_read(z80 *cpu, uint16_t port) {
@@ -180,6 +347,8 @@ static void port_write(z80 *cpu, uint16_t port, unsigned char value) {
     else if (m->ay_present && (port & 0xc002u) == 0x8000u) {
         unsigned int reg = m->ay_selected & 15u;
         m->ay_registers[reg] = value & ay_register_masks[reg];
+        zx_ay_mixer_write(&m->ay_mixer, (unsigned char)reg,
+                          m->ay_registers[reg]);
         if (reg == 13) m->ay_envelope_start_cyc = cpu->cyc;
     }
     if (m->mode128 && (port & 0x8002u) == 0 && !(m->paging & 0x20u))
@@ -187,21 +356,22 @@ static void port_write(z80 *cpu, uint16_t port, unsigned char value) {
     if ((port & 1u) != 0) return;
     unsigned char level = (value >> 4) & 1u;
     if (level != m->beeper_level) {
+        beeper_sample_until(m, cpu->bus_cyc);
         if (m->beeper_edge_seen) {
-            unsigned long period = cpu->cyc - m->beeper_last_edge;
+            unsigned long period = cpu->bus_cyc - m->beeper_last_edge;
             if (period >= 88 && period <= 87500) {
                 m->beeper_period_sum += period;
                 ++m->beeper_period_count;
             }
         }
-        m->beeper_last_edge = cpu->cyc;
+        m->beeper_last_edge = cpu->bus_cyc;
         m->beeper_edge_seen = 1;
         m->beeper_level = level;
     }
     unsigned char border = value & 7u;
     if (border != m->border) {
+        border_sample_until(m, cpu->bus_cyc);
         m->border = border;
-        zx_gfx_border(border);
     }
 }
 
@@ -226,18 +396,32 @@ static unsigned int ay_tone_frequency(const zx48_machine *m) {
     if (!m->ay_present) return 0;
     unsigned int best_level = 0;
     unsigned int best_frequency = 0;
+    unsigned int noise_period = m->ay_registers[6] & 0x1fu;
+    if (!noise_period) noise_period = 1;
+    unsigned int noise_frequency = (m->mode128 ? 1773450u : 1750000u) /
+                                   (16u * noise_period);
+    unsigned int mixer = m->ay_registers[7];
     unsigned int envelope_level = ay_envelope_level(m);
     for (unsigned int channel = 0; channel < 3; ++channel) {
-        if (m->ay_registers[7] & (1u << channel)) continue;
+        unsigned int tone_enabled = (mixer & (1u << channel)) == 0;
+        unsigned int noise_enabled = (mixer & (1u << (channel + 3u))) == 0;
+        if (!tone_enabled && !noise_enabled) continue;
         unsigned int amplitude = m->ay_registers[8 + channel];
         unsigned int level = (amplitude & 0x10u) ? envelope_level :
                              (amplitude & 15u);
         if (!level || level <= best_level) continue;
-        unsigned int period = m->ay_registers[2 * channel] |
-                              ((unsigned int)m->ay_registers[2 * channel + 1] << 8);
-        if (!period) period = 1;
-        unsigned int clock = m->mode128 ? 1773450u : 1750000u;
-        unsigned int frequency = clock / (16u * period);
+        unsigned int frequency = 0;
+        if (tone_enabled) {
+            unsigned int period = m->ay_registers[2 * channel] |
+                                  ((unsigned int)m->ay_registers[2 * channel + 1] << 8);
+            if (!period) period = 1;
+            unsigned int clock = m->mode128 ? 1773450u : 1750000u;
+            frequency = clock / (16u * period);
+        } else if (noise_enabled) {
+            /* The PC speaker backend cannot mix a true LFSR noise stream;
+             * use the AY noise clock as the closest audible fallback. */
+            frequency = noise_frequency;
+        }
         if (frequency < 20u || frequency > 20000u) continue;
         best_level = level;
         best_frequency = frequency;
@@ -245,21 +429,61 @@ static unsigned int ay_tone_frequency(const zx48_machine *m) {
     return best_frequency;
 }
 
-static void update_beeper(zx48_machine *m) {
+static int render_audio_frame(zx48_machine *m) {
+    int16_t ay[ZX48_AUDIO_BLOCK];
+    int16_t pcm[ZX48_AUDIO_BLOCK];
+    while (m->beeper_sample_count < ZX48_AUDIO_SAMPLES)
+        m->beeper_levels[m->beeper_sample_count++] = m->beeper_level & 1u;
+    unsigned int offset = 0;
+    while (offset < ZX48_AUDIO_SAMPLES) {
+        unsigned int block = ZX48_AUDIO_SAMPLES - offset;
+        if (block > ZX48_AUDIO_BLOCK) block = ZX48_AUDIO_BLOCK;
+        for (unsigned int i = 0; i < block; ++i)
+            pcm[i] = zx_beeper_mixer_sample(&m->beeper_mixer,
+                                            m->beeper_levels[offset + i]);
+        if (m->ay_present) {
+            zx_ay_mixer_render(&m->ay_mixer, ay, block);
+            for (unsigned int i = 0; i < block; ++i)
+                pcm[i] = zx_pcm_add_saturating(pcm[i], ay[i]);
+        }
+        if (zx_pcm_sink_submit(&m->ay_sink, pcm, block) != 0) return -1;
+        offset += block;
+    }
+    return 0;
+}
+
+static void update_audio(zx48_machine *m) {
     unsigned int frequency = 0;
+    unsigned long frame_tstates = m->mode128 ? ZX128_FRAME_TSTATES :
+                                  ZX48_FRAME_TSTATES;
     if (m->beeper_period_count && m->beeper_period_sum) {
         unsigned long half_period = m->beeper_period_sum /
                                     m->beeper_period_count;
-        if (half_period) frequency = (unsigned int)(3500000ul /
-                                                     (2ul * half_period));
+        if (half_period) frequency = (unsigned int)(
+            (m->mode128 ? 3546900ul : 3500000ul) / (2ul * half_period));
         if (frequency < 20 || frequency > 20000) frequency = 0;
     } else if (m->beeper_frequency && m->beeper_edge_seen &&
-               m->cpu.cyc - m->beeper_last_edge < 2ul * ZX48_FRAME_TSTATES) {
+               m->cpu.cyc - m->beeper_last_edge < 2ul * frame_tstates) {
         frequency = m->beeper_frequency;
     }
     m->beeper_frequency = frequency;
+    if (m->paused) {
+        if (m->tone_frequency && zx_tone(0) == 0) m->tone_frequency = 0;
+        m->beeper_period_sum = 0;
+        m->beeper_period_count = 0;
+        return;
+    }
+    if (m->ay_pcm_state >= 0) {
+        if (render_audio_frame(m) == 0) {
+            m->ay_pcm_state = 1;
+            if (m->tone_frequency && zx_tone(0) == 0) m->tone_frequency = 0;
+            m->beeper_period_sum = 0;
+            m->beeper_period_count = 0;
+            return;
+        }
+        m->ay_pcm_state = -1;
+    }
     if (!frequency) frequency = ay_tone_frequency(m);
-    if (m->paused) frequency = 0;
     if (frequency != m->tone_frequency && zx_tone(frequency) == 0)
         m->tone_frequency = frequency;
     m->beeper_period_sum = 0;
@@ -414,6 +638,8 @@ static void init_cpu(zx48_machine *m) {
     m->cpu.write_byte = memory_write;
     m->cpu.port_in = port_read;
     m->cpu.port_out = port_write;
+    m->cpu.memory_wait = memory_contention;
+    m->cpu.io_wait = io_contention;
     m->cpu.int_line = interrupt_line;
 }
 
@@ -753,6 +979,18 @@ static int poll_controls(zx48_machine *m) {
     unsigned char f10 = (keys[0x44u / 8u] >> (0x44u % 8u)) & 1u;
     if (f10 && !m->f10_held && m->paused) m->step_frame = 1;
     m->f10_held = f10;
+    unsigned char f4 = (keys[0x3eu / 8u] >> (0x3eu % 8u)) & 1u;
+    if (f4 && !m->f4_held) {
+        unsigned int next = m->full_frame ? 0u : 3u;
+        if (zx_gfx_scale(next) < 0) {
+            snapshot_notice(m, "DISPLAY SCALE FAILED");
+        } else {
+            m->full_frame ^= 1u;
+            snapshot_notice(m, m->full_frame ?
+                "DISPLAY: FULL FRAME 3X" : "DISPLAY: LARGE 4X");
+        }
+    }
+    m->f4_held = f4;
     unsigned char f8 = (keys[0x42u / 8u] >> (0x42u % 8u)) & 1u;
     if (f8 && !m->f8_held) {
         static const char *const labels[ZX_INPUT_MODE_COUNT] = {
@@ -797,6 +1035,18 @@ static int poll_controls(zx48_machine *m) {
 static void present_screen(zx48_machine *m) {
     const unsigned char *screen = m->mode128 ?
         m->ram128[(m->paging & 8u) ? 7 : 5] : &m->memory[ZX48_RAM_START];
+    unsigned int first_line = m->mode128 ? ZX128_DISPLAY_LINE : ZX48_DISPLAY_LINE;
+    unsigned int total_lines = border_line_count(m);
+    unsigned int line_len = m->mode128 ? ZX128_LINE_TSTATES : ZX48_LINE_TSTATES;
+    m->border_frame.first_line = first_line;
+    m->border_frame.total_lines = total_lines;
+    m->border_frame.line_len = line_len;
+    if (zx_gfx_border_raster_full(&m->border_frame) < 0) {
+        if (zx_gfx_border_raster(m->border_frame.lines, m->border_frame.right,
+                                 first_line,
+                                 total_lines) < 0)
+            zx_gfx_border(m->border);
+    }
     zx_gfx_load_screen(screen);
     if (m->snapshot_notice_frames) {
         unsigned int length = 0;
@@ -836,12 +1086,15 @@ static void run_machine(void) {
     char path[64];
     int length = zx_spectrum_take_path(path, sizeof(path));
     say("ZX48: SPECTRUM RUNTIME (SNA, Z80, SCR, ROM)\n");
+    machine.full_frame = 0;
+    machine.f4_held = 0;
     if (length < 0) {
         say("CANNOT RECEIVE SPECTRUM FILE PATH\n");
         return;
     }
     if (length == 0) {
-        say("ENTER: DEMO; ROM/ROM128/ROMPLUS2; TAPE/TAPE128/TAPEPLUS2\n");
+        say("ENTER: DEMO; ROM/ROM128/ROMPLUS2; TAPE/TAPE128/TAPEPLUS2;\n");
+        say("PULSE/TZX (WAVEFORM LOADING)\n");
         say("FILE PATH OR COMMAND> ");
         length = zx_readline(path, sizeof(path));
         if (length < 0) return;
@@ -857,10 +1110,6 @@ static void run_machine(void) {
     /* Explicit TAP files belong to the Spectrum ROM loader. The empty-path
      * built-in CODE demo retains its direct entry-point launch. */
     int direct_tape = length > 0 && has_extension(path, "TAP");
-    if (command_is(path, "PULSE") || command_is(path, "TZX")) {
-        say("CASSETTE PLAYBACK DISABLED; OPEN A TAP FILE OR SNAPSHOT\n");
-        return;
-    }
     int tzx_mode = command_is(path, "TZX");
     int pulse_mode = command_is(path, "PULSE") || tzx_mode;
     int tape128 = command_is(path, "TAPE128");
@@ -945,7 +1194,7 @@ static void run_machine(void) {
                 }
             }
             if (pulse_mode)
-                say("TAPE PULSE MODE; USE ROM LOAD OR F9 TO RESTART\n");
+                say("TAPE PULSE/TZX MODE; USE ROM LOAD OR F9 TO RESTART\n");
             else if (!direct_tape) {
                 say("TAP DIRECT FILE LOADING; F9 REWINDS FILE\n");
                 say(machine.mode128 ? "SELECT TAPE LOADER IN THE ROM MENU OR USE LOAD\n" :
@@ -1023,6 +1272,8 @@ static void run_machine(void) {
         machine.ram128[(machine.paging & 8u) ? 7 : 5] :
         &machine.memory[ZX48_RAM_START];
     if (zx_gfx_load_screen(screen) < 0) return;
+    audio_reset(&machine);
+    ay_pcm_setup(&machine);
     if (machine.tape_size && !machine.pulse_mode) zx48_log_start(path);
 
     /* A restored snapshot is already at an instruction boundary. Sample an
@@ -1036,6 +1287,8 @@ static void run_machine(void) {
     unsigned long deadline = zx_ticks() +
                              (first_frame_left <= frame_tstates / 2u ? 1u : 2u);
     unsigned long next_input = machine.cpu.cyc;
+    border_fill(&machine, frame_end - frame_tstates, machine.cpu.cyc);
+    beeper_audio_begin(&machine, frame_end - frame_tstates, frame_tstates);
     for (;;) {
         if (machine.paused) {
             while (machine.paused && !machine.step_frame) {
@@ -1050,6 +1303,7 @@ static void run_machine(void) {
             next_input = machine.cpu.cyc + frame_tstates / 4u;
         }
         while (machine.cpu.cyc < frame_end) {
+            border_sample_until(&machine, machine.cpu.cyc);
             autoload_tape(&machine);
             if (machine.tape_autoload && machine.cpu.cyc > 10ul * 3500000ul)
                 machine.tape_failed = 3;
@@ -1078,10 +1332,14 @@ static void run_machine(void) {
                 if (poll_controls(&machine)) goto stop;
             }
         }
+        border_sample_until(&machine, frame_end);
+        beeper_sample_until(&machine, frame_end);
         present_screen(&machine);
-        update_beeper(&machine);
+        update_audio(&machine);
         /* INT is sampled by the CPU throughout its active window. Keep host
          * frame deadlines fixed so instruction overshoot cannot accumulate. */
+        border_fill(&machine, frame_end, frame_end);
+        beeper_audio_begin(&machine, frame_end, frame_tstates);
         frame_end += frame_tstates;
         unsigned long now = zx_ticks();
         if (now < deadline) zx_sleep(deadline - now);

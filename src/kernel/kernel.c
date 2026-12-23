@@ -3,6 +3,7 @@
 #include "memory.h"
 #include "elf64.h"
 #include "ahci.h"
+#include "ac97.h"
 #include "vfs.h"
 #include "net.h"
 #include "../abi/syscall.h"
@@ -41,6 +42,8 @@ static char pending_basic_path[64];
 static char basic_startup_path[64];
 static char pending_spectrum_path[64];
 static char spectrum_startup_path[64];
+static char pending_playwav_path[64];
+static char playwav_startup_path[64];
 static unsigned char file_manager_state[2048];
 static unsigned int file_manager_state_size;
 static int file_manager_state_valid;
@@ -72,6 +75,19 @@ static zx_u64 zx_gfx_flash_phase = ~0ULL;
 static unsigned int zx_ink = 7, zx_paper, zx_text_x, zx_text_y;
 static unsigned int zx_text_bright, zx_text_inverse;
 static unsigned int zx_border;
+static unsigned char zx_border_lines[312];
+static unsigned char zx_border_right[192];
+static unsigned char zx_border_left_detail[192 * ZX_BORDER_DETAIL_SAMPLES];
+static unsigned char zx_border_right_detail[192 * ZX_BORDER_DETAIL_SAMPLES];
+static unsigned char zx_border_scan[ZX_BORDER_FULL_LINES * ZX_BORDER_SCAN_STRIDE];
+static unsigned char zx_border_wrap[ZX_BORDER_DETAIL_SAMPLES];
+static unsigned int zx_border_first_line;
+static unsigned int zx_border_total_lines;
+static unsigned int zx_border_line_len;
+static int zx_border_raster_active;
+static int zx_border_detail_active;
+static int zx_border_full_active;
+static unsigned int zx_gfx_scale_override;
 static unsigned int zx_cursor_x, zx_cursor_y, zx_cursor_color = 15;
 static int zx_cursor_visible;
 static zx_u64 zx_cursor_blink_phase = ~0ULL;
@@ -1172,15 +1188,25 @@ static unsigned int zx_bitmap_offset(unsigned int x, unsigned int y) {
     return ((y & 0xc0u) << 5) | ((y & 7u) << 8) | ((y & 0x38u) << 2) | (x >> 3);
 }
 
+static void zx_screen_geometry(unsigned int *scale, unsigned int *left,
+                               unsigned int *top) {
+    unsigned int s = zx_gfx_scale_override;
+    if (s == 0) {
+        unsigned int scale_x = console_width / 256u;
+        unsigned int scale_y = console_height / 192u;
+        s = scale_x < scale_y ? scale_x : scale_y;
+    }
+    if (s == 0) s = 1;
+    *scale = s;
+    *left = (console_width - 256u * s) / 2u;
+    *top = (console_height - 192u * s) / 2u;
+}
+
 static void zx_render_cell(unsigned int cell_x, unsigned int cell_y) {
     if (!console_ready || console_width < 256 || console_height < 192 ||
         cell_x >= 32 || cell_y >= 24) return;
-    unsigned int scale_x = console_width / 256;
-    unsigned int scale_y = console_height / 192;
-    unsigned int scale = scale_x < scale_y ? scale_x : scale_y;
-    if (scale == 0) scale = 1;
-    unsigned int left = (console_width - 256 * scale) / 2;
-    unsigned int top = (console_height - 192 * scale) / 2;
+    unsigned int scale, left, top;
+    zx_screen_geometry(&scale, &left, &top);
     unsigned char attribute = zx_attributes[cell_y * 32 + cell_x];
     unsigned int bright = (attribute & 0x40u) ? 8u : 0u;
     unsigned int ink = (attribute & 7u) | bright;
@@ -1245,6 +1271,142 @@ static void zx_render_border(void) {
     if (!console_ready || !zx_gfx_active) return;
     fill_rect(console_pixels, console_stride, 0, 0, console_width, console_height,
               zx_palette[zx_border]);
+    for (unsigned int y = 0; y < 24; ++y)
+        for (unsigned int x = 0; x < 32; ++x) zx_render_cell(x, y);
+}
+
+static void zx_fill_border_samples(unsigned int x0, unsigned int width,
+                                   unsigned int y, unsigned int height,
+                                   const unsigned char *colors,
+                                   unsigned int count) {
+    if (width == 0 || count == 0 || height == 0) return;
+    unsigned int start = 0;
+    while (start < count) {
+        unsigned int color = colors[start] & 15u;
+        unsigned int end = start + 1u;
+        while (end < count && (colors[end] & 15u) == color) ++end;
+        unsigned int px0 = x0 + (start * width) / count;
+        unsigned int px1 = x0 + (end * width) / count;
+        if (px1 > px0)
+            fill_rect(console_pixels, console_stride, px0, y, px1 - px0, height,
+                      zx_palette[color]);
+        start = end;
+    }
+}
+
+static void zx_render_scan_row(unsigned int line, unsigned int y,
+                               unsigned int left, unsigned int scale,
+                               unsigned int line_len) {
+    unsigned int screen_width = 256u * scale;
+    unsigned int right_x = left + screen_width;
+    unsigned int right_width = console_width > right_x ?
+                               console_width - right_x : 0;
+    const unsigned char *center =
+        &zx_border_scan[line * ZX_BORDER_SCAN_STRIDE];
+    const unsigned char *right = center + 128u;
+    const unsigned char *left_samples = line == 0 ? zx_border_wrap :
+        &zx_border_scan[(line - 1u) * ZX_BORDER_SCAN_STRIDE +
+                        (line_len - ZX_BORDER_DETAIL_SAMPLES)];
+    zx_fill_border_samples(0, left, y, 1, left_samples,
+                           ZX_BORDER_DETAIL_SAMPLES);
+    zx_fill_border_samples(left, screen_width, y, 1, center, 128u);
+    zx_fill_border_samples(right_x, right_width, y, 1, right,
+                           ZX_BORDER_DETAIL_SAMPLES);
+}
+
+static void zx_render_raster_border(void) {
+    if (!console_ready || !zx_gfx_active || !zx_border_raster_active) return;
+    if (console_width < 256 || console_height < 192) return;
+    unsigned int scale, left, top;
+    zx_screen_geometry(&scale, &left, &top);
+    unsigned int total = zx_border_total_lines;
+    unsigned int first = zx_border_first_line;
+    unsigned int line_len = zx_border_line_len;
+    if (total == 0 || total > sizeof(zx_border_lines) ||
+        first + 192 > total) return;
+    if (zx_border_full_active &&
+        (line_len != 224u && line_len != 228u)) return;
+    for (unsigned int y = 0; y < top; ++y) {
+        unsigned int line = (y * first) / top;
+        if (line >= total) line = total - 1;
+        if (zx_border_full_active) {
+            zx_render_scan_row(line, y, left, scale, line_len);
+        } else {
+            fill_rect(console_pixels, console_stride, 0, y, console_width, 1,
+                      zx_palette[zx_border_lines[line] & 15u]);
+        }
+    }
+    unsigned int screen_bottom = top + 192 * scale;
+    if (screen_bottom > console_height) screen_bottom = console_height;
+    for (unsigned int d = 0; d < 192; ++d) {
+        unsigned int y0 = top + d * scale;
+        if (y0 >= console_height) break;
+        unsigned int height = scale;
+        if (y0 + height > screen_bottom) height = screen_bottom - y0;
+        unsigned int line = first + d;
+        unsigned int left_color = zx_border_lines[line] & 15u;
+        unsigned int right_color = zx_border_right[d] & 15u;
+        if (left > 0) {
+            if (zx_border_full_active) {
+                const unsigned char *samples =
+                    &zx_border_scan[(line - 1u) * ZX_BORDER_SCAN_STRIDE +
+                                    (line_len - ZX_BORDER_DETAIL_SAMPLES)];
+                zx_fill_border_samples(0, left, y0, height, samples,
+                                       ZX_BORDER_DETAIL_SAMPLES);
+            } else if (zx_border_detail_active) {
+                for (unsigned int t = 0; t < ZX_BORDER_DETAIL_SAMPLES; ++t) {
+                    unsigned int x0 = (t * left) / ZX_BORDER_DETAIL_SAMPLES;
+                    unsigned int x1 = ((t + 1u) * left) / ZX_BORDER_DETAIL_SAMPLES;
+                    if (x1 > x0)
+                        fill_rect(console_pixels, console_stride, x0, y0, x1 - x0,
+                                  height, zx_palette[
+                                      zx_border_left_detail[d * ZX_BORDER_DETAIL_SAMPLES + t] & 15u]);
+                }
+            } else {
+                fill_rect(console_pixels, console_stride, 0, y0, left, height,
+                          zx_palette[left_color]);
+            }
+        }
+        unsigned int right_x = left + 256 * scale;
+        if (right_x < console_width) {
+            unsigned int right_width = console_width - right_x;
+            if (zx_border_full_active) {
+                const unsigned char *samples =
+                    &zx_border_scan[line * ZX_BORDER_SCAN_STRIDE + 128u];
+                zx_fill_border_samples(right_x, right_width, y0, height,
+                                       samples, ZX_BORDER_DETAIL_SAMPLES);
+            } else if (zx_border_detail_active) {
+                for (unsigned int t = 0; t < ZX_BORDER_DETAIL_SAMPLES; ++t) {
+                    unsigned int x0 = (t * right_width) / ZX_BORDER_DETAIL_SAMPLES;
+                    unsigned int x1 = ((t + 1u) * right_width) / ZX_BORDER_DETAIL_SAMPLES;
+                    if (x1 > x0)
+                        fill_rect(console_pixels, console_stride, right_x + x0, y0,
+                                  x1 - x0, height, zx_palette[
+                                      zx_border_right_detail[d * ZX_BORDER_DETAIL_SAMPLES + t] & 15u]);
+                }
+            } else {
+                fill_rect(console_pixels, console_stride, right_x, y0,
+                          right_width, height, zx_palette[right_color]);
+            }
+        }
+    }
+    unsigned int bottom_lines = total - first - 192;
+    unsigned int bottom_pixels = console_height > screen_bottom ?
+                                 console_height - screen_bottom : 0;
+    for (unsigned int y = screen_bottom; y < console_height; ++y) {
+        unsigned int line = first + 192;
+        if (bottom_lines > 0 && bottom_pixels > 0) {
+            line += ((y - screen_bottom) * bottom_lines) / bottom_pixels;
+            if (line >= total) line = total - 1;
+        }
+        if (line >= total) line = total - 1;
+        if (zx_border_full_active) {
+            zx_render_scan_row(line, y, left, scale, line_len);
+        } else {
+            fill_rect(console_pixels, console_stride, 0, y, console_width, 1,
+                      zx_palette[zx_border_lines[line] & 15u]);
+        }
+    }
     for (unsigned int y = 0; y < 24; ++y)
         for (unsigned int x = 0; x < 32; ++x) zx_render_cell(x, y);
 }
@@ -1497,7 +1659,11 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
             number == ZX_SYS_SPECTRUM_IN || number == ZX_SYS_GAME_CONTROLS ||
             number == ZX_SYS_KEYBOARD_STATE || number == ZX_SYS_KEYBOARD_POLL ||
             number == ZX_SYS_GFX_COLORS ||
-            number == ZX_SYS_GFX_BORDER || number == ZX_SYS_GFX_CURSOR ||
+            number == ZX_SYS_GFX_BORDER || number == ZX_SYS_GFX_BORDER_RASTER ||
+            number == ZX_SYS_GFX_BORDER_RASTER_DETAIL ||
+            number == ZX_SYS_GFX_BORDER_RASTER_FULL ||
+            number == ZX_SYS_GFX_SCALE ||
+            number == ZX_SYS_GFX_CURSOR ||
             number == ZX_SYS_GFX_SCROLL || number == ZX_SYS_CONSOLE_SCROLL ||
             number == ZX_SYS_CONSOLE_ROWS || number == ZX_SYS_CONSOLE_DRAW_AT)
             return (zx_u64)-1;
@@ -2024,6 +2190,19 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         speaker_tone_owner = argument1 ? pid : 0;
         return 0;
     }
+    if (number == ZX_SYS_PCM_WRITE) {
+        if (argument1 == 0 || argument2 == 0 ||
+            argument2 > ZX_SYS_PCM_MAX_SAMPLES ||
+            !process_user_range_mapped(argument1, argument2 * 2u))
+            return (zx_u64)-1;
+        return (zx_u64)ac97_pcm_write((const void *)argument1,
+                                      (unsigned int)argument2);
+    }
+    if (number == ZX_SYS_PCM_PENDING) return (zx_u64)ac97_pcm_pending();
+    if (number == ZX_SYS_PCM_STOP) {
+        ac97_pcm_stop();
+        return 0;
+    }
     if (number == ZX_SYS_PUT_CHAR) {
         int ch = (int)argument1;
         if (current_process >= 0 && current_process < ZX_PROCESS_LIMIT &&
@@ -2176,6 +2355,10 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
     if (number == ZX_SYS_GFX_MODE) {
         if (!console_ready || console_width < 256 || console_height < 192 || argument1 > 1)
             return (zx_u64)-1;
+        zx_border_raster_active = 0;
+        zx_border_detail_active = 0;
+        zx_border_full_active = 0;
+        zx_gfx_scale_override = 0;
         zx_gfx_active = argument1 != 0;
         zx_gfx_flash_phase = ~0ULL;
         if (zx_gfx_active) {
@@ -2332,8 +2515,135 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
     }
     if (number == ZX_SYS_GFX_BORDER) {
         if (argument1 > 7) return (zx_u64)-1;
+        zx_border_raster_active = 0;
+        zx_border_detail_active = 0;
+        zx_border_full_active = 0;
         zx_border = (unsigned int)argument1;
         zx_render_border();
+        return 0;
+    }
+    if (number == ZX_SYS_GFX_BORDER_RASTER) {
+        if (!console_ready || !zx_gfx_active || argument1 == 0 || argument2 == 0)
+            return (zx_u64)-1;
+        unsigned int first = (unsigned int)argument3;
+        unsigned int total = (unsigned int)argument4;
+        if (total == 0 || total > sizeof(zx_border_lines) ||
+            first > total || total - first < 192 ||
+            !process_user_range_mapped(argument1, total) ||
+            !process_user_range_mapped(argument2, 192))
+            return (zx_u64)-1;
+        const unsigned char *lines = (const unsigned char *)argument1;
+        const unsigned char *right = (const unsigned char *)argument2;
+        for (unsigned int i = 0; i < total; ++i)
+            if (lines[i] > 15u) return (zx_u64)-1;
+        for (unsigned int i = 0; i < 192; ++i)
+            if (right[i] > 15u) return (zx_u64)-1;
+        for (unsigned int i = 0; i < total; ++i) zx_border_lines[i] = lines[i];
+        for (unsigned int i = 0; i < 192; ++i) zx_border_right[i] = right[i];
+        zx_border_first_line = first;
+        zx_border_total_lines = total;
+        zx_border_raster_active = 1;
+        zx_border_detail_active = 0;
+        zx_border_full_active = 0;
+        zx_render_raster_border();
+        return 0;
+    }
+    if (number == ZX_SYS_GFX_BORDER_RASTER_DETAIL) {
+        if (!console_ready || !zx_gfx_active || argument1 == 0 ||
+            argument2 == 0 || argument3 == 0) return (zx_u64)-1;
+        unsigned int layout = (unsigned int)argument4;
+        unsigned int first = layout & 0xffu;
+        unsigned int total = (layout >> 8) & 0x1ffu;
+        unsigned int samples = (layout >> 17) & 0xffu;
+        if (samples != ZX_BORDER_DETAIL_SAMPLES || total == 0 ||
+            total > sizeof(zx_border_lines) || first > total ||
+            total - first < 192 ||
+            !process_user_range_mapped(argument1, total) ||
+            !process_user_range_mapped(argument2, 192) ||
+            !process_user_range_mapped(argument3,
+                2u * 192u * ZX_BORDER_DETAIL_SAMPLES))
+            return (zx_u64)-1;
+        const unsigned char *lines = (const unsigned char *)argument1;
+        const unsigned char *right = (const unsigned char *)argument2;
+        const unsigned char *detail = (const unsigned char *)argument3;
+        for (unsigned int i = 0; i < total; ++i)
+            if (lines[i] > 15u) return (zx_u64)-1;
+        for (unsigned int i = 0; i < 192u; ++i)
+            if (right[i] > 15u) return (zx_u64)-1;
+        for (unsigned int i = 0; i < 2u * 192u * ZX_BORDER_DETAIL_SAMPLES; ++i)
+            if (detail[i] > 15u) return (zx_u64)-1;
+        for (unsigned int i = 0; i < total; ++i) zx_border_lines[i] = lines[i];
+        for (unsigned int i = 0; i < 192u; ++i) zx_border_right[i] = right[i];
+        for (unsigned int i = 0; i < 192u * ZX_BORDER_DETAIL_SAMPLES; ++i) {
+            zx_border_left_detail[i] = detail[i];
+            zx_border_right_detail[i] =
+                detail[192u * ZX_BORDER_DETAIL_SAMPLES + i];
+        }
+        zx_border_first_line = first;
+        zx_border_total_lines = total;
+        zx_border_raster_active = 1;
+        zx_border_detail_active = 1;
+        zx_border_full_active = 0;
+        zx_render_raster_border();
+        return 0;
+    }
+    if (number == ZX_SYS_GFX_BORDER_RASTER_FULL) {
+        if (!console_ready || !zx_gfx_active || argument1 == 0 ||
+            !process_user_range_mapped(argument1,
+                                       sizeof(zx_border_full_frame)))
+            return (zx_u64)-1;
+        const zx_border_full_frame *frame =
+            (const zx_border_full_frame *)argument1;
+        unsigned int first = frame->first_line;
+        unsigned int total = frame->total_lines;
+        unsigned int line_len = frame->line_len;
+        if ((line_len != 224u && line_len != 228u) ||
+            total == 0 || total > ZX_BORDER_FULL_LINES ||
+            (line_len == 224u && total != 312u) ||
+            (line_len == 228u && total != 311u) ||
+            first > total || total - first < 192u)
+            return (zx_u64)-1;
+        for (unsigned int i = 0; i < total; ++i)
+            if (frame->lines[i] > 15u) return (zx_u64)-1;
+        for (unsigned int i = 0; i < 192u; ++i)
+            if (frame->right[i] > 15u) return (zx_u64)-1;
+        for (unsigned int n = 0; n < total; ++n)
+            for (unsigned int t = 0; t < line_len; ++t)
+                if (frame->scan[n * ZX_BORDER_SCAN_STRIDE + t] > 15u)
+                    return (zx_u64)-1;
+        for (unsigned int i = 0; i < total; ++i)
+            zx_border_lines[i] = frame->lines[i];
+        for (unsigned int i = 0; i < 192u; ++i)
+            zx_border_right[i] = frame->right[i];
+        for (unsigned int n = 0; n < total; ++n)
+            for (unsigned int t = 0; t < line_len; ++t)
+                zx_border_scan[n * ZX_BORDER_SCAN_STRIDE + t] =
+                    frame->scan[n * ZX_BORDER_SCAN_STRIDE + t];
+        zx_border_first_line = first;
+        zx_border_total_lines = total;
+        zx_border_line_len = line_len;
+        zx_border_raster_active = 1;
+        zx_border_detail_active = 0;
+        zx_border_full_active = 1;
+        zx_render_raster_border();
+        for (unsigned int t = 0; t < ZX_BORDER_DETAIL_SAMPLES; ++t)
+            zx_border_wrap[t] =
+                frame->scan[(total - 1u) * ZX_BORDER_SCAN_STRIDE +
+                            (line_len - ZX_BORDER_DETAIL_SAMPLES + t)];
+        return 0;
+    }
+    if (number == ZX_SYS_GFX_SCALE) {
+        if (!console_ready) return (zx_u64)-1;
+        unsigned int scale = (unsigned int)argument1;
+        if (scale != 0 && (scale > 8u ||
+                           256u * scale > console_width ||
+                           192u * scale > console_height))
+            return (zx_u64)-1;
+        zx_gfx_scale_override = scale;
+        if (zx_gfx_active) {
+            if (zx_border_raster_active) zx_render_raster_border();
+            else zx_render_border();
+        }
         return 0;
     }
     if (number == ZX_SYS_GFX_CURSOR) {
@@ -2568,6 +2878,44 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         for (unsigned int i = 0; i <= length; ++i)
             ((char *)argument1)[i] = spectrum_startup_path[i];
         spectrum_startup_path[0] = '\0';
+        return length;
+    }
+    if (number == ZX_SYS_PLAYWAV_OPEN) {
+        char path[64], resolved_path[64];
+        if (argument1 == 0) return (zx_u64)-1;
+        unsigned int length = 0;
+        for (; length < sizeof(path); ++length) {
+            if (!process_user_range_mapped(argument1 + length, 1)) return (zx_u64)-1;
+            path[length] = ((const char *)argument1)[length];
+            if (path[length] == '\0') break;
+        }
+        int is_wav = length >= 5 && path[length - 4] == '.' &&
+            (path[length - 3] == 'W' || path[length - 3] == 'w') &&
+            (path[length - 2] == 'A' || path[length - 2] == 'a') &&
+            (path[length - 1] == 'V' || path[length - 1] == 'v');
+        int is_ogg = length >= 5 && path[length - 4] == '.' &&
+            (path[length - 3] == 'O' || path[length - 3] == 'o') &&
+            (path[length - 2] == 'G' || path[length - 2] == 'g') &&
+            (path[length - 1] == 'G' || path[length - 1] == 'g');
+        if (length == sizeof(path) || (!is_wav && !is_ogg) ||
+            !normalize_path(path, resolved_path)) return (zx_u64)-1;
+        unsigned int resolved_length = 0;
+        while (resolved_path[resolved_length]) ++resolved_length;
+        if (resolved_length >= sizeof(pending_playwav_path)) return (zx_u64)-1;
+        for (unsigned int i = 0; i <= resolved_length; ++i)
+            pending_playwav_path[i] = resolved_path[i];
+        if (file_manager_state_valid) return_to_file_manager = 1;
+        return 0;
+    }
+    if (number == ZX_SYS_PLAYWAV_TAKE_PATH) {
+        if (argument1 == 0 || argument2 == 0 || argument2 > 64 ||
+            !process_user_range_writable(argument1, argument2)) return (zx_u64)-1;
+        unsigned int length = 0;
+        while (playwav_startup_path[length]) ++length;
+        if (length + 1 > argument2) return (zx_u64)-1;
+        for (unsigned int i = 0; i <= length; ++i)
+            ((char *)argument1)[i] = playwav_startup_path[i];
+        playwav_startup_path[0] = '\0';
         return length;
     }
     if (number == ZX_SYS_FM_SAVE) {
@@ -2876,6 +3224,20 @@ static void run_application(const char *name) {
             continue;
         }
         spectrum_startup_path[0] = '\0';
+        if (pending_playwav_path[0] != '\0') {
+            unsigned int i = 0;
+            while (pending_playwav_path[i] && i + 1 < sizeof(playwav_startup_path)) {
+                playwav_startup_path[i] = pending_playwav_path[i];
+                ++i;
+            }
+            playwav_startup_path[i] = '\0';
+            pending_playwav_path[0] = '\0';
+            const char *playwav_path = "/USR/BIN/PLAYWAV.ELF";
+            for (i = 0; playwav_path[i]; ++i) next_application[i] = playwav_path[i];
+            next_application[i] = '\0';
+            continue;
+        }
+        playwav_startup_path[0] = '\0';
         if (return_to_file_manager) {
             return_to_file_manager = 0;
             file_manager_restore_pending = 1;
@@ -3291,6 +3653,7 @@ static void run_command(void) {
         console_text("CD    CHANGE DIRECTORY");
         console_text("BASIC START ZX FUSION BASIC");
         console_text("ZXFM  START TWO-PANEL FILE MANAGER");
+        console_text("PLAYWAV [PATH] PLAY PCM WAV/OGG");
         console_text("SSHD  START TEMPORARY SSH SERVICE PLACEHOLDER");
         console_text("RUN NAME  CURRENT DIRECTORY OR /USR/BIN");
         console_text("RUN PATH  START ELF BY PATH");
@@ -3533,6 +3896,37 @@ static void run_command(void) {
                (input_length == 4 && input_line[0] == 'Z' && input_line[1] == 'X' &&
                 input_line[2] == 'F' && input_line[3] == 'M')) {
         run_application("/USR/BIN/ZXFM.ELF");
+    } else if ((input_length >= 7 && input_line[0] == 'p' && input_line[1] == 'l' &&
+                input_line[2] == 'a' && input_line[3] == 'y' && input_line[4] == 'w' &&
+                input_line[5] == 'a' && input_line[6] == 'v' &&
+                (input_length == 7 || input_line[7] == ' ')) ||
+               (input_length >= 7 && input_line[0] == 'P' && input_line[1] == 'L' &&
+                input_line[2] == 'A' && input_line[3] == 'Y' && input_line[4] == 'W' &&
+                input_line[5] == 'A' && input_line[6] == 'V' &&
+                (input_length == 7 || input_line[7] == ' '))) {
+        const char *argument = input_line + 7;
+        while (*argument == ' ') ++argument;
+        char first[64], unused[64];
+        int parsed = shell_parse_paths(argument, first, unused);
+        if (parsed < 0 || parsed > 1) {
+            console_error("USAGE: PLAYWAV [PATH]");
+        } else if (parsed == 0) {
+            playwav_startup_path[0] = '\0';
+            run_application("/USR/BIN/PLAYWAV.ELF");
+        } else {
+            char candidate[64];
+            if (!normalize_path(first, candidate)) {
+                console_error("INVALID FILE PATH");
+            } else {
+                unsigned int i = 0;
+                while (candidate[i] && i + 1 < sizeof(playwav_startup_path)) {
+                    playwav_startup_path[i] = candidate[i];
+                    ++i;
+                }
+                playwav_startup_path[i] = '\0';
+                run_application("/USR/BIN/PLAYWAV.ELF");
+            }
+        }
     } else if (shell_command_prefix("sshd")) {
         const char *action = input_line + 4;
         while (*action == ' ') ++action;
@@ -4127,9 +4521,16 @@ void kernel_main(zx_boot_info *boot) {
     } else {
         debug_write("ZX Fusion: supported E1000 network controller not found\r\n");
     }
+    if (ac97_init()) {
+        console_ok("AUDIO READY: AC97 PCM CONTROLLER");
+        interrupts_enable_irq(ac97_irq_line());
+    } else {
+        debug_write("ZX Fusion: AC97 PCM controller not found\r\n");
+    }
     int ahci_ready = ahci_init();
     if (ahci_ready) {
         debug_write("ZX Fusion: AHCI controller ready\r\n");
+        if (ahci_irq_line() < 16u) interrupts_enable_irq(ahci_irq_line());
     } else {
         debug_write("ZX Fusion: AHCI controller not found\r\n");
     }

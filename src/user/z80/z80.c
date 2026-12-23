@@ -50,21 +50,55 @@ static const uint8_t cyc_ddfd[256] = {4, 4, 4, 4, 4, 4, 4, 4, 4, 15, 4, 4, 4, 4,
 #define GET_BIT(n, val) (((val) >> (n)) & 1)
 
 static inline uint8_t rb(z80* const z, uint16_t addr) {
+  if (z->memory_wait) {
+    unsigned int wait = z->memory_wait(z, addr, false);
+    z->cyc += wait;
+    z->bus_cyc += wait;
+  }
+  z->bus_cyc += z->bus_cycle_width ? z->bus_cycle_width : 1u;
   return z->read_byte(z->userdata, addr);
 }
 
 static inline void wb(z80* const z, uint16_t addr, uint8_t val) {
+  if (z->memory_wait) {
+    unsigned int wait = z->memory_wait(z, addr, true);
+    z->cyc += wait;
+    z->bus_cyc += wait;
+  }
+  z->bus_cyc += z->bus_cycle_width ? z->bus_cycle_width : 1u;
   z->write_byte(z->userdata, addr, val);
 }
 
+static inline uint8_t io_in(z80* const z, uint16_t port) {
+  if (z->io_wait) {
+    unsigned int wait = z->io_wait(z, port, false);
+    z->cyc += wait;
+    z->bus_cyc += wait;
+  }
+  /* An I/O transfer occupies a four-T bus slot.  Keep it in bus_cyc even
+   * though the architectural instruction timing is committed by z80_step(). */
+  z->bus_cyc += 4;
+  return z->port_in(z, port);
+}
+
+static inline void io_out(z80* const z, uint16_t port, uint8_t value) {
+  if (z->io_wait) {
+    unsigned int wait = z->io_wait(z, port, true);
+    z->cyc += wait;
+    z->bus_cyc += wait;
+  }
+  z->bus_cyc += 4;
+  z->port_out(z, port, value);
+}
+
 static inline uint16_t rw(z80* const z, uint16_t addr) {
-  return (z->read_byte(z->userdata, addr + 1) << 8) |
-         z->read_byte(z->userdata, addr);
+  return (rb(z, (uint16_t)(addr + 1u)) << 8) |
+         rb(z, addr);
 }
 
 static inline void ww(z80* const z, uint16_t addr, uint16_t val) {
-  z->write_byte(z->userdata, addr, val & 0xFF);
-  z->write_byte(z->userdata, addr + 1, val >> 8);
+  wb(z, addr, val & 0xFF);
+  wb(z, (uint16_t)(addr + 1u), val >> 8);
 }
 
 static inline void pushw(z80* const z, uint16_t val) {
@@ -79,6 +113,20 @@ static inline uint16_t popw(z80* const z) {
 
 static inline uint8_t nextb(z80* const z) {
   return rb(z, z->pc++);
+}
+
+static inline uint8_t next_opcode(z80* const z) {
+  unsigned int previous_width = z->bus_cycle_width;
+  z->bus_cycle_width = 4;
+  uint8_t opcode = nextb(z);
+  z->bus_cycle_width = previous_width;
+  return opcode;
+}
+
+/* Internal T-states do not touch memory, but they still advance the ULA bus
+ * phase between a read and a following write. */
+static inline void bus_idle(z80* const z, unsigned int tstates) {
+  z->bus_cyc += tstates;
 }
 
 static inline uint16_t nextw(z80* const z) {
@@ -160,6 +208,10 @@ static inline bool parity(uint8_t val) {
   return (nb_one_bits & 1) == 0;
 }
 
+static inline void mark_flags_modified(z80* const z) {
+  z->q_modified = 1;
+}
+
 static void exec_opcode(z80* const z, uint8_t opcode);
 static void exec_opcode_cb(z80* const z, uint8_t opcode);
 static void exec_opcode_dcb(
@@ -194,6 +246,7 @@ static inline void call(z80* const z, uint16_t addr) {
 static inline void cond_call(z80* const z, bool condition) {
   const uint16_t addr = nextw(z);
   if (condition) {
+    bus_idle(z, 1);
     call(z, addr);
     z->cyc += 7;
   }
@@ -208,6 +261,8 @@ static inline void ret(z80* const z) {
 
 // returns from subroutine if condition is true
 static inline void cond_ret(z80* const z, bool condition) {
+  /* RET cc spends one internal T-state before checking the stack. */
+  bus_idle(z, 1);
   if (condition) {
     ret(z);
     z->cyc += 6;
@@ -219,16 +274,21 @@ static inline void jr(z80* const z, int8_t displacement) {
   z->mem_ptr = z->pc;
 }
 
-static inline void cond_jr(z80* const z, bool condition) {
+static inline void cond_jr(z80* const z, bool condition,
+                           unsigned int not_taken_idle) {
   const int8_t b = nextb(z);
   if (condition) {
     jr(z, b);
     z->cyc += 5;
+    bus_idle(z, 5u + not_taken_idle);
+  } else {
+    bus_idle(z, not_taken_idle);
   }
 }
 
 // ADD Byte: adds two bytes together
 static inline uint8_t addb(z80* const z, uint8_t a, uint8_t b, bool cy) {
+  mark_flags_modified(z);
   const uint8_t result = a + b + cy;
   z->sf = result >> 7;
   z->zf = result == 0;
@@ -252,6 +312,7 @@ static inline uint8_t subb(z80* const z, uint8_t a, uint8_t b, bool cy) {
 
 // ADD Word: adds two words together
 static inline uint16_t addw(z80* const z, uint16_t a, uint16_t b, bool cy) {
+  mark_flags_modified(z);
   uint8_t lsb = addb(z, a, b, cy);
   uint8_t msb = addb(z, a >> 8, b >> 8, z->cf);
 
@@ -263,6 +324,7 @@ static inline uint16_t addw(z80* const z, uint16_t a, uint16_t b, bool cy) {
 
 // SUBstract Word: substracts two words (with optional carry)
 static inline uint16_t subw(z80* const z, uint16_t a, uint16_t b, bool cy) {
+  mark_flags_modified(z);
   uint8_t lsb = subb(z, a, b, cy);
   uint8_t msb = subb(z, a >> 8, b >> 8, z->cf);
 
@@ -333,6 +395,7 @@ static inline uint8_t dec(z80* const z, uint8_t a) {
 // executes a logic "and" between register A and a byte, then stores the
 // result in register A
 static inline void land(z80* const z, uint8_t val) {
+  mark_flags_modified(z);
   const uint8_t result = z->a & val;
   z->sf = result >> 7;
   z->zf = result == 0;
@@ -348,6 +411,7 @@ static inline void land(z80* const z, uint8_t val) {
 // executes a logic "xor" between register A and a byte, then stores the
 // result in register A
 static inline void lxor(z80* const z, const uint8_t val) {
+  mark_flags_modified(z);
   const uint8_t result = z->a ^ val;
   z->sf = result >> 7;
   z->zf = result == 0;
@@ -363,6 +427,7 @@ static inline void lxor(z80* const z, const uint8_t val) {
 // executes a logic "or" between register A and a byte, then stores the
 // result in register A
 static inline void lor(z80* const z, const uint8_t val) {
+  mark_flags_modified(z);
   const uint8_t result = z->a | val;
   z->sf = result >> 7;
   z->zf = result == 0;
@@ -377,6 +442,7 @@ static inline void lor(z80* const z, const uint8_t val) {
 
 // compares a value with register A
 static inline void cp(z80* const z, const uint8_t val) {
+  mark_flags_modified(z);
   subb(z, z->a, val, 0);
 
   // the only difference between cp and sub is that
@@ -389,6 +455,7 @@ static inline void cp(z80* const z, const uint8_t val) {
 // 0xCB opcodes
 // rotate left with carry
 static inline uint8_t cb_rlc(z80* const z, uint8_t val) {
+  mark_flags_modified(z);
   const bool old = val >> 7;
   val = (val << 1) | old;
   z->sf = val >> 7;
@@ -404,6 +471,7 @@ static inline uint8_t cb_rlc(z80* const z, uint8_t val) {
 
 // rotate right with carry
 static inline uint8_t cb_rrc(z80* const z, uint8_t val) {
+  mark_flags_modified(z);
   const bool old = val & 1;
   val = (val >> 1) | (old << 7);
   z->sf = val >> 7;
@@ -419,6 +487,7 @@ static inline uint8_t cb_rrc(z80* const z, uint8_t val) {
 
 // rotate left (simple)
 static inline uint8_t cb_rl(z80* const z, uint8_t val) {
+  mark_flags_modified(z);
   const bool cf = z->cf;
   z->cf = val >> 7;
   val = (val << 1) | cf;
@@ -434,6 +503,7 @@ static inline uint8_t cb_rl(z80* const z, uint8_t val) {
 
 // rotate right (simple)
 static inline uint8_t cb_rr(z80* const z, uint8_t val) {
+  mark_flags_modified(z);
   const bool c = z->cf;
   z->cf = val & 1;
   val = (val >> 1) | (c << 7);
@@ -449,6 +519,7 @@ static inline uint8_t cb_rr(z80* const z, uint8_t val) {
 
 // shift left preserving sign
 static inline uint8_t cb_sla(z80* const z, uint8_t val) {
+  mark_flags_modified(z);
   z->cf = val >> 7;
   val <<= 1;
   z->sf = val >> 7;
@@ -463,6 +534,7 @@ static inline uint8_t cb_sla(z80* const z, uint8_t val) {
 
 // SLL (exactly like SLA, but sets the first bit to 1)
 static inline uint8_t cb_sll(z80* const z, uint8_t val) {
+  mark_flags_modified(z);
   z->cf = val >> 7;
   val <<= 1;
   val |= 1;
@@ -478,6 +550,7 @@ static inline uint8_t cb_sll(z80* const z, uint8_t val) {
 
 // shift right preserving sign
 static inline uint8_t cb_sra(z80* const z, uint8_t val) {
+  mark_flags_modified(z);
   z->cf = val & 1;
   val = (val >> 1) | (val & 0x80); // 0b10000000
   z->sf = val >> 7;
@@ -492,6 +565,7 @@ static inline uint8_t cb_sra(z80* const z, uint8_t val) {
 
 // shift register right
 static inline uint8_t cb_srl(z80* const z, uint8_t val) {
+  mark_flags_modified(z);
   z->cf = val & 1;
   val >>= 1;
   z->sf = val >> 7;
@@ -506,6 +580,7 @@ static inline uint8_t cb_srl(z80* const z, uint8_t val) {
 
 // tests bit "n" from a byte
 static inline uint8_t cb_bit(z80* const z, uint8_t val, uint8_t n) {
+  mark_flags_modified(z);
   const uint8_t result = val & (1 << n);
   z->sf = result >> 7;
   z->zf = result == 0;
@@ -518,10 +593,13 @@ static inline uint8_t cb_bit(z80* const z, uint8_t val, uint8_t n) {
 }
 
 static inline void ldi(z80* const z) {
+  mark_flags_modified(z);
   const uint16_t de = get_de(z);
   const uint16_t hl = get_hl(z);
   const uint8_t val = rb(z, hl);
 
+  /* LDI/LDD has two internal T-states between the read and write M-cycles. */
+  bus_idle(z, 2);
   wb(z, de, val);
 
   set_hl(z, get_hl(z) + 1);
@@ -547,6 +625,7 @@ static inline void ldd(z80* const z) {
 }
 
 static inline void cpi(z80* const z) {
+  mark_flags_modified(z);
   bool cf = z->cf;
   const uint8_t result = subb(z, z->a, rb(z, get_hl(z)), 0);
   set_hl(z, get_hl(z) + 1);
@@ -566,7 +645,8 @@ static inline void cpd(z80* const z) {
 }
 
 static void in_r_c(z80* const z, uint8_t* r) {
-  *r = z->port_in(z, get_bc(z));
+  mark_flags_modified(z);
+  *r = io_in(z, get_bc(z));
   z->zf = *r == 0;
   z->sf = *r >> 7;
   z->pf = parity(*r);
@@ -574,14 +654,17 @@ static void in_r_c(z80* const z, uint8_t* r) {
   z->yf = GET_BIT(5, *r);
   z->nf = 0;
   z->hf = 0;
+  z->mem_ptr = get_bc(z) + 1;
 }
 
 /* The block I/O instructions use the byte transferred and the post-transfer
  * B register for their undocumented H/C/P/V and 3/5 flags.  Keeping this in a
  * helper makes INI/IND and OUTI/OUTD agree on the NMOS Z80 flag rules. */
 static inline void block_io_flags(z80* const z, uint8_t value, uint8_t carry_base) {
+  mark_flags_modified(z);
   const uint8_t b = z->b;
   const unsigned int sum = (unsigned int)carry_base + value;
+  z->sf = (b & 0x80u) != 0;
   z->zf = b == 0;
   z->nf = (value & 0x80u) != 0;
   z->hf = sum > 0xffu;
@@ -591,41 +674,94 @@ static inline void block_io_flags(z80* const z, uint8_t value, uint8_t carry_bas
   z->yf = GET_BIT(5, b);
 }
 
-static void ini(z80* const z) {
+static inline void block_io_repeat_flags(
+    z80* const z, uint8_t value, unsigned int sum, uint16_t pc_before_repeat) {
+  mark_flags_modified(z);
+  const uint8_t b = z->b;
+  const bool nf = (value & 0x80u) != 0;
+  /* The NMOS formula starts with ((C +/- 1 + IO) & 7) XOR B. */
+  const uint8_t p = (uint8_t)((sum & 7u) ^ b);
+
+  z->sf = (b & 0x80u) != 0;
+  z->zf = 0;
+  z->xf = GET_BIT(3, pc_before_repeat >> 8);
+  z->yf = GET_BIT(5, pc_before_repeat >> 8);
+  z->nf = nf;
+  if (sum > 0xffu) {
+    z->hf = nf ? (b & 0x0fu) == 0 : (b & 0x0fu) == 0x0fu;
+    z->cf = 1;
+    const uint8_t adjusted_b = (uint8_t)((nf ? (b - 1u) : (b + 1u)) & 7u);
+    z->pf = parity((uint8_t)(p ^ adjusted_b));
+  } else {
+    z->hf = 0;
+    z->cf = 0;
+    z->pf = parity((uint8_t)(p ^ (b & 7u)));
+  }
+}
+
+static inline void block_transfer_repeat_flags(z80* const z, uint16_t pc_before_repeat) {
+  mark_flags_modified(z);
+  z->xf = GET_BIT(3, pc_before_repeat >> 8);
+  z->yf = GET_BIT(5, pc_before_repeat >> 8);
+  z->pf = 1;
+  z->hf = 0;
+  z->nf = 0;
+}
+
+static uint8_t ini(z80* const z) {
+  mark_flags_modified(z);
   const uint8_t old_c = z->c;
-  uint8_t val = z->port_in(z, get_bc(z));
+  const uint16_t old_bc = get_bc(z);
+  uint8_t val = io_in(z, get_bc(z));
+  /* INI/IND performs a four-T I/O cycle before its memory write. */
+  bus_idle(z, 4);
   wb(z, get_hl(z), val);
   set_hl(z, get_hl(z) + 1);
   z->b -= 1;
-  block_io_flags(z, val, old_c);
-  z->mem_ptr = get_bc(z) + 1;
+  block_io_flags(z, val, (uint8_t)(old_c + 1u));
+  z->mem_ptr = old_bc + 1;
+  return val;
 }
 
-static void ind(z80* const z) {
-  ini(z);
-  set_hl(z, get_hl(z) - 2);
-  z->mem_ptr = get_bc(z) - 2;
+static uint8_t ind(z80* const z) {
+  mark_flags_modified(z);
+  const uint8_t old_c = z->c;
+  const uint16_t old_bc = get_bc(z);
+  uint8_t val = io_in(z, get_bc(z));
+  /* IND/INDR has the same four-T I/O-to-memory internal interval as INI. */
+  bus_idle(z, 4);
+  wb(z, get_hl(z), val);
+  set_hl(z, get_hl(z) - 1);
+  z->b -= 1;
+  block_io_flags(z, val, (uint8_t)(old_c - 1u));
+  z->mem_ptr = old_bc - 1;
+  return val;
 }
 
-static void outi(z80* const z) {
+static uint8_t outi(z80* const z) {
+  mark_flags_modified(z);
   const uint8_t val = rb(z, get_hl(z));
-  z->port_out(z, get_bc(z), val);
+  io_out(z, get_bc(z), val);
   set_hl(z, get_hl(z) + 1);
   z->b -= 1;
   block_io_flags(z, val, z->l);
   z->mem_ptr = get_bc(z) + 1;
+  return val;
 }
 
-static void outd(z80* const z) {
+static uint8_t outd(z80* const z) {
+  mark_flags_modified(z);
   const uint8_t val = rb(z, get_hl(z));
-  z->port_out(z, get_bc(z), val);
+  io_out(z, get_bc(z), val);
   set_hl(z, get_hl(z) - 1);
   z->b -= 1;
   block_io_flags(z, val, z->l);
   z->mem_ptr = get_bc(z) - 2;
+  return val;
 }
 
 static void daa(z80* const z) {
+  mark_flags_modified(z);
   // "When this instruction is executed, the A register is BCD corrected
   // using the  contents of the flags. The exact process is the following:
   // if the least significant four bits of A contain a non-BCD digit
@@ -677,6 +813,8 @@ static inline void process_interrupts(z80* const z) {
     inc_r(z);
 
     z->cyc += 11;
+    /* NMI acknowledge occupies five T-states before the stack writes. */
+    bus_idle(z, 5);
     call(z, 0x66);
     return;
   }
@@ -697,18 +835,23 @@ static inline void process_interrupts(z80* const z) {
       /* The interrupt acknowledge replaces the normal opcode fetch and
        * adds two T-states. exec_opcode already increments R once. */
       z->cyc += 2;
+      bus_idle(z, 2);
       exec_opcode(z, z->int_data);
       break;
 
     case 1:
       inc_r(z);
       z->cyc += 13;
+      /* IM1 acknowledge occupies seven T-states before the stack writes. */
+      bus_idle(z, 7);
       call(z, 0x38);
       break;
 
     case 2:
       inc_r(z);
       z->cyc += 19;
+      /* IM2 acknowledge precedes the six-T vector-table read. */
+      bus_idle(z, 7);
       call(z, rw(z, (z->i << 8) | z->int_data));
       break;
 
@@ -731,10 +874,14 @@ void z80_init(z80* const z) {
   z->write_byte = NULL;
   z->port_in = NULL;
   z->port_out = NULL;
+  z->memory_wait = NULL;
+  z->io_wait = NULL;
   z->int_line = NULL;
   z->userdata = NULL;
 
   z->cyc = 0;
+  z->bus_cyc = 0;
+  z->bus_cycle_width = 3;
 
   z->pc = 0;
   z->sp = 0xFFFF;
@@ -781,18 +928,25 @@ void z80_init(z80* const z) {
   z->int_pending = 0;
   z->nmi_pending = 0;
   z->int_data = 0;
+  z->q_latch = 0;
+  z->q_modified = 0;
 }
 
 // executes the next instruction in memory + handles interrupts
 void z80_step(z80* const z) {
+  z->q_modified = 0;
+  z->bus_cyc = z->cyc;
+  z->bus_cycle_width = 3;
   if (z->halted) {
     exec_opcode(z, 0x00);
   } else {
-    const uint8_t opcode = nextb(z);
+    const uint8_t opcode = next_opcode(z);
     exec_opcode(z, opcode);
   }
+  z->bus_cycle_width = 3;
 
   process_interrupts(z);
+  z->q_latch = z->q_modified ? get_f(z) : 0;
 }
 
 // outputs to stdout a debug trace of the emulator
@@ -972,10 +1126,17 @@ void exec_opcode(z80* const z, uint8_t opcode) {
   } break; // ex de,hl
 
   case 0xE3: {
-    const uint16_t val = rw(z, z->sp);
-    ww(z, z->sp, get_hl(z));
-    set_hl(z, val);
-    z->mem_ptr = val;
+    const uint16_t address = z->sp;
+    const uint8_t low = rb(z, address);
+    const uint8_t high = rb(z, (uint16_t)(address + 1u));
+    bus_idle(z, 1);
+    const uint16_t value = get_hl(z);
+    wb(z, address, (uint8_t)value);
+    wb(z, (uint16_t)(address + 1u), (uint8_t)(value >> 8));
+    bus_idle(z, 2);
+    const uint16_t loaded = (uint16_t)(low | ((uint16_t)high << 8));
+    set_hl(z, loaded);
+    z->mem_ptr = loaded;
   } break; // ex (sp),hl
 
   case 0x87: z->a = addb(z, z->a, z->a, 0); break; // add a,a
@@ -1045,6 +1206,7 @@ void exec_opcode(z80* const z, uint8_t opcode) {
   case 0x2C: z->l = inc(z, z->l); break; // inc l
   case 0x34: {
     uint8_t result = inc(z, rb(z, get_hl(z)));
+    bus_idle(z, 1);
     wb(z, get_hl(z), result);
   } break; // inc (hl)
 
@@ -1057,6 +1219,7 @@ void exec_opcode(z80* const z, uint8_t opcode) {
   case 0x2D: z->l = dec(z, z->l); break; // dec l
   case 0x35: {
     uint8_t result = dec(z, rb(z, get_hl(z)));
+    bus_idle(z, 1);
     wb(z, get_hl(z), result);
   } break; // dec (hl)
 
@@ -1081,19 +1244,21 @@ void exec_opcode(z80* const z, uint8_t opcode) {
     break; // cpl
 
   case 0x37:
+    mark_flags_modified(z);
     z->cf = 1;
     z->nf = 0;
     z->hf = 0;
-    z->xf = GET_BIT(3, z->a);
-    z->yf = GET_BIT(5, z->a);
+    z->xf = GET_BIT(3, (get_f(z) ^ z->q_latch) | z->a);
+    z->yf = GET_BIT(5, (get_f(z) ^ z->q_latch) | z->a);
     break; // scf
 
   case 0x3F:
+    mark_flags_modified(z);
     z->hf = z->cf;
     z->cf = !z->cf;
     z->nf = 0;
-    z->xf = GET_BIT(3, z->a);
-    z->yf = GET_BIT(5, z->a);
+    z->xf = GET_BIT(3, (get_f(z) ^ z->q_latch) | z->a);
+    z->yf = GET_BIT(5, (get_f(z) ^ z->q_latch) | z->a);
     break; // ccf
 
   case 0x07: {
@@ -1184,15 +1349,23 @@ void exec_opcode(z80* const z, uint8_t opcode) {
   case 0xF2: cond_jump(z, z->sf == 0); break; // jp p, **
   case 0xFA: cond_jump(z, z->sf == 1); break; // jp m, **
 
-  case 0x10: cond_jr(z, --z->b != 0); break; // djnz *
-  case 0x18: z->pc += (int8_t) nextb(z); break; // jr *
-  case 0x20: cond_jr(z, z->zf == 0); break; // jr nz, *
-  case 0x28: cond_jr(z, z->zf == 1); break; // jr z, *
-  case 0x30: cond_jr(z, z->cf == 0); break; // jr nc, *
-  case 0x38: cond_jr(z, z->cf == 1); break; // jr c, *
+  case 0x10: cond_jr(z, --z->b != 0, 1); break; // djnz *
+  case 0x18: {
+    const int8_t offset = nextb(z);
+    jr(z, offset);
+    bus_idle(z, 5);
+  } break; // jr *
+  case 0x20: cond_jr(z, z->zf == 0, 0); break; // jr nz, *
+  case 0x28: cond_jr(z, z->zf == 1, 0); break; // jr z, *
+  case 0x30: cond_jr(z, z->cf == 0, 0); break; // jr nc, *
+  case 0x38: cond_jr(z, z->cf == 1, 0); break; // jr c, *
 
   case 0xE9: z->pc = get_hl(z); break; // jp (hl)
-  case 0xCD: call(z, nextw(z)); break; // call
+  case 0xCD: {
+    const uint16_t address = nextw(z);
+    bus_idle(z, 1);
+    call(z, address);
+  } break; // call
 
   case 0xC4: cond_call(z, z->zf == 0); break; // cnz
   case 0xCC: cond_call(z, z->zf == 1); break; // cz
@@ -1213,19 +1386,19 @@ void exec_opcode(z80* const z, uint8_t opcode) {
   case 0xF0: cond_ret(z, z->sf == 0); break; // ret p
   case 0xF8: cond_ret(z, z->sf == 1); break; // ret m
 
-  case 0xC7: call(z, 0x00); break; // rst 0
-  case 0xCF: call(z, 0x08); break; // rst 1
-  case 0xD7: call(z, 0x10); break; // rst 2
-  case 0xDF: call(z, 0x18); break; // rst 3
-  case 0xE7: call(z, 0x20); break; // rst 4
-  case 0xEF: call(z, 0x28); break; // rst 5
-  case 0xF7: call(z, 0x30); break; // rst 6
-  case 0xFF: call(z, 0x38); break; // rst 7
+  case 0xC7: bus_idle(z, 1); call(z, 0x00); break; // rst 0
+  case 0xCF: bus_idle(z, 1); call(z, 0x08); break; // rst 1
+  case 0xD7: bus_idle(z, 1); call(z, 0x10); break; // rst 2
+  case 0xDF: bus_idle(z, 1); call(z, 0x18); break; // rst 3
+  case 0xE7: bus_idle(z, 1); call(z, 0x20); break; // rst 4
+  case 0xEF: bus_idle(z, 1); call(z, 0x28); break; // rst 5
+  case 0xF7: bus_idle(z, 1); call(z, 0x30); break; // rst 6
+  case 0xFF: bus_idle(z, 1); call(z, 0x38); break; // rst 7
 
-  case 0xC5: pushw(z, get_bc(z)); break; // push bc
-  case 0xD5: pushw(z, get_de(z)); break; // push de
-  case 0xE5: pushw(z, get_hl(z)); break; // push hl
-  case 0xF5: pushw(z, (z->a << 8) | get_f(z)); break; // push af
+  case 0xC5: bus_idle(z, 1); pushw(z, get_bc(z)); break; // push bc
+  case 0xD5: bus_idle(z, 1); pushw(z, get_de(z)); break; // push de
+  case 0xE5: bus_idle(z, 1); pushw(z, get_hl(z)); break; // push hl
+  case 0xF5: bus_idle(z, 1); pushw(z, (z->a << 8) | get_f(z)); break; // push af
 
   case 0xC1: set_bc(z, popw(z)); break; // pop bc
   case 0xD1: set_de(z, popw(z)); break; // pop de
@@ -1239,13 +1412,13 @@ void exec_opcode(z80* const z, uint8_t opcode) {
   case 0xDB: {
     const uint8_t port = nextb(z);
     const uint8_t a = z->a;
-    z->a = z->port_in(z, ((uint16_t)a << 8) | port);
+    z->a = io_in(z, ((uint16_t)a << 8) | port);
     z->mem_ptr = (a << 8) | (z->a + 1);
   } break; // in a,(n)
 
   case 0xD3: {
     const uint8_t port = nextb(z);
-    z->port_out(z, ((uint16_t)z->a << 8) | port, z->a);
+    io_out(z, ((uint16_t)z->a << 8) | port, z->a);
     z->mem_ptr = (port + 1) | (z->a << 8);
   } break; // out (n), a
 
@@ -1277,10 +1450,10 @@ void exec_opcode(z80* const z, uint8_t opcode) {
     z->l_ = l;
   } break; // exx
 
-  case 0xCB: exec_opcode_cb(z, nextb(z)); break;
-  case 0xED: exec_opcode_ed(z, nextb(z)); break;
-  case 0xDD: exec_opcode_ddfd(z, nextb(z), &z->ix); break;
-  case 0xFD: exec_opcode_ddfd(z, nextb(z), &z->iy); break;
+  case 0xCB: exec_opcode_cb(z, next_opcode(z)); break;
+  case 0xED: exec_opcode_ed(z, next_opcode(z)); break;
+  case 0xDD: exec_opcode_ddfd(z, next_opcode(z), &z->ix); break;
+  case 0xFD: exec_opcode_ddfd(z, next_opcode(z), &z->iy); break;
 
   default:
 #ifndef ZX_FREESTANDING
@@ -1301,7 +1474,7 @@ void exec_opcode_ddfd(z80* const z, uint8_t opcode, uint16_t* const iz) {
 
   switch (opcode) {
   case 0xE1: *iz = popw(z); break; // pop iz
-  case 0xE5: pushw(z, *iz); break; // push iz
+  case 0xE5: bus_idle(z, 1); pushw(z, *iz); break; // push iz
 
   case 0xE9: jump(z, *iz); break; // jp iz
 
@@ -1346,12 +1519,16 @@ void exec_opcode_ddfd(z80* const z, uint8_t opcode, uint16_t* const iz) {
 
   case 0x34: {
     uint16_t addr = IZD;
-    wb(z, addr, inc(z, rb(z, addr)));
+    uint8_t value = inc(z, rb(z, addr));
+    bus_idle(z, 6);
+    wb(z, addr, value);
   } break; // inc (iz+*)
 
   case 0x35: {
     uint16_t addr = IZD;
-    wb(z, addr, dec(z, rb(z, addr)));
+    uint8_t value = dec(z, rb(z, addr));
+    bus_idle(z, 6);
+    wb(z, addr, value);
   } break; // dec (iz+*)
 
   case 0x24: *iz = IZL | ((inc(z, IZH)) << 8); break; // inc izh
@@ -1365,16 +1542,18 @@ void exec_opcode_ddfd(z80* const z, uint8_t opcode, uint16_t* const iz) {
 
   case 0x36: {
     uint16_t addr = IZD;
-    wb(z, addr, nextb(z));
+    uint8_t value = nextb(z);
+    bus_idle(z, 2);
+    wb(z, addr, value);
   } break; // ld (iz+*),*
 
-  case 0x70: wb(z, IZD, z->b); break; // ld (iz+*),b
-  case 0x71: wb(z, IZD, z->c); break; // ld (iz+*),c
-  case 0x72: wb(z, IZD, z->d); break; // ld (iz+*),d
-  case 0x73: wb(z, IZD, z->e); break; // ld (iz+*),e
-  case 0x74: wb(z, IZD, z->h); break; // ld (iz+*),h
-  case 0x75: wb(z, IZD, z->l); break; // ld (iz+*),l
-  case 0x77: wb(z, IZD, z->a); break; // ld (iz+*),a
+  case 0x70: bus_idle(z, 5); wb(z, IZD, z->b); break; // ld (iz+*),b
+  case 0x71: bus_idle(z, 5); wb(z, IZD, z->c); break; // ld (iz+*),c
+  case 0x72: bus_idle(z, 5); wb(z, IZD, z->d); break; // ld (iz+*),d
+  case 0x73: bus_idle(z, 5); wb(z, IZD, z->e); break; // ld (iz+*),e
+  case 0x74: bus_idle(z, 5); wb(z, IZD, z->h); break; // ld (iz+*),h
+  case 0x75: bus_idle(z, 5); wb(z, IZD, z->l); break; // ld (iz+*),l
+  case 0x77: bus_idle(z, 5); wb(z, IZD, z->a); break; // ld (iz+*),a
 
   case 0x46: z->b = rb(z, IZD); break; // ld b,(iz+*)
   case 0x4E: z->c = rb(z, IZD); break; // ld c,(iz+*)
@@ -1417,15 +1596,22 @@ void exec_opcode_ddfd(z80* const z, uint8_t opcode, uint16_t* const iz) {
   case 0xF9: z->sp = *iz; break; // ld sp,iz
 
   case 0xE3: {
-    const uint16_t val = rw(z, z->sp);
-    ww(z, z->sp, *iz);
-    *iz = val;
-    z->mem_ptr = val;
+    const uint16_t address = z->sp;
+    const uint8_t low = rb(z, address);
+    const uint8_t high = rb(z, (uint16_t)(address + 1u));
+    bus_idle(z, 1);
+    const uint16_t value = *iz;
+    wb(z, address, (uint8_t)value);
+    wb(z, (uint16_t)(address + 1u), (uint8_t)(value >> 8));
+    bus_idle(z, 2);
+    const uint16_t loaded = (uint16_t)(low | ((uint16_t)high << 8));
+    *iz = loaded;
+    z->mem_ptr = loaded;
   } break; // ex (sp),iz
 
   case 0xCB: {
     uint16_t addr = IZD;
-    uint8_t op = nextb(z);
+    uint8_t op = next_opcode(z);
     exec_opcode_dcb(z, op, addr);
   } break;
 
@@ -1499,7 +1685,8 @@ void exec_opcode_cb(z80* const z, uint8_t opcode) {
     z->cyc += 7;
   }
 
-  if (reg == &hl) {
+  if (reg == &hl && x_ != 1) {
+    bus_idle(z, 1);
     wb(z, get_hl(z), hl);
   }
 }
@@ -1563,6 +1750,7 @@ void exec_opcode_dcb(z80* const z, uint8_t opcode, uint16_t addr) {
     // bit instructions take 20 cycles, others take 23
     z->cyc += 20;
   } else {
+    bus_idle(z, 2);
     wb(z, addr, result);
     z->cyc += 23;
   }
@@ -1615,7 +1803,9 @@ void exec_opcode_ed(z80* const z, uint8_t opcode) {
     ldi(z);
 
     if (get_bc(z) != 0) {
+      block_transfer_repeat_flags(z, z->pc);
       z->pc -= 2;
+      bus_idle(z, 5);
       z->cyc += 5;
       z->mem_ptr = z->pc + 1;
     }
@@ -1626,7 +1816,9 @@ void exec_opcode_ed(z80* const z, uint8_t opcode) {
     ldd(z);
 
     if (get_bc(z) != 0) {
+      block_transfer_repeat_flags(z, z->pc);
       z->pc -= 2;
+      bus_idle(z, 5);
       z->cyc += 5;
       z->mem_ptr = z->pc + 1;
     }
@@ -1638,6 +1830,7 @@ void exec_opcode_ed(z80* const z, uint8_t opcode) {
     cpi(z);
     if (get_bc(z) != 0 && !z->zf) {
       z->pc -= 2;
+      bus_idle(z, 5);
       z->cyc += 5;
       z->mem_ptr = z->pc + 1;
     } else {
@@ -1648,7 +1841,9 @@ void exec_opcode_ed(z80* const z, uint8_t opcode) {
     cpd(z);
     if (get_bc(z) != 0 && !z->zf) {
       z->pc -= 2;
+      bus_idle(z, 5);
       z->cyc += 5;
+      z->mem_ptr = z->pc + 1;
     } else {
       z->mem_ptr += 1;
     }
@@ -1670,47 +1865,62 @@ void exec_opcode_ed(z80* const z, uint8_t opcode) {
     break; // in a, (c)
 
   case 0xA2: ini(z); break; // ini
-  case 0xB2:
-    ini(z);
+  case 0xB2: {
+    const uint8_t value = ini(z);
     if (z->b > 0) {
+      block_io_repeat_flags(z, value, (uint8_t)(z->c + 1u) + value,
+          (uint16_t)(z->pc - 2));
       z->pc -= 2;
+      bus_idle(z, 5);
       z->cyc += 5;
+      z->mem_ptr = z->pc + 1;
     }
-    break; // inir
+  } break; // inir
   case 0xAA: ind(z); break; // ind
-  case 0xBA:
-    ind(z);
+  case 0xBA: {
+    const uint8_t value = ind(z);
     if (z->b > 0) {
+      block_io_repeat_flags(z, value, (uint8_t)(z->c - 1u) + value,
+          (uint16_t)(z->pc - 2));
       z->pc -= 2;
+      bus_idle(z, 5);
       z->cyc += 5;
+      z->mem_ptr = z->pc + 1;
     }
-    break; // indr
+  } break; // indr
 
-  case 0x41: z->port_out(z, get_bc(z), z->b); break; // out (c), b
-  case 0x49: z->port_out(z, get_bc(z), z->c); break; // out (c), c
-  case 0x51: z->port_out(z, get_bc(z), z->d); break; // out (c), d
-  case 0x59: z->port_out(z, get_bc(z), z->e); break; // out (c), e
-  case 0x61: z->port_out(z, get_bc(z), z->h); break; // out (c), h
-  case 0x69: z->port_out(z, get_bc(z), z->l); break; // out (c), l
-  case 0x71: z->port_out(z, get_bc(z), 0); break; // out (c), 0
+  case 0x41: io_out(z, get_bc(z), z->b); z->mem_ptr = get_bc(z) + 1; break; // out (c), b
+  case 0x49: io_out(z, get_bc(z), z->c); z->mem_ptr = get_bc(z) + 1; break; // out (c), c
+  case 0x51: io_out(z, get_bc(z), z->d); z->mem_ptr = get_bc(z) + 1; break; // out (c), d
+  case 0x59: io_out(z, get_bc(z), z->e); z->mem_ptr = get_bc(z) + 1; break; // out (c), e
+  case 0x61: io_out(z, get_bc(z), z->h); z->mem_ptr = get_bc(z) + 1; break; // out (c), h
+  case 0x69: io_out(z, get_bc(z), z->l); z->mem_ptr = get_bc(z) + 1; break; // out (c), l
+  case 0x71: io_out(z, get_bc(z), 0); z->mem_ptr = get_bc(z) + 1; break; // out (c), 0
   case 0x79:
-    z->port_out(z, get_bc(z), z->a);
+    io_out(z, get_bc(z), z->a);
     z->mem_ptr = get_bc(z) + 1;
     break; // out (c), a
 
   case 0xA3: outi(z); break; // outi
   case 0xB3: {
-    outi(z);
+    const uint8_t value = outi(z);
     if (z->b > 0) {
+      block_io_repeat_flags(z, value, z->l + value, z->pc);
       z->pc -= 2;
+      bus_idle(z, 5);
       z->cyc += 5;
+      z->mem_ptr = z->pc + 1;
     }
   } break; // otir
   case 0xAB: outd(z); break; // outd
   case 0xBB: {
-    outd(z);
+    const uint8_t value = outd(z);
     if (z->b > 0) {
+      block_io_repeat_flags(z, value, z->l + value, z->pc);
       z->pc -= 2;
+      bus_idle(z, 5);
+      z->cyc += 5;
+      z->mem_ptr = z->pc + 1;
     }
   } break; // otdr
 
@@ -1793,6 +2003,7 @@ void exec_opcode_ed(z80* const z, uint8_t opcode) {
   case 0x67: {
     uint8_t a = z->a;
     uint8_t val = rb(z, get_hl(z));
+    bus_idle(z, 4);
     z->a = (a & 0xF0) | (val & 0xF);
     wb(z, get_hl(z), (val >> 4) | (a << 4));
 
@@ -1809,6 +2020,7 @@ void exec_opcode_ed(z80* const z, uint8_t opcode) {
   case 0x6F: {
     uint8_t a = z->a;
     uint8_t val = rb(z, get_hl(z));
+    bus_idle(z, 4);
     z->a = (a & 0xF0) | (val >> 4);
     wb(z, get_hl(z), (val << 4) | (a & 0xF));
 

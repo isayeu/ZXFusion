@@ -1,5 +1,6 @@
 #include "fat16.h"
 #include "ahci.h"
+#include "unicode_fold.h"
 
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -191,8 +192,290 @@ static int make_short_name(const char *component, u8 wanted[11]) {
     return base != 0;
 }
 
-static int find_in_directory(directory_ref dir, const u8 wanted[11],
+static char fold_ascii(char c);
+static u32 fold_unicode_codepoint(u32 code) __attribute__((unused));
+
+static int utf8_decode_one(const char *text, u32 *index, u32 *code) {
+    u8 first = (u8)text[*index];
+    if (!first) return 0;
+    if (first < 0x80u) { *code = first; *index += 1; return 1; }
+    u32 need = first < 0xe0u ? 1u : (first < 0xf0u ? 2u : 3u);
+    u32 value = first & (need == 1u ? 0x1fu : (need == 2u ? 0x0fu : 0x07u));
+    for (u32 i = 0; i < need; ++i) {
+        u8 next = (u8)text[*index + i + 1u];
+        if (!next || (next & 0xc0u) != 0x80u) return 0;
+        value = (value << 6) | (next & 0x3fu);
+    }
+    if ((need == 1u && value < 0x80u) ||
+        (need == 2u && value < 0x800u) ||
+        (need == 3u && value < 0x10000u) ||
+        value > 0x10ffffu || (value >= 0xd800u && value <= 0xdfffu)) return 0;
+    *code = value;
+    *index += need + 1u;
+    return 1;
+}
+
+/* Historical hand-written fold helper retained for old out-of-tree users.
+ * FAT16 lookup itself uses the generated full-Unicode table linked from
+ * unicode-fold.c. */
+static u32 fold_unicode_codepoint(u32 code) __attribute__((unused));
+static u32 fold_unicode_codepoint(u32 code) {
+    if (code >= 'A' && code <= 'Z') return code + ('a' - 'A');
+    if (code >= 0x300u && code <= 0x36fu) return 0;
+    if (code == 0xdfu || code == 0x1e9eu)
+        return 0x100000u | ((u32)'s' << 8) | 's';
+    if (code == 0xc6u || code == 0xe6u)
+        return 0x100000u | ((u32)'a' << 8) | 'e';
+    if (code == 0x152u || code == 0x153u)
+        return 0x100000u | ((u32)'o' << 8) | 'e';
+    if (code == 0x132u || code == 0x133u)
+        return 0x100000u | ((u32)'i' << 8) | 'j';
+    if (code == 0xdeu || code == 0xfeu)
+        return 0x100000u | ((u32)'t' << 8) | 'h';
+    /* Common compatibility/case-fold characters that occur in names copied
+     * from typographic or scientific text. */
+    if (code == 0x17fu) return 's';
+    if (code == 0x212au) return 'k';
+    if (code == 0x212bu) return 'a';
+    if (code == 0x1f4u || code == 0x1f5u) return 'g';
+    if (code >= 0xc0u && code <= 0xffu) {
+        if (code == 0xd7u || code == 0xf7u) return code;
+        if (code >= 0xc0u && code <= 0xc5u) return 'a';
+        if (code == 0xc7u) return 'c';
+        if (code >= 0xc8u && code <= 0xcbu) return 'e';
+        if (code >= 0xccu && code <= 0xcfu) return 'i';
+        if (code == 0xd1u) return 'n';
+        if (code >= 0xd2u && code <= 0xd6u) return 'o';
+        if (code >= 0xd9u && code <= 0xdcu) return 'u';
+        if (code == 0xddu || code == 0xffu) return 'y';
+        if (code >= 0xe0u && code <= 0xe5u) return 'a';
+        if (code == 0xe7u) return 'c';
+        if (code >= 0xe8u && code <= 0xebu) return 'e';
+        if (code >= 0xecu && code <= 0xefu) return 'i';
+        if (code == 0xf1u) return 'n';
+        if (code >= 0xf2u && code <= 0xf6u) return 'o';
+        if (code >= 0xf9u && code <= 0xfcu) return 'u';
+    }
+    if (code >= 0x100u && code <= 0x17fu) {
+        /* Latin Extended-A, indexed by codepoint. Zero means that the
+         * character has no unambiguous ASCII base in this compact table. */
+        static const unsigned char latin_extended_a[0x80] = {
+            0x61,0x61,0x61,0x61,0x61,0x61,0x63,0x63,
+            0x63,0x63,0x63,0x63,0x63,0x63,0x64,0x64,
+            0x64,0x64,0x65,0x65,0x65,0x65,0x65,0x65,
+            0x65,0x65,0x65,0x65,0x67,0x67,0x67,0x67,
+            0x67,0x67,0x67,0x67,0x68,0x68,0x68,0x68,
+            0x69,0x69,0x69,0x69,0x69,0x69,0x69,0x69,
+            0x69,0x69,0x00,0x00,0x6a,0x6a,0x6b,0x6b,
+            0x6b,0x6c,0x6c,0x6c,0x6c,0x6c,0x6c,0x00,
+            0x00,0x6c,0x6c,0x6e,0x6e,0x6e,0x6e,0x6e,
+            0x6e,0x6e,0x6e,0x6e,0x6f,0x6f,0x6f,0x6f,
+            0x6f,0x6f,0x00,0x00,0x72,0x72,0x72,0x72,
+            0x72,0x72,0x73,0x73,0x73,0x73,0x73,0x73,
+            0x73,0x73,0x74,0x74,0x74,0x74,0x74,0x74,
+            0x75,0x75,0x75,0x75,0x75,0x75,0x75,0x75,
+            0x75,0x75,0x75,0x75,0x77,0x77,0x79,0x79,
+            0x79,0x7a,0x7a,0x7a,0x7a,0x7a,0x7a,0x73
+        };
+        u32 base = latin_extended_a[code - 0x100u];
+        if (base) return base;
+    }
+    if (code >= 0x180u && code <= 0x24fu) {
+        /* Only keep Latin Extended-B characters whose canonical
+         * decomposition is one ASCII letter plus combining marks. */
+        static const unsigned char latin_extended_b[] = {
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            'o','o',0,0,0,0,0,0,0,0,0,0,0,0,0,'u',
+            'u',0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,'a','a',
+            'i','i','o','o','u','u','u','u','u','u','u','u','u','u',0,'a',
+            'a','a','a',0,0,0,0,0,'g','g','k','k','o','o','o','o',
+            0,0,'j',0,0,0,'g','g',0,0,'n','n','a','a',0,0,
+            'a','a','a','a','e','e','e','e','i','i','i','i','o','o','o','o',
+            'r','r','r','r','u','u','u','u','s','s','t','t',0,0,'h','h',
+            0,0,0,0,0,0,'a','a','e','e','o','o','o','o','o','o',
+            'o','o','y','y',0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+        };
+        u32 base = latin_extended_b[code - 0x180u];
+        if (base) return base;
+    }
+    if (code >= 0x1e00u && code <= 0x1effu) {
+        /* Latin Extended Additional: canonical decompositions to one ASCII
+         * base letter plus combining marks. */
+        static const unsigned char latin_extended_additional[] = {
+            'a','a','b','b','b','b','b','b','c','c','d','d','d','d','d','d',
+            'd','d','d','d','e','e','e','e','e','e','e','e','e','e','f','f',
+            'g','g','h','h','h','h','h','h','h','h','h','h','i','i','i','i',
+            'k','k','k','k','k','k','l','l','l','l','l','l','l','l','m','m',
+            'm','m','m','m','n','n','n','n','n','n','n','n','o','o','o','o',
+            'o','o','o','o','p','p','p','p','r','r','r','r','r','r','r','r',
+            's','s','s','s','s','s','s','s','s','s','t','t','t','t','t','t',
+            't','t','u','u','u','u','u','u','u','u','u','u','u','u','v','v',
+            'w','w','w','w','w','w','w','w','x','x','x','x','y','y','y','y',
+            'z','z','z','z','z','z','h','t','w','y',0,'s',0,0,0,0,
+            'a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a',
+            'a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a',
+            'e','e','e','e','e','e','e','e','e','e','e','e','e','e','e','e',
+            'i','i','i','i','o','o','o','o','o','o','o','o','o','o','o','o',
+            'o','o','o','o','o','o','o','o','o','o','o','o','o','o','o','o',
+            'o','o','o','o','u','u','u','u','u','u','u','u','u','u','u','u',
+            'u','u','y','y','y','y','y','y',0,0,0,0,0,0,0,0
+        };
+        u32 base = latin_extended_additional[code - 0x1e00u];
+        if (base) return base;
+    }
+    if (code >= 0x400u && code <= 0x40fu) return code + 0x50u;
+    if (code >= 0x410u && code <= 0x42fu) return code + 0x20u;
+    if (code >= 0x430u && code <= 0x44fu) return code;
+    if (code >= 0x450u && code <= 0x45fu) return code;
+    /* The Cyrillic Extended-A/B blocks use adjacent upper/lower pairs for
+     * these ranges. Keep the mapping explicit by range; nearby code points
+     * outside the pairs have different Unicode semantics. */
+    if ((code >= 0x460u && code <= 0x481u) ||
+        (code >= 0x48au && code <= 0x4bfu) ||
+        (code >= 0x4d0u && code <= 0x4ffu) ||
+        (code >= 0x500u && code <= 0x52fu)) {
+        if ((code & 1u) == 0) return code + 1u;
+        return code;
+    }
+    /* Fullwidth Latin letters are compatibility forms commonly produced by
+     * East Asian input methods. Fold them to the same ASCII codepoints used
+     * by ordinary FAT names. */
+    if (code >= 0xff21u && code <= 0xff3au)
+        return (u32)('a' + (code - 0xff21u));
+    if (code >= 0xff41u && code <= 0xff5au)
+        return (u32)('a' + (code - 0xff41u));
+    /* Greek simple case-folding with tonos/diaeresis reduced to the base
+     * letter. FAT names are compared without locale, so this deliberately
+     * follows the same accent-insensitive policy as Latin-1 above. */
+    if (code >= 0x391u && code <= 0x3a1u) return code + 0x20u;
+    if (code >= 0x3a3u && code <= 0x3a9u) return code + 0x20u;
+    if (code == 0x3c2u) return 0x3c3u;
+    if (code == 0x386u || code == 0x3acu) return 0x3b1u;
+    if (code == 0x388u || code == 0x3adu) return 0x3b5u;
+    if (code == 0x389u || code == 0x3aeu) return 0x3b7u;
+    if (code == 0x38au || code == 0x3afu || code == 0x3cau) return 0x3b9u;
+    if (code == 0x38cu || code == 0x3ccu) return 0x3bfu;
+    if (code == 0x38eu || code == 0x3b0u || code == 0x3cbu || code == 0x3cdu)
+        return 0x3c5u;
+    if (code == 0x38fu || code == 0x3ceu) return 0x3c9u;
+    if (code == 0x3aau) return 0x3b9u;
+    if (code == 0x3abu) return 0x3c5u;
+    return code;
+}
+
+static u8 lfn_checksum(const u8 short_name[11]) {
+    u8 sum = 0;
+    for (u32 i = 0; i < 11; ++i)
+        sum = (u8)(((sum & 1u) ? 0x80u : 0u) + (sum >> 1) + short_name[i]);
+    return sum;
+}
+
+static int fold_name_equal(const char *left, const char *right) {
+    /* A FAT LFN contains at most 255 UTF-16 code units. NFKD compatibility
+     * folds can expand a scalar to several codepoints, so keep a generous
+     * bounded workspace and reject pathological input safely. */
+    u32 left_fold[1024], right_fold[1024], left_count = 0, right_count = 0;
+    for (u32 side = 0; side < 2; ++side) {
+        const char *text = side ? right : left;
+        u32 *output = side ? right_fold : left_fold;
+        u32 *count = side ? &right_count : &left_count;
+        u32 at = 0;
+        while (text[at]) {
+            u32 code = 0;
+            if (!utf8_decode_one(text, &at, &code)) return 0;
+            u32 folded[32];
+            u32 length = zx_unicode_fold(code, folded, 32u);
+            if (*count + length > 1023u) return 0;
+            for (u32 i = 0; i < length; ++i)
+                output[(*count)++] = folded[i];
+        }
+    }
+    if (left_count != right_count) return 0;
+    for (u32 i = 0; i < left_count; ++i)
+        if (left_fold[i] != right_fold[i]) return 0;
+    return 1;
+}
+
+/* Copy one FAT long-name slot into a UTF-16 assembly buffer. FAT stores the
+ * slots in reverse order, so the ordinal determines the destination offset. */
+static void lfn_slot_copy(const u8 entry[32], u16 name[260]) {
+    u32 ordinal = entry[0] & 0x1fu;
+    if (ordinal == 0 || ordinal > 20) return;
+    u32 base = (ordinal - 1u) * 13u;
+    const u8 offsets[13] = {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30};
+    for (u32 i = 0; i < 13; ++i) {
+        u32 offset = offsets[i];
+        u16 code = (u16)(entry[offset] | ((u16)entry[offset + 1] << 8));
+        if (code == 0xffffu) continue;
+        if (base + i < 259u) name[base + i] = code;
+    }
+}
+
+/* Convert a completed FAT UTF-16 name to UTF-8. Invalid surrogate sequences
+ * are rejected instead of being exposed as a misleading file name. */
+static int lfn_utf8_copy(const u16 name[260], char out[1024]) {
+    u32 in = 0, pos = 0;
+    while (in < 260u && name[in] != 0) {
+        u32 code = name[in++];
+        if (code >= 0xd800u && code <= 0xdbffu) {
+            if (in >= 260u || name[in] < 0xdc00u || name[in] > 0xdfffu) return 0;
+            code = 0x10000u + ((code - 0xd800u) << 10) + (name[in++] - 0xdc00u);
+        } else if (code >= 0xdc00u && code <= 0xdfffu) {
+            return 0;
+        }
+        if (code < 0x80u) {
+            if (pos + 1u >= 1024u) return 0;
+            out[pos++] = (char)code;
+        } else if (code < 0x800u) {
+            if (pos + 2u >= 1024u) return 0;
+            out[pos++] = (char)(0xc0u | (code >> 6));
+            out[pos++] = (char)(0x80u | (code & 0x3fu));
+        } else if (code < 0x10000u) {
+            if (pos + 3u >= 1024u) return 0;
+            out[pos++] = (char)(0xe0u | (code >> 12));
+            out[pos++] = (char)(0x80u | ((code >> 6) & 0x3fu));
+            out[pos++] = (char)(0x80u | (code & 0x3fu));
+        } else {
+            if (pos + 4u >= 1024u) return 0;
+            out[pos++] = (char)(0xf0u | (code >> 18));
+            out[pos++] = (char)(0x80u | ((code >> 12) & 0x3fu));
+            out[pos++] = (char)(0x80u | ((code >> 6) & 0x3fu));
+            out[pos++] = (char)(0x80u | (code & 0x3fu));
+        }
+    }
+    if (in == 260u) return 0;
+    out[pos] = '\0';
+    return 1;
+}
+
+static int find_in_directory(directory_ref dir, const char *component,
                               u16 *cluster, int *is_dir, zx_u32 *file_size) {
+    u8 wanted[11];
+    int short_name = make_short_name(component, wanted);
+    u16 long_name_utf16[260];
+    char long_name[1024];
+    for (u32 i = 0; i < 260u; ++i) long_name_utf16[i] = 0xffffu;
+    long_name_utf16[259] = 0;
+    long_name[0] = '\0';
+    u32 lfn_expected = 0;
+    u8 lfn_sum = 0;
+    int lfn_valid = 0;
     zx_u32 sectors = dir.root ? root_sectors : sectors_per_cluster;
     u16 current = dir.cluster;
     for (zx_u32 chain = 0; chain < (dir.root ? 1u : 65518u); ++chain) {
@@ -203,10 +486,49 @@ static int find_in_directory(directory_ref dir, const u8 wanted[11],
             for (u32 offset = 0; offset < 512; offset += 32) {
                 u8 *entry = sector + offset;
                 if (entry[0] == 0) return 0;
-                if (entry[0] == 0xe5 || entry[11] == 0x0f || (entry[11] & 0x08)) continue;
-                u32 equal = 1;
-                for (u32 b = 0; b < 11; ++b) if (entry[b] != wanted[b]) equal = 0;
-                if (!equal) continue;
+                if (entry[11] == 0x0f) {
+                    u32 ordinal = entry[0] & 0x1fu;
+                    if (entry[0] & 0x40u) {
+                        for (u32 i = 0; i < 260u; ++i) long_name_utf16[i] = 0xffffu;
+                        long_name_utf16[259] = 0;
+                        long_name[0] = '\0';
+                        lfn_expected = ordinal;
+                        lfn_sum = entry[13];
+                        lfn_valid = ordinal != 0 && ordinal <= 20;
+                    } else if (!lfn_valid || ordinal == 0 || ordinal != lfn_expected - 1u ||
+                               entry[13] != lfn_sum) {
+                        lfn_valid = 0;
+                    }
+                    if (lfn_valid) {
+                        lfn_slot_copy(entry, long_name_utf16);
+                        lfn_expected = ordinal - 1u;
+                    }
+                    continue;
+                }
+                if (entry[0] == 0xe5 || (entry[11] & 0x08)) {
+                    for (u32 i = 0; i < 260u; ++i) long_name_utf16[i] = 0xffffu;
+                    long_name_utf16[259] = 0;
+                    long_name[0] = '\0';
+                    lfn_expected = 0;
+                    lfn_valid = 0;
+                    continue;
+                }
+                int equal = 0;
+                if (short_name) {
+                    equal = 1;
+                    for (u32 b = 0; b < 11; ++b) if (entry[b] != wanted[b]) equal = 0;
+                }
+                if (!equal && lfn_valid && lfn_expected == 0 &&
+                    lfn_checksum(entry) == lfn_sum && lfn_utf8_copy(long_name_utf16, long_name))
+                    equal = fold_name_equal(long_name, component);
+                if (!equal) {
+                    for (u32 i = 0; i < 260u; ++i) long_name_utf16[i] = 0xffffu;
+                    long_name_utf16[259] = 0;
+                    long_name[0] = '\0';
+                    lfn_expected = 0;
+                    lfn_valid = 0;
+                    continue;
+                }
                 *cluster = get16(entry + 26);
                 *is_dir = (entry[11] & 0x10) != 0;
                 if (file_size) *file_size = get32(entry + 28);
@@ -229,7 +551,7 @@ static int resolve_directory(const char *path, directory_ref *result) {
     result->cluster = 0;
     u32 i = path[0] == '/' ? 1 : 0;
     while (path[i]) {
-        char component[13];
+        char component[64];
         u32 length = 0;
         while (path[i] && path[i] != '/') {
             if (length >= sizeof(component) - 1) return 0;
@@ -240,11 +562,9 @@ static int resolve_directory(const char *path, directory_ref *result) {
         component[length] = '\0';
         if ((length == 1 && component[0] == '.') ||
             (length == 2 && component[0] == '.' && component[1] == '.')) return 0;
-        u8 wanted[11];
-        if (!make_short_name(component, wanted)) return 0;
         u16 cluster = 0;
         int is_dir = 0;
-        int found = find_in_directory(*result, wanted, &cluster, &is_dir, 0);
+        int found = find_in_directory(*result, component, &cluster, &is_dir, 0);
         if (found != 1 || !is_dir || cluster < 2) return 0;
         result->root = 0;
         result->cluster = cluster;
@@ -367,11 +687,14 @@ listed:
     return (int)count;
 }
 
+static int transfer_fixed_file(u16 first_cluster, zx_u32 file_size,
+                               void *buffer, int write);
+
 int fat16_read_app(const char *path, void *buffer, zx_u32 capacity, zx_u32 *size) {
     const char *relative;
     if (!path || !select_path_volume(path, &relative) || !ready || relative[0] != '/' || !buffer || !size) return 0;
     path = relative;
-    char parent_path[64], component[13];
+    char parent_path[64], component[64], lookup_component[64];
     u32 path_length = 0, last_slash = 0;
     while (path[path_length] && path_length < sizeof(parent_path) - 1) {
         if (path[path_length] == '/') last_slash = path_length;
@@ -386,23 +709,25 @@ int fat16_read_app(const char *path, void *buffer, zx_u32 capacity, zx_u32 *size
     for (u32 i = 0; i < component_length; ++i) component[i] = path[last_slash + 1 + i];
     component[component_length] = '\0';
 
-    u8 wanted[11];
     int has_extension = 0;
     for (u32 i = 0; i < component_length; ++i)
         if (component[i] == '.') has_extension = 1;
+    if (!has_extension && component_length == 0) return 0;
+    for (u32 i = 0; i <= component_length; ++i) lookup_component[i] = component[i];
     if (!has_extension) {
-        /* A bare app name is shorthand for NAME.ELF. */
-        if (component_length == 0 || component_length > 8) return 0;
-        for (u32 i = 0; i < 11; ++i) wanted[i] = ' ';
-        for (u32 i = 0; i < component_length; ++i) {
-            char ch = component[i];
-            if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
-            wanted[i] = (u8)ch;
-        }
-        wanted[8] = 'E'; wanted[9] = 'L'; wanted[10] = 'F';
+        if (component_length > sizeof(lookup_component) - 5) return 0;
+        lookup_component[component_length] = '.';
+        lookup_component[component_length + 1] = 'E';
+        lookup_component[component_length + 2] = 'L';
+        lookup_component[component_length + 3] = 'F';
+        lookup_component[component_length + 4] = '\0';
     } else {
-        if (!make_short_name(component, wanted) || wanted[8] != 'E' ||
-            wanted[9] != 'L' || wanted[10] != 'F') return 0;
+        u32 dot = component_length - 1;
+        while (dot && component[dot] != '.') --dot;
+        if (component_length - dot != 4 || fold_ascii(component[dot]) != '.' ||
+            fold_ascii(component[dot + 1]) != 'E' ||
+            fold_ascii(component[dot + 2]) != 'L' ||
+            fold_ascii(component[dot + 3]) != 'F') return 0;
     }
 
     directory_ref parent;
@@ -410,30 +735,10 @@ int fat16_read_app(const char *path, void *buffer, zx_u32 capacity, zx_u32 *size
     u16 file_cluster = 0;
     int is_dir = 0;
     zx_u32 file_size = 0;
-    if (find_in_directory(parent, wanted, &file_cluster, &is_dir, &file_size) != 1 ||
+    if (find_in_directory(parent, lookup_component, &file_cluster, &is_dir, &file_size) != 1 ||
         is_dir || file_cluster < 2 || file_size == 0 || file_size > capacity) return 0;
 
-    u8 *out = (u8 *)buffer;
-    zx_u32 copied = 0;
-    zx_u32 max_clusters = (file_size + (zx_u32)sectors_per_cluster * 512 - 1) /
-                          ((zx_u32)sectors_per_cluster * 512) + 1;
-    for (zx_u32 c = 0; c < max_clusters && copied < file_size; ++c) {
-        if (file_cluster < 2 || file_cluster >= 0xfff0) return 0;
-        zx_u32 first_sector = data_lba + (zx_u32)(file_cluster - 2) * sectors_per_cluster;
-        for (u32 s = 0; s < sectors_per_cluster && copied < file_size; ++s) {
-            if (!read_relative(first_sector + s, sector)) return 0;
-            u32 amount = file_size - copied;
-            if (amount > 512) amount = 512;
-            for (u32 b = 0; b < amount; ++b) out[copied + b] = sector[b];
-            copied += amount;
-        }
-        if (copied < file_size) {
-            u16 next;
-            if (!next_cluster(file_cluster, &next) || next >= 0xfff8) return 0;
-            file_cluster = next;
-        }
-    }
-    if (copied != file_size) return 0;
+    if (!transfer_fixed_file(file_cluster, file_size, buffer, 0)) return 0;
     *size = file_size;
     return 1;
 }
@@ -485,7 +790,7 @@ static int find_file_path(const char *path, u16 *cluster, zx_u32 *file_size) {
         ++path_length;
     }
     if (path[path_length] || path_length == 0 || last_slash + 1 >= path_length) return 0;
-    char parent_path[64], component[13];
+    char parent_path[64], component[64];
     u32 parent_length = last_slash == 0 ? 1 : last_slash;
     for (u32 i = 0; i < parent_length; ++i) parent_path[i] = path[i];
     parent_path[parent_length] = '\0';
@@ -493,12 +798,10 @@ static int find_file_path(const char *path, u16 *cluster, zx_u32 *file_size) {
     if (component_length >= sizeof(component)) return 0;
     for (u32 i = 0; i < component_length; ++i) component[i] = path[last_slash + 1 + i];
     component[component_length] = '\0';
-    u8 wanted[11];
-    if (!make_short_name(component, wanted)) return 0;
     directory_ref parent;
     if (!resolve_directory(parent_path, &parent)) return 0;
     int is_dir = 0;
-    int found = find_in_directory(parent, wanted, cluster, &is_dir, file_size);
+    int found = find_in_directory(parent, component, cluster, &is_dir, file_size);
     return found == 1 && !is_dir &&
            (*file_size == 0 ? *cluster == 0 : *cluster >= 2);
 }

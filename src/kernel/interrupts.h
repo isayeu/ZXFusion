@@ -4,6 +4,7 @@
 #include "../boot/bootinfo.h"
 
 void interrupts_init(void);
+void interrupts_enable_irq(unsigned int line);
 zx_u64 irq_dispatch(zx_u64 vector, zx_u64 frame_pointer);
 zx_u64 timer_ticks(void);
 zx_u64 scheduler_tick(zx_u64 frame_pointer);

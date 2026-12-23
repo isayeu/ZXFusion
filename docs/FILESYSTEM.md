@@ -3,6 +3,9 @@
 ZX Fusion uses one root namespace. Its layout follows common Unix/Linux
 conventions while the current on-disk implementation remains a small FAT16
 filesystem, not a Linux filesystem or POSIX environment.
+The storage stack is part of the modern general-purpose OS track; a block
+cache, asynchronous I/O, journaling, ownership/permissions and newer
+filesystems are on the roadmap.
 
 | Path | Purpose |
 | --- | --- |

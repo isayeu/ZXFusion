@@ -38,6 +38,7 @@ static volatile u8 *abar;
 static volatile u8 *disk_port;
 static volatile u8 *disk_ports[HBA_PORTS];
 static unsigned int disks_found;
+static unsigned int ahci_irq_number = 0xffu;
 static void debug_write(const char *text) {
     while (*text) { u8 c = (u8)*text++; __asm__ __volatile__("outb %0, $0xe9" : : "a"(c)); }
 }
@@ -84,6 +85,7 @@ static int wait_clear(volatile u8 *port, u32 offset, u32 mask) {
 int ahci_init(void) {
     disks_found = 0;
     disk_port = 0;
+    ahci_irq_number = 0xffu;
     u8 found_bus = 0, found_device = 0, found_function = 0;
     int found = 0;
     /* Initial platform support: devices on the root PCI bus (Q35/i440FX). */
@@ -103,7 +105,13 @@ int ahci_init(void) {
     if (!found) return 0;
 
     u32 command_reg = pci_read(found_bus, found_device, found_function, 4);
-    pci_write(found_bus, found_device, found_function, 4, command_reg | 0x00000006u);
+    pci_write(found_bus, found_device, found_function, 4,
+              (command_reg | 0x00000006u) & ~(1u << 10));
+    u32 irq_line = pci_read(found_bus, found_device, found_function, 0x3c);
+    if ((irq_line & 0xffu) < 16u) ahci_irq_number = irq_line & 0xffu;
+    debug_write("ZX Fusion: AHCI IRQ line=0x");
+    debug_hex(ahci_irq_number);
+    debug_write("\r\n");
     u32 bar = pci_read(found_bus, found_device, found_function, 0x24);
     zx_u64 address = (zx_u64)(bar & ~0x0fu);
     if ((bar & 1u) || address == 0 || address == 0xfffffff0u) return 0;
@@ -116,7 +124,8 @@ int ahci_init(void) {
             if ((mmio_read(abar, 0x28) & 0x11u) == 0) break;
     }
     u32 ghc = mmio_read(abar, 4);
-    mmio_write(abar, 4, ghc | 0x80000000u);
+    mmio_write(abar, 4, ghc | 0x80000002u);
+    mmio_write(abar, 8, 0xffffffffu);
     u32 implemented = mmio_read(abar, 0x0c);
     for (u32 i = 0; i < HBA_PORTS; ++i) {
         if ((implemented & (1u << i)) == 0) continue;
@@ -137,6 +146,8 @@ int ahci_init(void) {
         for (u32 wait = 0; wait < 100000; ++wait)
             if (mmio_read(port, 0x18) & (1u << 14)) break;
         mmio_write(port, 0x18, mmio_read(port, 0x18) | 1u);
+        mmio_write(port, 0x10, 0xffffffffu);
+        mmio_write(port, 0x14, mmio_read(port, 0x14) | 1u);
         int command_engine_started = 0;
         for (u32 wait = 0; wait < 100000; ++wait) {
             if (mmio_read(port, 0x18) & (1u << 15)) { command_engine_started = 1; break; }
@@ -149,6 +160,21 @@ int ahci_init(void) {
 }
 
 unsigned int ahci_disk_count(void) { return disks_found; }
+
+unsigned int ahci_irq_line(void) { return ahci_irq_number; }
+
+void ahci_irq(void) {
+    if (!abar) return;
+    u32 global = mmio_read(abar, 0x08);
+    if (!global) return;
+    for (u32 i = 0; i < HBA_PORTS; ++i) {
+        if (!(global & (1u << i))) continue;
+        volatile u8 *port = abar + 0x100 + i * 0x80;
+        u32 status = mmio_read(port, 0x10);
+        if (status) mmio_write(port, 0x10, status);
+    }
+    mmio_write(abar, 0x08, global);
+}
 
 int ahci_read_sector_on(unsigned int disk, zx_u64 lba, void *buffer) {
     if (disk >= disks_found) return 0;

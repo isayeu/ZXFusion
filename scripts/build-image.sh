@@ -15,6 +15,7 @@ APP_PROTECT="$BUILD_DIR/PROTECT.ELF"
 APP_PROCESS_DEMO="$BUILD_DIR/PROCS.ELF"
 APP_SSHD="$BUILD_DIR/SSHD.ELF"
 APP_ZX48="$BUILD_DIR/ZX48.ELF"
+APP_PLAYWAV="$BUILD_DIR/PLAYWAV.ELF"
 HISTORY_FILE="$BUILD_DIR/SHELL.HST"
 SSHD_LOG_FILE="$BUILD_DIR/SSHD.LOG"
 ZX48_LOG_FILE="$BUILD_DIR/ZX48.LOG"
@@ -31,7 +32,7 @@ for tool in sfdisk mkfs.fat mmd mcopy flock; do
   fi
 done
 
-if [[ ! -f "$EFI_APP" || ! -f "$KERNEL_BIN" || ! -f "$APP_HELLO" || ! -f "$APP_BASIC" || ! -f "$APP_DRAW" || ! -f "$APP_ZXFM" || ! -f "$APP_PROTECT" || ! -f "$APP_PROCESS_DEMO" || ! -f "$APP_SSHD" || ! -f "$APP_ZX48" ]]; then
+if [[ ! -f "$EFI_APP" || ! -f "$KERNEL_BIN" || ! -f "$APP_HELLO" || ! -f "$APP_BASIC" || ! -f "$APP_DRAW" || ! -f "$APP_ZXFM" || ! -f "$APP_PROTECT" || ! -f "$APP_PROCESS_DEMO" || ! -f "$APP_SSHD" || ! -f "$APP_ZX48" || ! -f "$APP_PLAYWAV" ]]; then
   echo "UEFI loader, kernel or native app images not found; run 'make image' first." >&2
   exit 1
 fi
@@ -232,6 +233,7 @@ mcopy -o -i "$IMAGE_PARTITION" "$APP_PROTECT" ::/USR/BIN/PROTECT.ELF
 mcopy -o -i "$IMAGE_PARTITION" "$APP_PROCESS_DEMO" ::/USR/BIN/PROCS.ELF
 mcopy -o -i "$IMAGE_PARTITION" "$APP_SSHD" ::/USR/BIN/SSHD.ELF
 mcopy -o -i "$IMAGE_PARTITION" "$APP_ZX48" ::/USR/BIN/ZX48.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_PLAYWAV" ::/USR/BIN/PLAYWAV.ELF
 if [[ -f "$SSHD_LOG_FILE" ]]; then
   mcopy -o -i "$IMAGE_PARTITION" "$SSHD_LOG_FILE" ::/VAR/LOG/SSHD.LOG
 fi

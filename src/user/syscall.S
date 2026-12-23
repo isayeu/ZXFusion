@@ -331,6 +331,20 @@ zx_spectrum_take_path:
     int $0x80
     ret
 
+.global zx_playwav_open
+.type zx_playwav_open, @function
+zx_playwav_open:
+    movq $ZX_SYS_PLAYWAV_OPEN, %rax
+    int $0x80
+    ret
+
+.global zx_playwav_take_path
+.type zx_playwav_take_path, @function
+zx_playwav_take_path:
+    movq $ZX_SYS_PLAYWAV_TAKE_PATH, %rax
+    int $0x80
+    ret
+
 .global zx_file_manager_save
 .type zx_file_manager_save, @function
 zx_file_manager_save:
@@ -517,6 +531,34 @@ zx_gfx_border:
     int $0x80
     ret
 
+.global zx_gfx_border_raster
+.type zx_gfx_border_raster, @function
+zx_gfx_border_raster:
+    movq $ZX_SYS_GFX_BORDER_RASTER, %rax
+    int $0x80
+    ret
+
+.global zx_gfx_border_raster_detail
+.type zx_gfx_border_raster_detail, @function
+zx_gfx_border_raster_detail:
+    movq $ZX_SYS_GFX_BORDER_RASTER_DETAIL, %rax
+    int $0x80
+    ret
+
+.global zx_gfx_border_raster_full
+.type zx_gfx_border_raster_full, @function
+zx_gfx_border_raster_full:
+    movq $ZX_SYS_GFX_BORDER_RASTER_FULL, %rax
+    int $0x80
+    ret
+
+.global zx_gfx_scale
+.type zx_gfx_scale, @function
+zx_gfx_scale:
+    movq $ZX_SYS_GFX_SCALE, %rax
+    int $0x80
+    ret
+
 .global zx_gfx_cursor
 .type zx_gfx_cursor, @function
 zx_gfx_cursor:
@@ -560,6 +602,27 @@ zx_beep:
 .type zx_tone, @function
 zx_tone:
     movq $ZX_SYS_TONE, %rax
+    int $0x80
+    ret
+
+.global zx_pcm_write
+.type zx_pcm_write, @function
+zx_pcm_write:
+    movq $ZX_SYS_PCM_WRITE, %rax
+    int $0x80
+    ret
+
+.global zx_pcm_pending
+.type zx_pcm_pending, @function
+zx_pcm_pending:
+    movq $ZX_SYS_PCM_PENDING, %rax
+    int $0x80
+    ret
+
+.global zx_pcm_stop
+.type zx_pcm_stop, @function
+zx_pcm_stop:
+    movq $ZX_SYS_PCM_STOP, %rax
     int $0x80
     ret
 

@@ -112,6 +112,15 @@
 #define ZX_SYS_FILE_WRITE 83
 #define ZX_SYS_FILE_SEEK 84
 #define ZX_SYS_FILE_CLOSE 85
+#define ZX_SYS_PCM_WRITE 86
+#define ZX_SYS_PCM_PENDING 87
+#define ZX_SYS_PCM_STOP 88
+#define ZX_SYS_PLAYWAV_OPEN 89
+#define ZX_SYS_PLAYWAV_TAKE_PATH 90
+#define ZX_SYS_GFX_BORDER_RASTER 91
+#define ZX_SYS_GFX_BORDER_RASTER_DETAIL 92
+#define ZX_SYS_GFX_BORDER_RASTER_FULL 93
+#define ZX_SYS_GFX_SCALE 94
 #define ZX_O_READ 1u
 #define ZX_O_WRITE 2u
 #define ZX_O_CREATE 4u
@@ -130,5 +139,20 @@
 #define ZX_SYS_PTY_BUFFER_MAX 4096
 #define ZX_SYS_NET_BUFFER_MAX 512
 #define ZX_SYS_RANDOM_MAX 256
+#define ZX_SYS_PCM_MAX_SAMPLES 1024
+#define ZX_BORDER_DETAIL_SAMPLES 24u
+#define ZX_BORDER_SCAN_STRIDE 228u
+#define ZX_BORDER_FULL_LINES 312u
+
+#ifndef __ASSEMBLER__
+typedef struct __attribute__((packed)) {
+    unsigned int first_line;
+    unsigned int total_lines;
+    unsigned int line_len;
+    unsigned char lines[ZX_BORDER_FULL_LINES];
+    unsigned char right[192];
+    unsigned char scan[ZX_BORDER_FULL_LINES * ZX_BORDER_SCAN_STRIDE];
+} zx_border_full_frame;
+#endif
 
 #endif

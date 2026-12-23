@@ -1,0 +1,4 @@
+#ifndef ZX_OGG_MATH_H
+#define ZX_OGG_MATH_H
+#define M_PI 3.14159265358979323846
+#endif

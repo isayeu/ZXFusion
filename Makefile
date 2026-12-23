@@ -13,7 +13,9 @@ KERNEL_ENTRY_OBJ := $(BUILD_DIR)/kernel-entry.o
 KERNEL_ISR_OBJ := $(BUILD_DIR)/kernel-interrupts.o
 KERNEL_DEVICES_OBJ := $(BUILD_DIR)/kernel-devices.o
 KERNEL_AHCI_OBJ := $(BUILD_DIR)/ahci.o
+KERNEL_AC97_OBJ := $(BUILD_DIR)/ac97.o
 KERNEL_FAT_OBJ := $(BUILD_DIR)/fat16.o
+KERNEL_UNICODE_OBJ := $(BUILD_DIR)/unicode-fold.o
 KERNEL_NET_OBJ := $(BUILD_DIR)/net.o
 DISK_IMAGE := $(BUILD_DIR)/ZXFusion.img
 APP_HELLO := $(BUILD_DIR)/HELLO.ELF
@@ -24,6 +26,16 @@ APP_PROTECT := $(BUILD_DIR)/PROTECT.ELF
 APP_PROCESS_DEMO := $(BUILD_DIR)/PROCS.ELF
 APP_SSHD := $(BUILD_DIR)/SSHD.ELF
 APP_ZX48 := $(BUILD_DIR)/ZX48.ELF
+APP_PLAYWAV := $(BUILD_DIR)/PLAYWAV.ELF
+OGG_TREMOR_SRCS := block.c codebook.c floor0.c floor1.c info.c mapping0.c \
+	mdct.c registry.c res012.c sharedbook.c synthesis.c window.c vorbisfile.c
+OGG_LIBOGG_SRCS := bitwise.c framing.c
+OGG_TREMOR_OBJS := $(patsubst %.c,$(BUILD_DIR)/ogg-%-user.o,$(OGG_TREMOR_SRCS))
+OGG_LIBOGG_OBJS := $(patsubst %.c,$(BUILD_DIR)/ogg-libogg-%-user.o,$(OGG_LIBOGG_SRCS))
+OGG_OBJS := $(OGG_TREMOR_OBJS) $(OGG_LIBOGG_OBJS) \
+	$(BUILD_DIR)/ogg-runtime-user.o $(BUILD_DIR)/ogg-decode-user.o
+HOST_OGG_SRCS := $(addprefix src/user/ogg/,$(OGG_TREMOR_SRCS)) \
+	$(addprefix src/user/ogg/libogg/src/,$(OGG_LIBOGG_SRCS))
 ZX48_LOG_OBJ := $(BUILD_DIR)/zx48-log-user.o
 USER_RUNTIME_OBJ := $(BUILD_DIR)/user-runtime.o
 USER_SYSCALL_OBJ := $(BUILD_DIR)/user-syscall.o
@@ -38,11 +50,11 @@ USER_SHA512_OBJ := $(BUILD_DIR)/sha512-user.o
 USER_ED25519_OBJ := $(BUILD_DIR)/ed25519-user.o
 USER_CHACHAPOLY_OBJ := $(BUILD_DIR)/ssh-chachapoly-user.o
 
-.PHONY: all image run crypto test-crypto test-sshd test-basic-numeric test-basic-snake test-basic-space test-zx48-interrupts test-z80-reference fpu-context-app clean
+.PHONY: all image run crypto test-crypto test-sshd test-basic-numeric test-basic-snake test-basic-space test-zx48-interrupts test-zx48-timing test-z80-reference test-z80-memory-wait test-z80-block-repeat-wait test-z80-io-wait test-fat16-app-read test-fat16-lfn-fold test-ay-mixer test-ay-stream test-beeper-mixer test-zx48-audio fpu-context-app clean
 
 all: image
 
-image: crypto $(EFI_APP) $(KERNEL_BIN) $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_SSHD) $(APP_ZX48)
+image: crypto $(EFI_APP) $(KERNEL_BIN) $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_SSHD) $(APP_ZX48) $(APP_PLAYWAV)
 	python3 scripts/make-z80-demo.py
 	./scripts/build-image.sh
 
@@ -95,6 +107,54 @@ test-sshd:
 		-o $(BUILD_DIR)/test-sshd-protocol
 	$(BUILD_DIR)/test-sshd-protocol
 
+test-ay-mixer:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user \
+		tests/ay-mixer.c src/user/ay_mixer.c -o $(BUILD_DIR)/test-ay-mixer
+	$(BUILD_DIR)/test-ay-mixer
+
+.PHONY: test-playwav
+test-playwav:
+	mkdir -p $(BUILD_DIR)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user/include tests/playwav.c -lm -o $(BUILD_DIR)/test-playwav
+	$(BUILD_DIR)/test-playwav
+
+test-ay-stream:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user \
+		tests/ay-stream.c src/user/ay_stream.c src/user/pcm_sink.c \
+		src/user/ay_mixer.c -o $(BUILD_DIR)/test-ay-stream
+	$(BUILD_DIR)/test-ay-stream
+
+test-beeper-mixer:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user \
+		tests/beeper-mixer.c src/user/beeper_mixer.c \
+		-o $(BUILD_DIR)/test-beeper-mixer
+	$(BUILD_DIR)/test-beeper-mixer
+
+test-zx48-audio:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+		-Isrc/user -Isrc/user/include tests/zx48-audio.c \
+		src/user/ay_mixer.c src/user/beeper_mixer.c src/user/pcm_sink.c \
+		src/user/z80/z80.c -Wl,--gc-sections \
+		-o $(BUILD_DIR)/test-zx48-audio
+	$(BUILD_DIR)/test-zx48-audio
+
+test-fat16-lfn-fold:
+	@mkdir -p $(BUILD_DIR)
+	python3 scripts/gen-unicode-fold.py $(BUILD_DIR)/unicode-fold.c
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/kernel -Isrc/abi \
+		tests/fat16-lfn-fold.c $(BUILD_DIR)/unicode-fold.c -o $(BUILD_DIR)/test-fat16-lfn-fold
+	$(BUILD_DIR)/test-fat16-lfn-fold
+
+test-z80-io-wait:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user \
+		tests/z80-io-wait.c src/user/z80/z80.c -o $(BUILD_DIR)/test-z80-io-wait
+	$(BUILD_DIR)/test-z80-io-wait
+
 .PHONY: test-zx48-tap-stream
 test-zx48-tap-stream:
 	@mkdir -p $(BUILD_DIR)
@@ -104,12 +164,36 @@ test-zx48-tap-stream:
 		-o $(BUILD_DIR)/test-zx48-tap-stream
 	$(BUILD_DIR)/test-zx48-tap-stream
 
+.PHONY: test-zx48-pulse
+test-zx48-pulse:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user \
+		tests/zx48-pulse.c src/user/zx48_pulse.c src/user/zx48_tzx.c \
+		src/user/zx48_tap.c -o $(BUILD_DIR)/test-zx48-pulse
+	$(BUILD_DIR)/test-zx48-pulse
+
+.PHONY: test-zx48-pulse-rom
+test-zx48-pulse-rom:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+		-Isrc/user -Isrc/user/include tests/zx48-pulse-rom.c \
+		src/user/z80/z80.c src/user/zx48_pulse.c src/user/zx48_tzx.c \
+		src/user/zx48_tap.c src/user/ay_mixer.c -Wl,--gc-sections \
+		-o $(BUILD_DIR)/test-zx48-pulse-rom
+	$(BUILD_DIR)/test-zx48-pulse-rom
+
 test-zx48-interrupts:
 	@mkdir -p $(BUILD_DIR)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user \
 		tests/zx48-interrupts.c src/user/z80/z80.c src/user/zx48_z80.c \
 		-o $(BUILD_DIR)/test-zx48-interrupts
 	$(BUILD_DIR)/test-zx48-interrupts
+
+test-zx48-timing:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user \
+		tests/zx48-timing.c -o $(BUILD_DIR)/test-zx48-timing
+	$(BUILD_DIR)/test-zx48-timing
 
 test-z80-reference:
 	@mkdir -p $(BUILD_DIR)
@@ -118,7 +202,42 @@ test-z80-reference:
 		-o $(BUILD_DIR)/z80test-runner
 	$(BUILD_DIR)/z80test-runner \
 		tests/fixtures/z80test/z80doc.tap \
-		tests/fixtures/z80test/z80docflags.tap
+		tests/fixtures/z80test/z80docflags.tap \
+		tests/fixtures/z80test/z80flags.tap \
+		tests/fixtures/z80test/z80full.tap \
+		tests/fixtures/z80test/z80ccf.tap \
+		 tests/fixtures/z80test/z80memptr.tap
+
+.PHONY: test-z80-memory-wait
+test-z80-memory-wait:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user \
+		tests/z80-memory-wait.c src/user/z80/z80.c \
+		-o $(BUILD_DIR)/test-z80-memory-wait
+	$(BUILD_DIR)/test-z80-memory-wait
+
+.PHONY: test-z80-internal-wait
+test-z80-internal-wait:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user \
+		tests/z80-internal-wait.c src/user/z80/z80.c \
+		-o $(BUILD_DIR)/test-z80-internal-wait
+	$(BUILD_DIR)/test-z80-internal-wait
+
+test-z80-block-repeat-wait:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user \
+		tests/z80-block-repeat-wait.c src/user/z80/z80.c \
+		-o $(BUILD_DIR)/test-z80-block-repeat-wait
+	$(BUILD_DIR)/test-z80-block-repeat-wait
+
+test-fat16-app-read:
+	@mkdir -p $(BUILD_DIR)
+	python3 scripts/gen-unicode-fold.py $(BUILD_DIR)/unicode-fold.c
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/kernel -Isrc/abi \
+		tests/fat16-app-read.c src/kernel/vfs.c src/kernel/fat16.c $(BUILD_DIR)/unicode-fold.c \
+		-o $(BUILD_DIR)/test-fat16-app-read
+	$(BUILD_DIR)/test-fat16-app-read $(BUILD_DIR)/ZXFusion.img
 
 test-basic-numeric:
 	@mkdir -p $(BUILD_DIR)
@@ -158,6 +277,7 @@ $(BUILD_DIR)/uefi.obj: src/boot/uefi.c src/boot/bootinfo.h
 $(KERNEL_OBJ): src/kernel/kernel.c src/kernel/memory.h src/kernel/elf64.h src/kernel/ahci.h src/kernel/fat16.h src/kernel/vfs.h src/kernel/net.h src/boot/bootinfo.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-Isrc/kernel \
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
 
@@ -295,13 +415,58 @@ $(APP_DRAW): $(BUILD_DIR)/draw-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(
 $(APP_ZXFM): $(BUILD_DIR)/zxfm-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
 	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/zxfm-user.o
 
+$(BUILD_DIR)/playwav-user.o: src/user/playwav.c src/user/include/zxos.h src/abi/syscall.h src/user/ogg/ogg_decode.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
+
+$(BUILD_DIR)/ogg-%-user.o: src/user/ogg/%.c src/user/ogg/libogg/include/ogg/ogg.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -w \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -DHAVE_ALLOCA_H \
+		-Isrc/user/ogg/compat -Isrc/user/ogg/libogg/include -Isrc/user/ogg \
+		-c $< -o $@
+
+$(BUILD_DIR)/ogg-libogg-%-user.o: src/user/ogg/libogg/src/%.c src/user/ogg/libogg/include/ogg/ogg.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -w \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -DHAVE_ALLOCA_H \
+		-Isrc/user/ogg/compat -Isrc/user/ogg/libogg/include -Isrc/user/ogg \
+		-c $< -o $@
+
+$(BUILD_DIR)/ogg-runtime-user.o: src/user/ogg/ogg_runtime.c src/user/ogg/compat/stdlib.h src/user/ogg/compat/string.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/ogg/compat -c $< -o $@
+
+$(BUILD_DIR)/ogg-decode-user.o: src/user/ogg/ogg_decode.c src/user/ogg/ogg_decode.h src/user/ogg/ivorbisfile.h src/user/ogg/ivorbiscodec.h src/user/ogg/libogg/include/ogg/ogg.h src/user/include/zxos.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/ogg/compat \
+		-Isrc/user/ogg/libogg/include -Isrc/user/ogg -Isrc/user/include \
+		-c $< -o $@
+
+$(APP_PLAYWAV): $(BUILD_DIR)/playwav-user.o $(OGG_OBJS) $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/playwav-user.o $(OGG_OBJS)
+
+$(BUILD_DIR)/host-oggdecode: tests/ogg-decode.c $(HOST_OGG_SRCS) src/user/ogg/ivorbisfile.h src/user/ogg/ivorbiscodec.h src/user/ogg/libogg/include/ogg/ogg.h
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -O2 -w -DHAVE_ALLOCA_H -DLITTLE_ENDIAN=1234 -DBIG_ENDIAN=4321 \
+		-DBYTE_ORDER=1234 -Isrc/user/ogg/libogg/include -Isrc/user/ogg \
+		$(HOST_OGG_SRCS) tests/ogg-decode.c -o $@ -lm
+
 $(APP_PROTECT): $(BUILD_DIR)/protect-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
 	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/protect-user.o
 
 $(APP_PROCESS_DEMO): $(BUILD_DIR)/process-demo-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
 	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/process-demo-user.o
 
-$(BUILD_DIR)/zx48-user.o: src/user/zx48.c src/user/zx48_tap_stream.h src/user/z80/z80.h src/user/zx48_timing.h src/user/zx48_tap.h src/user/zx48_pulse.h src/user/zx48_tzx.h src/user/zx48_z80.h src/user/zx48_log.h src/user/include/zxos.h src/abi/syscall.h
+$(BUILD_DIR)/zx48-user.o: src/user/zx48.c src/user/zx48_tap_stream.h src/user/z80/z80.h src/user/zx48_timing.h src/user/zx48_tap.h src/user/zx48_pulse.h src/user/zx48_tzx.h src/user/zx48_z80.h src/user/zx48_log.h src/user/include/zxos.h src/abi/syscall.h src/user/beeper_mixer.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
@@ -349,8 +514,24 @@ $(BUILD_DIR)/z80-core-user.o: src/user/z80/z80.c src/user/z80/z80.h
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -DZX_FREESTANDING -c $< -o $@
 
-$(APP_ZX48): $(ZX48_LOG_OBJ) $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/z80-core-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(ZX48_LOG_OBJ) $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/z80-core-user.o
+$(APP_ZX48): $(ZX48_LOG_OBJ) $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(BUILD_DIR)/ay-mixer-user.o $(BUILD_DIR)/beeper-mixer-user.o $(BUILD_DIR)/pcm-sink-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/z80-core-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(ZX48_LOG_OBJ) $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(BUILD_DIR)/ay-mixer-user.o $(BUILD_DIR)/beeper-mixer-user.o $(BUILD_DIR)/pcm-sink-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/z80-core-user.o
+
+$(BUILD_DIR)/ay-mixer-user.o: src/user/ay_mixer.c src/user/ay_mixer.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone -fno-pic -fno-pie -Isrc/user -c $< -o $@
+
+$(BUILD_DIR)/beeper-mixer-user.o: src/user/beeper_mixer.c src/user/beeper_mixer.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone -fno-pic -fno-pie -Isrc/user -c $< -o $@
+
+$(BUILD_DIR)/pcm-sink-user.o: src/user/pcm_sink.c src/user/pcm_sink.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone -fno-pic -fno-pie -Isrc/user -c $< -o $@
+
+$(BUILD_DIR)/ay-stream-user.o: src/user/ay_stream.c src/user/ay_stream.h src/user/pcm_sink.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone -fno-pic -fno-pie -Isrc/user -c $< -o $@
 
 $(BUILD_DIR)/sshd-user.o: src/user/sshd.c src/user/include/zxos.h src/abi/syscall.h src/user/crypto/ssh_chachapoly.h
 	@mkdir -p $(BUILD_DIR)
@@ -369,7 +550,7 @@ $(KERNEL_ISR_OBJ): src/kernel/interrupts.S
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -c $< -o $@
 
-$(KERNEL_DEVICES_OBJ): src/kernel/devices.c src/kernel/interrupts.h src/boot/bootinfo.h
+$(KERNEL_DEVICES_OBJ): src/kernel/devices.c src/kernel/interrupts.h src/kernel/ac97.h src/boot/bootinfo.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
@@ -381,9 +562,25 @@ $(KERNEL_AHCI_OBJ): src/kernel/ahci.c src/kernel/ahci.h src/boot/bootinfo.h
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
 
-$(KERNEL_FAT_OBJ): src/kernel/fat16.c src/kernel/fat16.h src/kernel/ahci.h src/boot/bootinfo.h
+$(KERNEL_AC97_OBJ): src/kernel/ac97.c src/kernel/ac97.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -c $< -o $@
+
+$(KERNEL_FAT_OBJ): src/kernel/fat16.c src/kernel/fat16.h src/kernel/ahci.h src/boot/bootinfo.h src/kernel/unicode_fold.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -c $< -o $@
+
+$(BUILD_DIR)/unicode-fold.c: scripts/gen-unicode-fold.py src/kernel/unicode_fold.h
+	@mkdir -p $(BUILD_DIR)
+	python3 scripts/gen-unicode-fold.py $@
+
+$(KERNEL_UNICODE_OBJ): $(BUILD_DIR)/unicode-fold.c src/kernel/unicode_fold.h src/boot/bootinfo.h
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-Isrc/kernel \
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
 
@@ -393,9 +590,9 @@ $(KERNEL_NET_OBJ): src/kernel/net.c src/kernel/net.h
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
 
-$(KERNEL_BIN): $(KERNEL_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_FAT_OBJ) $(BUILD_DIR)/vfs.o $(KERNEL_NET_OBJ) src/kernel/kernel.ld
+$(KERNEL_BIN): $(KERNEL_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_AC97_OBJ) $(KERNEL_FAT_OBJ) $(KERNEL_UNICODE_OBJ) $(BUILD_DIR)/vfs.o $(KERNEL_NET_OBJ) src/kernel/kernel.ld
 	$(LD_LLD) -T src/kernel/kernel.ld -nostdlib -o $(KERNEL_ELF) \
-		$(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_FAT_OBJ) $(BUILD_DIR)/vfs.o $(KERNEL_NET_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(KERNEL_OBJ)
+		$(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_AC97_OBJ) $(KERNEL_FAT_OBJ) $(KERNEL_UNICODE_OBJ) $(BUILD_DIR)/vfs.o $(KERNEL_NET_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(KERNEL_OBJ)
 	$(LLVM_OBJCOPY) -O binary $(KERNEL_ELF) $@
 
 $(EFI_APP): $(BUILD_DIR)/uefi.obj
@@ -407,8 +604,8 @@ run: image
 	./scripts/run-qemu.sh $(DISK_IMAGE)
 
 clean:
-	rm -f $(ZX48_LOG_OBJ) $(BUILD_DIR)/vfs.o
-	rm -f $(BUILD_DIR)/uefi.obj $(KERNEL_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(BUILD_DIR)/hello-user.o $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/draw-user.o $(BUILD_DIR)/mc-user.o $(BUILD_DIR)/MC.ELF $(BUILD_DIR)/zxfm-user.o $(BUILD_DIR)/protect-user.o $(BUILD_DIR)/process-demo-user.o $(BUILD_DIR)/sshd-user.o $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(BUILD_DIR)/z80-core-user.o $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_SSHD) $(APP_ZX48) $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_FAT_OBJ) \
+	rm -f $(ZX48_LOG_OBJ) $(BUILD_DIR)/vfs.o $(BUILD_DIR)/playwav-user.o $(OGG_OBJS) $(BUILD_DIR)/host-oggdecode
+	rm -f $(BUILD_DIR)/uefi.obj $(KERNEL_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(BUILD_DIR)/hello-user.o $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/draw-user.o $(BUILD_DIR)/mc-user.o $(BUILD_DIR)/MC.ELF $(BUILD_DIR)/zxfm-user.o $(BUILD_DIR)/protect-user.o $(BUILD_DIR)/process-demo-user.o $(BUILD_DIR)/sshd-user.o $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(BUILD_DIR)/beeper-mixer-user.o $(BUILD_DIR)/z80-core-user.o $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_SSHD) $(APP_ZX48) $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_FAT_OBJ) \
 		$(KERNEL_ELF) $(KERNEL_BIN) $(EFI_APP) $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(USER_SHA256_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) $(KERNEL_NET_OBJ)
 
 $(BUILD_DIR)/vfs.o: src/kernel/vfs.c src/kernel/vfs.h src/kernel/fat16.h src/abi/syscall.h

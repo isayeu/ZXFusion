@@ -4,6 +4,25 @@ This shortlist was reviewed on 2026-12-16 for the ZX Spectrum compatibility
 runtime and later system work. Before importing code, pin a source revision,
 keep its copyright/license text, and distinguish emulator code from ROM images
 and game data, which can have separate distribution terms.
+The modern-OS track is developed in parallel; this document records external
+references for both the Spectrum compatibility and the modern general-purpose OS
+work.
+
+## Audio decoder dependency added on 2026-12-22
+
+Ogg Vorbis playback in `PLAYWAV` now vendors two Xiph.Org projects under
+`src/user/ogg/`:
+
+- [Tremor](https://gitlab.xiph.org/xiph/tremor) at commit
+  `820fb3237ea81af44c9cc468c8b4e20128e3e5ad` (fixed-point Vorbis decoder,
+  BSD-style Xiph license in `COPYING`).
+- [libogg](https://gitlab.xiph.org/xiph/ogg) at commit
+  `06a5e0262cdc28aa4ae6797627a783b5010440f0` (Ogg framing/bitreader,
+  BSD-style Xiph license in `COPYING.libogg`).
+
+The sources are pinned, their license texts are retained, and the freestanding
+build uses the small compatibility layer in `src/user/ogg/`. No math library is
+required by the decoder.
 
 ## Review of the projects supplied on 2026-12-21
 
@@ -26,13 +45,10 @@ terms are suitable for ZX Fusion.
   fixtures in `tests/fixtures/z80test/` with its MIT notice. The new
   `tests/z80test-runner.c` can execute the TAP test programs against
   `src/user/z80/`. This is the highest-value item from the supplied links:
-  `z80doc`, `z80docflags`, and `z80flags` provide a repeatable CPU baseline.
-  The current run passes `z80doc` and `z80docflags`; it reports missing ED
-  opcode behavior and failures in `z80flags`, `z80full`, and `z80memptr`, so
-  those failures are tracked as compatibility work rather than hidden by the
-  build. Duplicate IM encodings, undefined ED NOP handling, and several
-  documented X/Y flag paths are now implemented; strict undocumented behavior
-  remains open.
+  `z80doc`, `z80docflags`, `z80flags`, `z80full`, `z80ccf`, and `z80memptr`
+  provide a repeatable CPU baseline. All six suites pass with the current
+  core. Duplicate IM encodings, undefined ED NOP handling, X/Y flag paths,
+  block-I/O P/V, Q, and MEMPTR behavior were corrected against this baseline.
 - [oisee/minz](https://github.com/oisee/minz) is a possible future Z80
   assembler/compiler toolchain for examples and developer tooling. It is not a
   runtime dependency and should be evaluated separately from the OS image.
@@ -56,9 +72,9 @@ terms are suitable for ZX Fusion.
   [fat_io_lib](https://github.com/ultraembedded/fat_io_lib), and
   [francois-berder/fat16](https://github.com/francois-berder/fat16) are useful
   comparisons for FAT32 and block-device tests. ZX Fusion keeps its current
-  VFS/FAT16 implementation while Spectrum compatibility is the priority. A
-  future filesystem port must preserve the project license and the existing
-  direct-file TAP path.
+  VFS/FAT16 implementation; a future filesystem port is part of the modern-OS
+  track and must preserve the project license and the existing direct-file TAP
+  path.
 
 ### Not selected for implementation
 
@@ -71,15 +87,21 @@ terms are suitable for ZX Fusion.
   unverified references in this review; no code or license claim is made from
   them.
 
-### Current priority derived from this review
+### Current priorities
 
-1. Complete the ED opcode and flags/memptr compatibility work identified by
-   the MIT `z80test` fixtures.
-2. Keep the host Z80 runner as a regression diagnostic and add it to the test
-   checklist once all currently selected suites pass.
-3. Then improve timing/AY behavior using a license-cleared chip reference.
-4. Evaluate FAT32/ext4 and a fuller network stack only after the Spectrum
-   runtime and SSHD remain stable.
+This list is scoped to external-code evaluation for the Z80/ZX48 work; it does
+not order the modern-OS track.
+
+1. The ED opcode/flags/MEMPTR work identified by the MIT `z80test` fixtures is
+   complete; keep the host runner as a regression check for all six suites.
+2. Use license-cleared references for the remaining ZX48 timing/peripheral
+   details and for machine-code/game coverage, including custom loaders.
+3. Unified beeper+AY PCM mixing, T-state beeper capture and the AC'97/PC-speaker
+   tests are complete; use the AY/chip references for any remaining audio
+   compatibility details and for broader machine-code coverage.
+4. The modern-OS track (SMP/threads, process ABI, security, storage, networking
+   and SSH) proceeds in parallel; FAT32/ext4 and a fuller network stack belong
+   there, not to a deferred Spectrum-only phase. See [TODO.md](TODO.md).
 
 ## Near-term Spectrum work
 
@@ -99,6 +121,20 @@ terms are suitable for ZX Fusion.
 4. [Ayumi](https://github.com/true-grue/ayumi) — MIT C AY-3-8910/YM2149
    emulation. Consider it when implementing Spectrum 128K sound, after ZX
    Fusion has a nonblocking audio output interface.
+
+## Audio-specific conclusion
+
+The AY references are useful for waveform semantics, envelope/noise timing, and
+the YM2149 clock divider. A QEMU WAV capture of `PLAYWAV` initially showed BDL
+descriptor bytes instead of queued PCM samples; the AC'97 BDL length unit was
+corrected using the QEMU/ICH documentation. The path now has queue drain/stop,
+bounded writes, completion IRQs, beeper+AY mixing and OGG decoding. ZX48's AY
+tone output now uses the standard `clock/(16*period)` square-wave rate; the
+earlier bit-24 gate produced an octave-low tone. Explicit PULSE/TZX waveform
+loading now covers custom EAR loaders; remaining Spectrum tape/audio work is
+broader TZX control-flow/direct-recording support and ULA/peripheral coverage.
+`libayemu`, `AY8912_ESP32`, `chips`, and `Ayumi` remain reference-only; their
+code is not copied into the freestanding image.
 
 Fuse remains an independent behavioral reference. See
 [FUSE_REFERENCE.md](FUSE_REFERENCE.md) for its GPL and ROM-license boundary.

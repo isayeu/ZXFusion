@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="$ROOT_DIR/build"
-VDISK_DIR="$ROOT_DIR/vdisk"
+VDISK_DIR="${ZXFUSION_VDISK_DIR:-$ROOT_DIR/vdisk}"
 OVMF_CODE="${OVMF_CODE:-/usr/share/edk2/x64/OVMF_CODE.4m.fd}"
 OVMF_VARS_TEMPLATE="${OVMF_VARS_TEMPLATE:-/usr/share/edk2/x64/OVMF_VARS.4m.fd}"
 OVMF_VARS="$BUILD_DIR/OVMF_VARS.4m.fd"
@@ -11,6 +11,8 @@ SERIAL_LOG="${ZXFUSION_SERIAL_LOG:-$BUILD_DIR/qemu-serial.log}"
 DEBUG_LOG="${ZXFUSION_DEBUG_LOG:-$BUILD_DIR/qemu-debug.log}"
 QMP_SOCKET="${ZXFUSION_QMP_SOCKET:-$BUILD_DIR/qmp.sock}"
 PCSPK_AUDIO_DRIVER="${ZXFUSION_AUDIO_DRIVER:-pa}"
+PCM_DEVICE="${ZXFUSION_PCM_DEVICE:-ac97}"
+AUDIO_WAV_PATH="${ZXFUSION_AUDIO_WAV:-$BUILD_DIR/qemu-audio.wav}"
 SSH_HOST_PORT="${ZXFUSION_SSH_HOST_PORT:-2322}"
 NET_HOST_PORT="${ZXFUSION_NET_HOST_PORT:-2307}"
 SSH_REMOTE_HOST_PORT="${ZXFUSION_SSH_REMOTE_HOST_PORT:-24443}"
@@ -25,8 +27,12 @@ for port_name in SSH_HOST_PORT NET_HOST_PORT SSH_REMOTE_HOST_PORT SSH_REMOTE_DYN
 done
 
 case "$PCSPK_AUDIO_DRIVER" in
-  pa|pipewire|alsa|sdl|none) ;;
-  *) echo "Unsupported ZXFUSION_AUDIO_DRIVER: $PCSPK_AUDIO_DRIVER (use pa, pipewire, alsa, sdl, or none)." >&2; exit 2 ;;
+  pa|pipewire|alsa|sdl|none|wav) ;;
+  *) echo "Unsupported ZXFUSION_AUDIO_DRIVER: $PCSPK_AUDIO_DRIVER (use pa, pipewire, alsa, sdl, wav, or none)." >&2; exit 2 ;;
+esac
+case "$PCM_DEVICE" in
+  none|ac97) ;;
+  *) echo "Unsupported ZXFUSION_PCM_DEVICE: $PCM_DEVICE (use none or ac97)." >&2; exit 2 ;;
 esac
 
 if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
@@ -85,7 +91,6 @@ fi
 
 QEMU_ARGS=(
   -machine "q35,accel=$ACCEL,pcspk-audiodev=pcspk"
-  -audiodev "$PCSPK_AUDIO_DRIVER,id=pcspk"
   -cpu "$CPU"
   -smp 2
   -m 2048
@@ -96,6 +101,16 @@ QEMU_ARGS=(
   -debugcon "file:$DEBUG_LOG"
   -global isa-debugcon.iobase=0xe9
 )
+
+if [[ "$PCSPK_AUDIO_DRIVER" == "wav" ]]; then
+  QEMU_ARGS+=(-audiodev "wav,id=pcspk,path=$AUDIO_WAV_PATH")
+else
+  QEMU_ARGS+=(-audiodev "$PCSPK_AUDIO_DRIVER,id=pcspk")
+fi
+
+if [[ "$PCM_DEVICE" == "ac97" ]]; then
+  QEMU_ARGS+=(-device "ac97,audiodev=pcspk")
+fi
 
 QEMU_ARGS+=(-monitor none -qmp "unix:$QMP_SOCKET,server=on,wait=off")
 

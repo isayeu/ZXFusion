@@ -1,6 +1,8 @@
 #ifndef ZXOS_H
 #define ZXOS_H
 
+#include <stdint.h>
+
 #include "../../abi/syscall.h"
 
 #define ZX_CONSOLE_PRINT_OVER 0x0100u
@@ -111,6 +113,10 @@ int zx_basic_take_path(char *buffer, zx_size_t capacity);
 int zx_spectrum_open(const char *path);
 /* Consume the Spectrum file path when ZX48 starts; zero for manual launch. */
 int zx_spectrum_take_path(char *buffer, zx_size_t capacity);
+/* Ask the system to play a WAV/OGG file in PLAYWAV after this application exits. */
+int zx_playwav_open(const char *path);
+/* Consume the audio path when PLAYWAV starts; zero selects the default file. */
+int zx_playwav_take_path(char *buffer, zx_size_t capacity);
 /* Preserve file-manager navigation across an opened BASIC or Spectrum file. */
 int zx_file_manager_save(const void *state, zx_size_t length);
 int zx_file_manager_restore(void *state, zx_size_t capacity);
@@ -179,6 +185,21 @@ int zx_file_close(int fd);
 int zx_game_controls(void);
 int zx_gfx_colors(int ink, int paper);
 int zx_gfx_border(int color);
+/* Paint one border colour per Spectrum scanline. lines holds total_lines
+ * entries starting at scanline 0; right holds the right-border colour of the
+ * 192 visible lines starting at first_line. */
+int zx_gfx_border_raster(const unsigned char *lines, const unsigned char *right,
+                         unsigned int first_line, unsigned int total_lines);
+/* Sub-scanline border detail: left_detail/right_detail hold 24 samples per
+ * visible line. layout = first_line | (total_lines << 8) | (samples << 17);
+ * total_lines occupies 9 bits. */
+int zx_gfx_border_raster_detail(const unsigned char *lines,
+                                const unsigned char *right,
+                                const unsigned char *detail,
+                                unsigned int layout);
+int zx_gfx_border_raster_full(const zx_border_full_frame *frame);
+/* 0 restores the automatic bitmap scale; nonzero requests a fixed scale. */
+int zx_gfx_scale(unsigned int scale);
 /* Draw ASCII or UDG text at 32x24 Spectrum character coordinates. flags bit 0 is OVER and bit 1 is FLASH. */
 int zx_gfx_text_at(unsigned int column, unsigned int row, const char *text,
                    zx_size_t length, unsigned int flags);
@@ -189,6 +210,14 @@ int zx_gfx_style(int bright, int inverse);
 int zx_beep(unsigned int frequency_hz, unsigned int ticks);
 /* Set a continuous PC-speaker tone without blocking; 0 silences this process's tone. */
 int zx_tone(unsigned int frequency_hz);
+/* Queue signed mono PCM samples for the system audio backend; the kernel
+ * duplicates each sample into an AC'97 stereo frame. Returns the
+ * number of samples accepted, 0 when the bounded ring is full, or -1. */
+int zx_pcm_write(const int16_t *samples, unsigned int count);
+/* Return nonzero while queued PCM is still being played. */
+int zx_pcm_pending(void);
+/* Stop PCM and clear all queued audio. */
+int zx_pcm_stop(void);
 /* Show a crosshair overlay; use x=y=-1 to hide it. */
 int zx_gfx_cursor(int x, int y, int color);
 

@@ -1,47 +1,95 @@
 # ZX Fusion
 
-**An experimental x86-64 operating system whose compatibility target is the
-ZX Spectrum, organized as a general-purpose system with Linux-like hierarchy
-and operating principles.** ZX Fusion boots through UEFI into its own kernel
-and shell. It includes a native BASIC interpreter, FAT16 storage, a two-panel
-file manager, a 256×192 graphics mode, and PC-speaker sound. Full Spectrum
-compatibility is a project goal, not current functionality: the Z80 runtime
-can execute 48K/128K `.SNA` and `.Z80` snapshots and directly load standard
-CODE `.TAP` blocks. AY (including standard 48K expansions in `.Z80` snapshots)
-has a single-voice PC-speaker fallback; full AY mixing
-and several peripherals are still missing.
+**An experimental modern x86-64 operating system with a ZX Spectrum
+compatibility subsystem, organized as a general-purpose system with Linux-like
+hierarchy and operating principles.** ZX Fusion is not only a Spectrum runtime:
+the kernel provides ring-3 process isolation, private address spaces, NX and
+read-only kernel pages, preemptive scheduling, UEFI boot, PCI device discovery
+and drivers, a VFS with mount points and process-owned streaming handles, and a
+TCP/IP stack, with SSH implemented as a user-space server.
+It also includes a native BASIC interpreter, FAT16 storage, a two-panel file
+manager, a 256×192 graphics mode, and PC-speaker sound. Full Spectrum
+compatibility is a project goal, not current functionality: the Z80 runtime can
+execute 48K/128K `.SNA` and `.Z80` snapshots and directly load standard CODE
+`.TAP` blocks. AY (including standard 48K expansions in `.Z80` snapshots) now
+runs through a three-channel PCM mixer together with a T-state-timed 1-bit
+beeper; without AC'97 the earlier single-voice PC-speaker fallback remains.
+Several peripherals, additional Spectrum models and remaining ULA timing
+details are still missing. The modern-OS
+roadmap includes process ABI v2, IPC, SMP/threads, user permissions,
+ACPI/power management, security hardening and a richer storage stack.
 
-**ZX Fusion — экспериментальная ОС для x86-64, цель совместимости которой —
-ZX Spectrum, а иерархия и принципы организации системы близки к Linux.** Она
-загружается через UEFI в собственное ядро и оболочку. В проект входят
-интерпретатор BASIC, FAT16, двухпанельный файловый менеджер, графический режим
-256×192 и звук через PC speaker. Полная совместимость со Spectrum — цель, а не
-текущее состояние: среда Z80 запускает снимки 48K/128K `.SNA` и `.Z80` и
-напрямую загружает стандартные блоки CODE из `.TAP`. Для AY есть одноголосное
-приближение через PC speaker; полное сведение каналов и часть периферии пока
-не реализованы.
+**Экспериментальная современная ОС для x86-64 с подсистемой совместимости
+ZX Spectrum, организованная как система общего назначения с иерархией и
+принципами, близкими к Linux.** ZX Fusion — не только среда Spectrum: ядро
+обеспечивает ring-3 изоляцию процессов, приватные адресные пространства, NX и
+read-only страницы ядра, вытесняющее планирование, UEFI-загрузку, обнаружение и
+драйверы PCI-устройств, VFS с точками монтирования и потоковыми файловыми
+дескрипторами, принадлежащими процессам, а также стек TCP/IP; SSH реализован
+как пользовательский сервер. В систему также входят интерпретатор BASIC, FAT16,
+двухпанельный файловый менеджер, графический режим 256×192 и звук через
+PC speaker. Полная совместимость со Spectrum — цель, а не текущее состояние:
+среда Z80 запускает снимки 48K/128K `.SNA` и `.Z80` и напрямую загружает
+стандартные блоки CODE из `.TAP`. AY (включая штатные 48K-расширения в `.Z80`)
+теперь сводится в трёхканальный PCM-микс вместе с T-state-точным 1-битным
+beeper; без AC'97 остаётся прежний одноголосный PC-speaker fallback. Часть
+периферии, дополнительные модели Spectrum и оставшаяся точность ULA всё ещё
+отсутствуют. В планах современной
+ОС — process ABI v2, IPC, SMP/потоки, права пользователей, ACPI/управление
+питанием, усиление безопасности и более развитый стек хранения.
 
 ## Design direction / Направление развития
 
 ZX Fusion combines two goals: preserve the ZX Spectrum software and hardware
-environment, while presenting it inside a structured operating system. The
-Spectrum defines the machine personality and compatibility contract; Linux is
-the reference for the system hierarchy and workflow: a root-based file tree,
-mounted volumes, commands and applications, independent processes, and clear
-kernel/user boundaries. This does not imply Linux ABI or POSIX compatibility.
+environment, while presenting it inside a modern general-purpose operating
+system. The Spectrum defines the machine personality and compatibility
+contract; Linux is the reference for the system hierarchy and workflow: a
+root-based file tree, mounted volumes, commands and applications, independent
+processes, and clear kernel/user boundaries. This does not imply Linux ABI or
+POSIX compatibility.
 
 Совмещаем две цели: сохранить среду программ и устройств ZX Spectrum и
-предоставить её внутри полноценной структурированной ОС. Spectrum задаёт
+предоставить её внутри современной ОС общего назначения. Spectrum задаёт
 совместимое окружение; Linux служит ориентиром для иерархии и принципов работы:
 корневое дерево файлов, подключаемые тома, команды и приложения, отдельные
 процессы и граница между ядром и пользовательскими программами. Совместимость
 с Linux ABI или POSIX этим не подразумевается.
 
+## Modern OS direction / Направление современной ОС
+
+The modern-OS track is a first-class goal alongside Spectrum compatibility, not
+an afterthought. The kernel and system services already provide protected ring-3
+processes, private address spaces, NX/read-only kernel pages, a preemptive
+scheduler, UEFI boot and PCI device discovery, a VFS with explicit mounts and
+process-owned streaming handles, AHCI/AC'97/E1000 drivers, IPv4/TCP and an SSH
+server. The next modern-OS milestones are process ABI v2
+(argv/env, wait/join/kill/priority), IPC, SMP/threads, user accounts and
+permissions, security hardening (SMEP/SMAP, W^X, ASLR/guard pages), ACPI/power
+and device management, a modern filesystem engine, DHCP/routing and production
+TCP reliability.
+
+Современная ОС — равноправная цель наряду с совместимостью Spectrum, а не
+второстепенное дополнение. Ядро и системные сервисы уже дают защищённые ring-3
+процессы, приватные адресные пространства, NX/read-only страницы ядра,
+вытесняющий планировщик, UEFI-загрузку и PCI-обнаружение устройств, VFS с
+явными точками монтирования и принадлежащими процессам потоковыми файловыми
+дескрипторами, драйверы AHCI/AC'97/E1000, стек IPv4/TCP и SSH-сервер. Следующие
+вехи современной ОС: process ABI v2 (argv/env, wait/join/kill/priority), IPC,
+SMP/потоки, пользователи и права, усиление безопасности (SMEP/SMAP, W^X,
+ASLR/guard pages), ACPI/управление питанием и устройствами, современный
+файловый движок, DHCP/маршрутизация и надёжный TCP.
+
+Spectrum compatibility remains a user-space workload, not the definition of the
+operating system; see the roadmap in [TODO.md](docs/TODO.md).
+Совместимость со Spectrum остаётся пользовательской нагрузкой, а не
+определением ОС; см. план в [TODO.md](docs/TODO.md).
+
 ## Current features / Возможности
 
-- UEFI boot, x86-64 kernel, interrupt handling, physical and virtual memory,
-  isolated user applications running at ring 3, and a 100 Hz round-robin
-  scheduler for up to four concurrent processes.
+- Modern protected kernel: UEFI boot, x86-64, interrupt handling, physical and
+  virtual memory, per-process address spaces, NX/read-only kernel pages, ring-3
+  user applications and a 100 Hz preemptive round-robin scheduler for up to four
+  concurrent processes.
 - Shell commands: `help`, `ls`, `cat`, `df`, `cd`, `pwd`, `mkdir`, `rm`, `cp`,
   `mv`, `basic`, `zxfm`, `sshd`, `run`, `clear`, `mem`, `uptime`, and `hostname`.
 - VFS with FAT16 system disk, persistent `/HOME` data disk, process-owned
@@ -57,12 +105,14 @@ kernel/user boundaries. This does not imply Linux ABI or POSIX compatibility.
 - `ZX48.ELF`, a separate user process that runs 48K/128K/+2 `.SNA` and `.Z80`
   snapshots and standalone CODE blocks from `.TAP` files. It has private
   memory, keyboard and Kempston joystick reads, border output, a 256×192
-  screen, approximate 48K beeper and single-voice AY tones, 50 Hz frame pacing,
-  and Spectrum ULA interrupt timing. `RUN ZX48` starts it; press Enter for
+  screen, T-state-timed beeper and three-channel AY PCM mixing on AC'97
+  (single-voice PC-speaker fallback without AC'97), 50 Hz frame pacing, and
+  Spectrum ULA interrupt timing. `RUN ZX48` starts it; press Enter for
   `Z80DEMO.TAP`, enter `ROM`, `ROM128`, or `ROMPLUS2` to boot the bundled
   Spectrum BASIC ROM, enter `TAPE` for direct ROM file-block loading, or an
-  absolute file path. Cassette waveform loading (`PULSE`/`TZX`) is obsolete and
-  disabled. Escape or
+  absolute file path. Explicit `PULSE`/`TZX` commands opt into waveform loading
+  for custom EAR loaders; direct TAP files keep the fast file-block path.
+  Escape or
   Ctrl+C exits. F7 pauses/resumes; F10 advances one frame while paused.
   F5/F6 save SNA/Z80 snapshots even on pause; Z80 saves compress individual
   RAM pages when beneficial. F8 cycles Cursor, ROM cursor, Sinclair,
@@ -74,7 +124,8 @@ kernel/user boundaries. This does not imply Linux ABI or POSIX compatibility.
   the banked models for manual ROM loading.
 - In ZXFM, Enter on a `.TAP` automatically loads it in ZX48 using file blocks
   through the original ROM (no cassette pulses or manual LOAD); F4 retains
-  native BASIC import. Custom loaders that bypass ROM still need support.
+  native BASIC import. Custom loaders that bypass ROM can use the explicit
+  `PULSE`/`TZX` waveform modes.
   Enter on a `.SNA` or `.Z80` file launches it in ZX48; Enter on a
   standard `.SCR` file displays its bitmap and colours, while Enter on a
   16 KiB or 32 KiB `.ROM` boots 48K or 128K Spectrum BASIC.
@@ -94,11 +145,22 @@ kernel/user boundaries. This does not imply Linux ABI or POSIX compatibility.
   `pwd`/`cd`, filesystem-backed `ls`/`cat`, and PTY echo/edit keys.
 - Run `make test-sshd` for the protocol check and
   `python3 scripts/sshd-check.py` for OpenSSH integration.
+- Run `make test-beeper-mixer test-zx48-audio test-ay-mixer` for the host
+  beeper/AY PCM checks. `python3 scripts/test-zx48-audio-vm.py` captures and
+  checks 48K beeper, 48K/128K/+2 AY, mixed audio and the no-AC'97 fallback.
+- Run `python3 scripts/test-zx48-input-vm.py` for deterministic Kempston and
+  Cursor/QAOP profile checks with `INPUTJOY.SNA`/`INPUTKEY.SNA`. The
+  [tap-audit.py](scripts/tap-audit.py) tool audits TAP block boundaries and
+  explains `CHECKSUM` requests from a ZX48 journal.
+- Run `make test-zx48-pulse test-zx48-pulse-rom` for pulse-engine timing and
+  real 48K ROM `LD-BYTES` loading. `python3 scripts/test-zx48-pulse-vm.py`
+  loads and runs `PULSEBAS.TAP`/`PULSEBAS.TZX` and the custom-EAR
+  `EARLOAD.TAP`/`EARLOAD.TZX` fixtures through the ROM using explicit
+  `PULSE`/`TZX` modes (four VM cases).
 - Run `make test-zx48-interrupts test-zx48-tap-stream test-basic-numeric` for
   the current ZX48/BASIC host regressions. Run `make test-z80-reference` for
-  the documented Z80 reference suites. The MIT `z80test` fixtures are also
-  available under `tests/fixtures/z80test/`; the undocumented flags and MEMPTR
-  suites remain active compatibility work.
+  all six Z80 reference suites, including strict flags and MEMPTR. The MIT
+  `z80test` fixtures are under `tests/fixtures/z80test/`.
 - Native process calls: `zx_spawn`, `zx_yield`, and `zx_sleep`; each process
   has an independent address space and stack.
 
@@ -139,6 +201,30 @@ done by launching the same script again. The kernel temporarily starts
 `/USR/BIN/SSHD.ELF` during
 boot so the service is available for remote debugging; it returns to the shell
 if the service exits.
+
+Run `python3 scripts/test-playwav-vm.py` after `make image` to check synthetic
+8/24-bit PCM files at 22.05/48 kHz, repeated playback and captured samples.
+The test needs free VM ports and uses the development `zx` account. Generated
+fixtures, captures and results are stored in `build/pcm-vm-test/`.
+`ZXFUSION_VDISK_DIR` selects an alternative host directory for the read-only
+VDISK snapshot, allowing tests without replacing the bundled audio sample.
+Run `python3 scripts/test-playwav-ogg-vm.py` to check Ogg Vorbis playback,
+the host reference decoder and ZXFM's OGG launch path; it uses the synthetic
+`vdisk/OGGTEST.OGG` and `vdisk/OGG48.OGG` fixtures and stores its results in
+`build/playwav-ogg-vm-test/`.
+
+For host-side audio diagnostics, set `ZXFUSION_AUDIO_DRIVER=wav`. QEMU then
+writes its mixed output to `build/qemu-audio.wav`; set `ZXFUSION_AUDIO_WAV` to
+choose another path. The file is useful for comparing the guest stream with
+the source fixture. The capture path is part of the audio regression: it checks
+the PCM format, channel identity, useful-signal duration, and absence of BDL
+descriptor bytes in the output stream.
+
+On hosts where PulseAudio rejects QEMU's optional volume/mute control calls,
+QEMU may print `set_sink_input_volume()` or `set_source_output_mute()` warnings.
+They concern host mixer control only; PCM playback remains usable. Use
+`ZXFUSION_AUDIO_DRIVER=wav` when a warning-free deterministic capture is
+needed.
 
 ## Try it / Быстрый старт
 
@@ -244,10 +330,13 @@ network path with an early TCP API for up to four clients. General-purpose
 TCP/IP is still in development. SSH supports encrypted password sessions, with
 a remote shell limited to its built-in command set.
 The 48K/128K/+2 snapshot runtime does not yet provide complete Spectrum
-hardware compatibility; full AY mixing, exact contention, and additional
-peripherals remain in development. Original +2 snapshots use hardware mode 12
-and the bundled `PLUS2.ROM` image. `.SNA` cannot identify whether a 128K image
-came from a +2, so 128K SNA files use `128.ROM`.
+hardware compatibility; additional peripherals and remaining ULA timing work
+remain in development. Original +2 snapshots use
+hardware mode 12 and the bundled `PLUS2.ROM` image. `.SNA` cannot identify
+whether a 128K image came from a +2, so 128K SNA files use `128.ROM`.
+The modern-OS track is equally active: SMP/threads, user permissions,
+ACPI/power management, security hardening and a richer storage/network stack are
+on the roadmap.
 Storage is FAT16; `/MNT/VDISK` is currently read-only and recreated from the host
 folder for each QEMU launch.
 
@@ -255,9 +344,12 @@ ZX Fusion запускает до четырёх пользовательски�
 имеет базовый сетевой путь E1000 для QEMU и ранний TCP API до четырёх клиентов;
 TCP/IP общего назначения и расширение SSH shell остаются дальнейшей работой.
 Среда запускает снимки 48K/128K/+2 и отдельные CODE TAP, но полная совместимость
-оборудования, включая полноценный звук AY и точную конкуренцию памяти, остаётся
-дальнейшей работой. Для `.Z80` +2 используется `PLUS2.ROM`; формат `.SNA` не
-сохраняет различие между 128K и +2.
+оборудования, включая часть периферии и оставшуюся точность ULA, остаётся
+дальнейшей работой. Для `.Z80` +2 используется
+`PLUS2.ROM`; формат `.SNA` не сохраняет различие между 128K и +2.
+Направление современной ОС развивается равноправно: SMP/потоки, права
+пользователей, ACPI/управление питанием, усиление безопасности и более развитый
+стек хранения/сети — в планах.
 Файловая система — FAT16; `/MNT/VDISK` доступен только для чтения и заново
 формируется из каталога хоста при каждом запуске QEMU.
 
@@ -268,8 +360,14 @@ licensed under the MIT License. See [LICENSE](LICENSE). The vendored Z80 CPU
 core is also MIT licensed; its copyright notice and license are preserved in
 [`src/user/z80/LICENSE`](src/user/z80/LICENSE). The bundled original Spectrum
 ROM images have [separate redistribution terms](docs/ROM_LICENSE.md) and are
-not MIT-licensed. Other third-party materials are excluded unless their
-redistribution terms are documented.
+not MIT-licensed. The bundled fixed-point Ogg Vorbis decoder is Tremor and its
+framing/bitreader is libogg; both are BSD-licensed. Their notices are preserved
+in [`src/user/ogg/COPYING`](src/user/ogg/COPYING) and
+[`src/user/ogg/COPYING.libogg`](src/user/ogg/COPYING.libogg). Other third-party
+materials are excluded unless their redistribution terms are documented. The
+local [`vdisk/RTYPE.TAP`](vdisk/RTYPE.TAP) compatibility fixture contains
+third-party game material without a documented redistribution license and is
+not part of the license-cleared corpus.
 
 ### Persistent user disk
 

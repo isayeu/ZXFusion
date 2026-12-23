@@ -32,7 +32,7 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img make image
 sha256sum build/ZXFusion-verify.img
 ```
 
-После хостовых проверок H-01–H-06 запустите ВМ в отдельном терминале и
+После хостовых проверок H-01–H-08 запустите ВМ в отдельном терминале и
 дождитесь `ZX>`:
 
 ```sh
@@ -71,6 +71,12 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img ./scripts/run-qemu.sh
   регистров выполните `make fpu-context-app` и
   `cp build/FPUTEST.ELF vdisk/FPUTEST.ELF` до запуска ВМ. Файл из прежней
   сборки не подтверждает текущий код.
+- [ ] **H-07 — аудио ZX48 на хосте.** `make test-ay-mixer test-ay-stream
+  test-beeper-mixer test-zx48-audio` завершается с кодом 0.
+- [ ] **H-08 — waveform ZX48 на хосте.** `make test-zx48-pulse
+  test-zx48-pulse-rom` завершается с кодом 0. Проверяются TAP/TZX-тайминги
+  pilot/sync/data и загрузка заголовка `PULSEBAS.TAP` реальной процедурой
+  `LD-BYTES` 48K ROM через pulse-engine.
 
 Эти команды запускают существующие проверки проекта. Они не заменяют проверки
 в ВМ и не утверждают совместимость с произвольной программой Spectrum.
@@ -255,11 +261,41 @@ Escape или Ctrl+C и проверьте возврат к `ZX>`.
   и неполный `.Z80` должны быть отклонены с понятным сообщением, без
   зависания ядра. Снимки 128K `.SNA` и `.Z80` с поддерживаемым оборудованием
   должны загружаться и корректно переключать банки памяти.
+- [ ] **Z-08 — beeper/AY PCM и fallback.** Запустите
+  `python3 scripts/test-zx48-audio-vm.py` (или отдельные кейсы `beep`, `ay48`,
+  `ay128`, `ayp2`, `mix48`, `mix128`, `mixp2`, `fallback-beep`,
+  `fallback-ay`). Скрипт проверяет QEMU WAV-захват для AC'97 (наличие
+  `AC97 PCM user samples accepted`, ожидаемые AY/beeper-тоны и отсутствие
+  лишнего тона) и для `ZXFUSION_PCM_DEVICE=none` (звук через PC speaker,
+  отсутствие PCM-сообщения). Ожидаемый результат: все 9 кейсов проходят.
+  Фикстуры `AUDIOBEP.SNA`, `AY48.Z80`, `AY128.Z80`, `AYP2.Z80`,
+  `MIX48.Z80`, `MIX128.Z80`, `MIXP2.Z80` генерирует
+  `scripts/make-zx48-audio-demo.py`.
+- [ ] **Z-09 — QMP input.** `python3 scripts/test-zx48-input-vm.py` запускает
+  `INPUTJOY.SNA` и `INPUTKEY.SNA` через ZXFM, передаёт QMP key-down/key-up и
+  проверяет границу: Kempston (стрелки/fire), Cursor (стрелки не дают
+  QAOP-кнопок) и QAOP после F8×4. Ожидаемый результат: 2 cases passed.
+  Фикстуры генерирует `scripts/make-zx48-input-demo.py`.
+- [ ] **Z-10 — PULSE/TZX waveform loading.** `python3 scripts/test-zx48-pulse-vm.py`
+  запускает ZX48 из shell, вводит `PULSE`/`TZX`, загружает `PULSEBAS.TAP` или
+  `PULSEBAS.TZX` либо `EARLOAD.TAP`/`EARLOAD.TZX` через обычный ROM `LOAD`.
+  `EARLOAD` использует autostart, загружает CODE-блок и запускает Z80-код,
+  читающий порт `FE` напрямую. Ожидаемый результат: 4 cases passed.
+  Фикстуры генерируют `scripts/make-zx48-pulse-demo.py` и
+  `scripts/make-zx48-ear-loader-demo.py`; direct TAP при этом остаётся быстрым
+  блочным путём.
 
-Сейчас AY воспроизводит только один тоновый канал через PC speaker; точная
-конкуренция памяти и построчная рамка также отсутствуют. Эти пункты отмечайте
-«ожидаемое ограничение». Подробнее —
-`docs/ZX48_RUNTIME.md`.
+Теперь beeper и AY сводятся в единый 44.1 kHz PCM-поток при наличии AC'97;
+без AC'97 остаётся одноголосный PC-speaker fallback. Ожидаемыми ограничениями
+остаются TZX control-flow/direct-recording блоки, отдельные
+instruction-internal bus-idle и per-slot contention случаи, часть
+моделей/периферии и полнота аудиофазы в снимках. Дополнительно: ROM `LD-BYTES`
+читает `DE` байт данных и следующий checksum; остаток физического TAP-блока
+относится к паузе/следующей leader-секции и fast-адаптер потребляет его вместе
+с блоком, поэтому переносить его в следующий вызов не требуется. `RTYPE.TAP`
+не имеет документированной лицензии и служит только локальной диагностикой.
+Подробнее —
+`docs/ZX48_RUNTIME.md` и `docs/RTYPE_VM_CHECK.md`.
 
 ## 9. Сеть и SSH
 

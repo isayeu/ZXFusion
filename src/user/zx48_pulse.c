@@ -35,7 +35,8 @@ static void enter_sync_or_data(zx48_pulse *pulse, unsigned long now) {
 
 static void enter_pause(zx48_pulse *pulse, unsigned long now) {
     if (pulse->format == ZX48_PULSE_TAP) {
-        pulse->ear = 1;
+        /* Leave the final data edge visible to the ROM's last bit sampler;
+         * forcing the idle level here would cancel a 1->0 final transition. */
         pulse->stage = PAUSE;
         pulse->next_edge = now + 3500ul * pulse->block.pause_ms;
     } else {

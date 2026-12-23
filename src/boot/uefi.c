@@ -86,7 +86,10 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE_PREFIX *st) {
     if (EFI_ERROR(((OPEN_FILE)((void **)root)[1])(root, &file, kernel_name, 1, 0))) goto fail;
 
     void *file_buffer = 0;
-    const UINTN max_kernel_size = 512 * 1024;
+    /* The generated Unicode LFN table is part of the kernel image. Keep the
+     * loader limit above the current image size while remaining well inside
+     * the 4 MiB region reserved below for kernel data and page tables. */
+    const UINTN max_kernel_size = 2 * 1024 * 1024;
     if (EFI_ERROR(((ALLOCATE_POOL)bs_fn(bs, 5))(2, max_kernel_size, &file_buffer))) goto fail;
     UINTN kernel_size = max_kernel_size;
     if (EFI_ERROR(file_read(file, &kernel_size, file_buffer)) || kernel_size == 0 || kernel_size > max_kernel_size) goto fail;

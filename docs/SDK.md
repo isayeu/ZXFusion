@@ -5,6 +5,12 @@ It currently consists of `src/user/include/zxos.h`, the syscall numbers in
 `src/abi/syscall.h`, and the startup/syscall stubs in `src/user/runtime.S` and
 `src/user/syscall.S`.
 
+ZX Fusion is a modern protected x86-64 operating system as well as a ZX
+Spectrum compatibility platform. This SDK is the native interface to its
+process, memory, filesystem, graphics, audio and network services; applications
+run at CPL3 in private address spaces and use explicit syscalls and
+process-owned handles.
+
 ## Application entry point
 
 An application implements `zx_main`. The bundled `_start` calls it and then
@@ -80,7 +86,9 @@ limits generated output to 64 KiB per call, and reseeds after 1 MiB. Add both
 
 The QEMU launcher connects the emulated PC speaker to the PulseAudio backend by
 default. Set `ZXFUSION_AUDIO_DRIVER=pipewire` (or `alsa`, `sdl`) to select a
-different host backend; `none` disables host audio output.
+different host backend; `none` disables host audio output. For diagnostics,
+`ZXFUSION_AUDIO_DRIVER=wav` records QEMU output to `build/qemu-audio.wav`;
+`ZXFUSION_AUDIO_WAV` overrides that path.
 | `unsigned long zx_ticks(void)` | 13 | Returns the 100 Hz PIT tick counter. |
 | `int zx_put_char(int character)` | 4 | Echoes one printable character, Backspace, or Enter in the app console. |
 | `int zx_read_file(const char *path, char *buffer, zx_size_t capacity)` | SDK over 81–85; legacy ABI 5 | Reads a complete file, up to 256 KiB; link `file-io-user.o`. |
@@ -160,6 +168,18 @@ screen is enlarged with nearest-neighbor pixels and centered in the framebuffer.
 The SDK provides the same screen to native apps. `ZX_KEY_UP`, `ZX_KEY_DOWN`,
 `ZX_KEY_LEFT`, `ZX_KEY_RIGHT`, `ZX_KEY_ESCAPE`, and `ZX_KEY_F3` through
 `ZX_KEY_F8` are returned by `zx_get_key`.
+For raster border effects, `zx_gfx_border_raster(lines, right, first_line,
+total_lines)` (syscall 91) submits one border colour per Spectrum scanline and
+a separate right-border colour for each of the 192 visible lines; the kernel
+renders those bands around the current screen bitmap.
+`zx_gfx_border_raster_detail(lines, right, detail, layout)` (syscall 92) adds
+24 samples per visible line for the left and right border; `layout` packs
+`first_line`, `total_lines` (9 bits), and the sample count.
+`zx_gfx_border_raster_full(const zx_border_full_frame *frame)` (syscall 93)
+sends per-T-state border colours for every scanline; `zx_gfx_scale(scale)`
+(syscall 94) overrides the bitmap scale (0 restores the automatic scale).
+ZX48 submits the full frame every frame and uses F4 to switch between the
+automatic 4x view and a 3x full-frame view with taller top/bottom borders.
 The `DRAW.ELF` sample combines these calls into a keyboard-controlled paint
 screen: arrows or Caps Shift+5/6/7/8 move a blinking 8x8 cursor, Space paints,
 C cycles ink colors, and Esc returns to the shell. Launch it with
@@ -199,6 +219,13 @@ queues an absolute `.SNA`, `.Z80`, `.SCR`, or `.ROM` path and ZX48 consumes it o
 `zx_spectrum_take_path()`. Starting ZX48 directly leaves the startup path empty,
 so its interactive path prompt remains available. The file-manager state is
 restored when the ZX48 process exits.
+PLAYWAV uses the same pattern for audio files: `zx_playwav_open()` (syscall 89)
+queues a normalized `.WAV` or `.OGG` path for the next PLAYWAV launch and
+`zx_playwav_take_path()` (syscall 90) consumes it once. The shell's
+`PLAYWAV [PATH]` command sets that startup path directly and otherwise selects
+`/MNT/VDISK/PCMTEST.WAV`. PLAYWAV decodes Ogg Vorbis with the bundled fixed-point
+Tremor decoder (mono/stereo, 22.05/44.1/48 kHz, seekable single-stream files)
+and sends the same mono 44.1 kHz stream to AC'97.
 
 ## Building and installing
 

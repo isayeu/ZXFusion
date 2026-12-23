@@ -5,13 +5,39 @@ ZX Fusion has two complementary design targets:
 1. **ZX Spectrum compatibility.** Spectrum BASIC programs and, ultimately,
    Spectrum machine-code software should see the behavior of a compatible
    Spectrum environment.
-2. **A structured operating system.** The system should organize files,
-   applications, processes, and devices through a hierarchy similar in spirit
-   to Linux.
+2. **A modern general-purpose operating system.** The system should organize
+   files, applications, processes, and devices through a hierarchy similar in
+   spirit to Linux, with protected user processes, private address spaces,
+   preemptive scheduling, a VFS, networking, device drivers, security and a
+   path to SMP/threads.
 
 The Spectrum target defines the software-visible machine. The Linux reference
 defines how users navigate and run the system. ZX Fusion is not a Linux
 distribution and this direction does not require the Linux or POSIX ABI.
+
+The two goals are equal. Spectrum compatibility is a user-space workload that
+runs on the modern OS; the kernel also serves native applications, storage,
+networking, SSH and future multi-core/multiuser features.
+
+## Modern OS direction
+
+ZX Fusion is developed as a modern general-purpose OS, not only as a Spectrum
+runtime. The modern-OS track shapes the kernel and system services:
+
+- protected ring-3 processes with private CR3 address spaces, lazy BSS,
+  NX/read-only kernel pages and fault recovery;
+- a preemptive round-robin scheduler, 100 Hz PIT timer, UEFI boot and PCI
+  device discovery;
+- a VFS with explicit mounts, persistent `/HOME`, read-only snapshots and
+  process-owned streaming handles;
+- AHCI, AC'97 and E1000 drivers, IPv4/ARP/ICMP, bounded TCP and SSH/SFTP/SCP;
+- FXSAVE64 context preservation for x87/SSE (AVX/XSAVE is future work).
+
+The next modern-OS milestones are process ABI v2
+(argv/env, wait/join/kill/priority), IPC, SMP and threads, user accounts and
+permissions, security hardening (SMEP/SMAP, W^X, ASLR/guard pages), ACPI/power
+and device management, a modern filesystem engine, DHCP/routing and production
+TCP reliability. The detailed staged plan is in [TODO.md](TODO.md).
 
 Spectrum CPU, ROM, ports, tape and model-specific hardware belong to user-space
 compatibility processes such as `ZX48.ELF`. The native kernel supplies generic
@@ -36,9 +62,12 @@ matures.
   process. That keeps Spectrum behavior separate from the kernel while still
   allowing files and lifecycle to follow the host OS model.
 
-These are architectural goals. Current limitations, including the FAT16
-filesystem, read-only `/MNT/VDISK` snapshot, partial BASIC compatibility, and
-remaining Spectrum timing and peripheral differences, are documented in the relevant subsystem guides.
+These are architectural goals. Current limitations, including the single-CPU
+scheduler without threads, four process slots, FAT16 storage without
+ownership/permissions or journaling, the early TCP stack, missing ACPI/power
+management, the read-only `/MNT/VDISK` snapshot, partial BASIC compatibility,
+and remaining Spectrum timing and peripheral differences, are documented in the
+relevant subsystem guides.
 
 ## Spectrum compatibility path
 
@@ -52,6 +81,24 @@ programs, not only by using familiar command names. The staged work is:
    memory, I/O, ROM, timing, tape loading, and sound behavior.
 4. Extend the model for 128K memory paging and hardware, then use a compatibility
    suite to find remaining timing and peripheral differences.
+
+### Z80 flag and MEMPTR fidelity
+
+The Z80 core has an internal Q-latch that stores the previous F value after a
+flag-writing instruction, NMOS SCF/CCF X/Y handling, C±1 block-input
+arithmetic, repeated block-instruction extra-cycle flags, and MEMPTR/WZ
+behavior. This state is internal to the CPU and is not written to SNA or Z80
+snapshot formats. All six host `z80test-runner` suites now pass, including the
+strict flags, full, CCF, and MEMPTR suites. Explicit PULSE/TZX waveform loading
+is available for custom EAR loaders. The next compatibility work is VM coverage
+of a license-cleared machine-code/game corpus with golden screen/audio frames,
+broader TZX control-flow support, and the remaining ULA/peripheral/timing
+details tracked in [TODO.md](TODO.md).
+The block-I/O formulas follow section 4.3 of the
+[Undocumented Z80 Documented](https://www.z80.info/zip/z80-documented.pdf).
+Repeated block instructions expose their internal repeat interval through the
+same `bus_cyc` phase used by ULA contention; host coverage is provided by
+`make test-z80-block-repeat-wait`.
 
 The native BASIC work continues. ZX48 already provides 48K, 128K and original
 +2 models, ROM execution, direct TAP block loading, and SNA/Z80 snapshots.

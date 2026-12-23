@@ -1,4 +1,6 @@
 #include "interrupts.h"
+#include "ac97.h"
+#include "ahci.h"
 
 static volatile zx_u64 ticks;
 /* Byte-sized indices wrap naturally, so the queue must have 256 slots. */
@@ -86,6 +88,21 @@ void interrupts_init(void) {
     pit_start_100hz();
 }
 
+void interrupts_enable_irq(unsigned int line) {
+    if (line < 8u) {
+        unsigned char mask;
+        __asm__ __volatile__("inb $0x21, %0" : "=a"(mask));
+        mask = (unsigned char)(mask & (unsigned char)~(1u << line));
+        outb(0x21, mask);
+    } else if (line < 16u) {
+        unsigned char mask;
+        __asm__ __volatile__("inb $0xa1, %0" : "=a"(mask));
+        mask = (unsigned char)(mask & (unsigned char)~(1u << (line - 8u)));
+        outb(0x21, (unsigned char)(inb(0x21) & (unsigned char)~4u));
+        outb(0xa1, mask);
+    }
+}
+
 zx_u64 irq_dispatch(zx_u64 vector, zx_u64 frame_pointer) {
     zx_u64 scheduled_frame = 0;
     if (vector == 32) {
@@ -107,6 +124,10 @@ zx_u64 irq_dispatch(zx_u64 vector, zx_u64 frame_pointer) {
             scancodes[queue_head] = scan;
             queue_head = next;
         }
+    } else if (vector >= 32 && vector < 48) {
+        unsigned int line = vector - 32u;
+        if (ac97_irq_line() < 16u && line == ac97_irq_line()) ac97_irq();
+        if (ahci_irq_line() < 16u && line == ahci_irq_line()) ahci_irq();
     }
 
     if (vector >= 40) outb(0xa0, 0x20);
