@@ -63,21 +63,26 @@ ASCII letter case.
 - Enter opens a directory, loads a selected `.BAS` file in BASIC, mounts a
   `.TAP` in ZX48 with automatic direct block loading, runs
   a `.SNA`/`.Z80` snapshot, displays a 6912-byte `.SCR` screen, plays a
-  `.WAV`/`.OGG`/`.STC` file in PLAYWAV, or boots a
-  16 KiB 48K, 32 KiB 128K or 64 KiB +3 `.ROM` in the
-  separate ZX48 Spectrum process. Escape exits ZX48 and returns to ZXFM with
-  both panel directories and selections restored. F3 previews text files and
-  identifies binary TAP, snapshot, screen, and 48K/128K/+2/+3 ROM images; F4 opens an ASCII
+  `.WAV`/`.OGG`/`.STC` file in PLAYWAV, boots a
+  16 KiB 48K, 32 KiB 128K or 64 KiB +3 `.ROM`, or boots a `.DSK` +3 floppy
+  image in the separate ZX48 Spectrum process. Escape exits ZX48 and returns
+  to ZXFM with both panel directories and selections restored. F3 previews text
+  files and identifies binary TAP, snapshot, screen, +3 DSK and
+  48K/128K/+2/+3 ROM images; F4 opens an ASCII
   text or `.BAS` file in the full-screen editor, while F4 on a `.TAP` still
   opens the native BASIC importer for editing/loading.
   BASIC-loader TAPs automatically submit LOAD to the original 48K ROM after
   initialization; ROM reads are supplied from file blocks without cassette
-  timing. CODE-only TAPs retain direct launch. No manual LOAD command is
+  timing. CODE-only TAPs retain direct launch. Enter on a `.DSK` boots
+  `PLUS3.ROM` with the uPD765A controller and image attached; writable images
+  are saved when ZX48 exits. No manual LOAD command is
   needed. Machine-code loaders embedded in BASIC lines must use ZX48, not
   the native BASIC importer. Custom EAR-reading routines can use ZX48's
   explicit `PULSE`/`TZX` waveform modes.
-- F9 shows the selected item's name, kind, and size in bytes. Directories
-  report their type; their aggregate contents are not scanned for a total size.
+- F9 shows the selected item's name, kind, and size in bytes. For a directory
+  it reports the aggregate size of all files below it. If the recursive scan
+  reaches the per-directory 512-entry listing limit, it reports
+  `SIZE: UNAVAILABLE` rather than an incomplete total.
 - F4 opens the full-screen ASCII editor. Arrow keys, Home/End, PageUp/PageDown,
   Enter, Backspace and Delete edit and navigate; Insert or F6 toggles
   insert/overwrite mode; F2 saves, F3 searches, F5 jumps to a line, F7 finds
@@ -99,9 +104,9 @@ ASCII letter case.
 - F7 opens a centered modal name box; type an 8.3 name, Enter creates it, and Esc
   cancels. Backspace edits the name. `/MNT/VDISK` is read-only. The parent directory
   must have a free entry.
-- F8 asks for confirmation before deleting the selected file or empty directory.
-  Non-empty directories and all items on `/MNT/VDISK` are refused; deletion is not
-  recursive.
+- F8 asks for confirmation before deleting the selected file or directory.
+  Directories are deleted recursively after an explicit `DELETE DIRECTORY AND
+  CONTENTS?` confirmation; all items on `/MNT/VDISK` are refused.
 - Space toggles a mark on the selected file. Directories are not marked.
 - A marks all files in the active directory, I inverts those marks, and U clears
   marks in the active panel. The footer shows separate mark counts for each
@@ -112,8 +117,8 @@ Marks are currently in-memory UI state. Batch operations use all marks in the
 active panel; with no marks, F5/F6 use the current row.
 
 The system image includes `/VAR/LIB/ZXFM/DELTEST` as a disposable F8 walkthrough: try
-deleting `DELETE.ME`, then the empty `EMPTY` directory. `FULL` contains
-`KEEP.TXT` and should be refused until that file is removed. In `/VAR/LIB/ZXFM/DELTEST`,
+deleting `DELETE.ME`, then the empty `EMPTY` directory. `FULL` and its nested
+`KEEP.TXT` can be removed recursively after confirmation. In `/VAR/LIB/ZXFM/DELTEST`,
 mark `COPY1.TXT` and `COPY2.TXT` in the active panel, then press F5; the files
 copy to the other panel's current directory.
 
@@ -125,9 +130,11 @@ copy to the other panel's current directory.
    and visible counts. Implemented; verify interactively in QEMU.
 3. **File operations** — rename, copy, move, directory creation, and delete are
    implemented for the active row; F5/F6 also operate on marked files, and F8
-   deletes a file or empty directory after confirmation. Next: overwrite
-   confirmation.
-4. **Usability** — action menu, file information, sorting, and improved scrolling.
+   deletes a file or a directory with its contents after confirmation. Next:
+   overwrite confirmation.
+4. **Usability** — file information (F9, including aggregate directory size),
+   alphabetical sorting and viewport scrolling are implemented; action menu
+   remains.
 
 The storage layer allocates FAT16 clusters and directory entries for copies. The
 system volume is writable; `/MNT/VDISK` remains a read-only host snapshot.

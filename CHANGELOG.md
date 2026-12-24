@@ -1,5 +1,50 @@
 # Changelog
 
+## 2026-12-24 — ZXFM aggregate directory size
+
+- F9 information on a directory now recursively sums the sizes of all files
+  below it. The traversal uses the shared directory scratch buffer and reports
+  `SIZE: UNAVAILABLE` when the 512-entry per-directory listing limit is reached.
+- Add `scripts/test-zxfm-size-vm.py` with the reviewed `SIZE.PPM` modal crop
+  and update the ZXFM guide and full-verification M-02.
+
+## 2026-12-24 — ZXFM recursive directory deletion
+
+- F8 on a directory now asks `DELETE DIRECTORY AND CONTENTS?` and deletes the
+  tree after confirmation. Contents are enumerated in small batches and removed
+  depth-first, including nested files and directories; `/MNT/VDISK` remains
+  read-only and unrelated entries are preserved.
+- Add `scripts/test-zxfm-delete-vm.py` for a nested tree in a fresh HOME and
+  update the ZXFM guide and full-verification M-06.
+
+## 2026-12-24 — +3 uPD765A FDC, DSK and FORMAT
+
+- Emulate the +3 uPD765A floppy controller at `0x2FFD`/`0x3FFD` with standard
+  and extended CPC DSK parsing, seek/recalibrate, sense interrupt and drive
+  status, read ID, specify, single- or multi-sector read/write, and FORMAT
+  TRACK for the existing DSK track geometry. The
+  controller is present in +3 mode even when no image is attached, so the ROM
+  detects the +3 model and reports its drive set.
+- Use the zlib-licensed `chips/upd765.h` model from [floooh/chips](https://github.com/floooh/chips)
+  (commit `7ef8776f637a6424ac615da64de6b968b06de791`), vendored as
+  `src/user/upd765.h` with its notice and local freestanding/multi-sector/seek
+  changes preserved. Accept `.DSK` paths directly and from ZXFM, booting
+  `PLUS3.ROM` with the image attached; writable `/HOME` images are committed
+  when ZX48 exits, while `/MNT/VDISK` images remain read-only.
+- Add `HELLO.DSK` from [ha1tch/plus3](https://github.com/ha1tch/plus3)
+  (Apache-2.0, commit `b7eeb82ecd492e9a7ceb9a21a0a239862a8d5c13`) as a
+  license-cleared fixture. `+3DOS` loads `A:HELLO.BAS`, saves `A:COPY.BAS` and
+  runs `FORMAT "A:"` in `scripts/test-zx48-fdc-vm.py`, which checks
+  `FDCHELLO.PPM`, `FDCSAVE.PPM`, `FDCPROMPT.PPM`, `FDCFORMAT.PPM`, the
+  persisted directory and the 0xE5-formatted image; `make test-zx48-fdc`
+  covers the host model.
+- Correct `OUTI`/`OUTD` to use the post-decrement B value on the port address.
+  The +3DOS save path uses `OUTI` to reach FDC port `0x3FFD`; the block-I/O host
+  test now asserts the port order, and all six `z80test` suites still pass.
+- Remaining FDC limits: READ TRACK, SCAN, READ DELETED DATA and FDC/disk state
+  in snapshots; drive selects are aliased to one image and FORMAT preserves the
+  image's existing sector geometry.
+
 ## 2026-12-23 — SFTP large files through kernel handles
 
 - Replace the per-channel 32 KiB whole-file SFTP buffers with `zx_file_*`

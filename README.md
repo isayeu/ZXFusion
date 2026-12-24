@@ -35,7 +35,8 @@ PC speaker. Полная совместимость со Spectrum — цель, 
 теперь сводится в трёхканальный PCM-микс вместе с T-state-точным 1-битным
 beeper; без AC'97 остаётся прежний одноголосный PC-speaker fallback. Карта
 памяти +2A/+3, загрузка четырёхбанкового ROM и 16K hardware modifier уже
-реализованы; часть периферии, FDC +3 и `.SNA` для +3 всё ещё отсутствуют;
+реализованы; uPD765A FDC и `.DSK` поддерживаются, а часть периферии и
+`.SNA` для +3 всё ещё отсутствуют;
 +3 floating-bus latch
 и базовая точность ULA уже реализованы. В планах современной
 ОС — process ABI v2, IPC, SMP/потоки, права пользователей, ACPI/управление
@@ -119,7 +120,10 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   memory, keyboard and Kempston joystick reads, border output, a 256×192
   screen, T-state-timed beeper and three-channel AY PCM mixing on AC'97
   (single-voice PC-speaker fallback without AC'97), 50 Hz frame pacing, and
-  Spectrum ULA interrupt timing. `RUN ZX48` starts it; press Enter for
+  Spectrum ULA interrupt timing. The +3 model includes the uPD765A FDC,
+  including track formatting on an existing DSK geometry; a `.DSK` path boots
+  `PLUS3.ROM` with the disk attached, and writable images are committed when
+  ZX48 exits. `RUN ZX48` starts it; press Enter for
   `Z80DEMO.TAP`, enter `ROM`, `ROM128`, `ROMPLUS2`, or `ROMPLUS3` to boot the
   bundled Spectrum ROM, enter `TAPE` for direct ROM file-block loading, or an
   absolute file path. Explicit `PULSE`/`TZX` commands opt into waveform loading
@@ -140,7 +144,8 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   `PULSE`/`TZX` waveform modes.
   Enter on a `.SNA` or `.Z80` file launches it in ZX48; Enter on a
   standard `.SCR` file displays its bitmap and colours, while Enter on a
-  16 KiB or 32 KiB `.ROM` boots 48K or 128K Spectrum BASIC.
+  16 KiB, 32 KiB or 64 KiB `.ROM` boots 48K, 128K or +3 Spectrum BASIC.
+  Enter on a `.DSK` boots the +3 ROM with the floppy image attached.
   These return to
   the same directories and selections after ZX48 exits.
 - Intel E1000 Ethernet driver for QEMU, static QEMU user-mode IPv4, ARP, and
@@ -189,7 +194,11 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   `python3 scripts/test-zx48-plus3-snapshot-vm.py` saves and reloads a +3
   `.Z80` snapshot through F6 and the path loader, and
   `python3 scripts/test-zx48-16k-vm.py` checks the 16K hardware-modifier
-  diagnostic.
+  diagnostic. `make test-zx48-fdc` checks the uPD765A/DSK host model, and
+  `python3 scripts/test-zx48-fdc-vm.py` boots +3 with the license-cleared
+  `HELLO.DSK`, loads `HELLO.BAS`, saves `COPY.BAS` and runs `FORMAT "A:"`,
+  verifying the golden screens, the formatted 0xE5 image and `/HOME` disk
+  persistence.
 - Run `python3 scripts/test-zx48-zxdino-vm.py` for the license-cleared ZX Dino
   corpus entry (`ZXDINO.Z80`, MIT); it checks GAME OVER, title, the self-playing
   demo and non-silent PC-speaker audio. `python3 scripts/test-zx48-zxsnake-vm.py`
@@ -198,9 +207,14 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
 - Run `python3 scripts/test-zxfm-editor-vm.py` for the ZXFM F4 text editor:
   open `EDIT.TXT` in `/HOME`, append text and a second line, save with F2,
   exit with Esc and compare the written bytes.
+  Run `python3 scripts/test-zxfm-delete-vm.py` for recursive F8 directory
+  deletion, including nested files and preservation of an unrelated file.
+  Run `python3 scripts/test-zxfm-size-vm.py` for the F9 aggregate directory
+  size modal.
 - Run `make test-playwav` for the PLAYWAV WAV formats (PCM 8/16/24/32-bit,
   float and extensible). Run `make test-zx48-interrupts test-zx48-tap-stream
-  test-basic-numeric test-zx48-plus3 test-zx48-timing test-zx48-floating-bus`
+  test-basic-numeric test-zx48-plus3 test-zx48-timing test-zx48-floating-bus
+  test-zx48-fdc test-z80-block-repeat-wait`
   for the current ZX48/BASIC host regressions.
   Run
   `make test-z80-reference` for
@@ -327,13 +341,15 @@ interactive stop/continue and break actions. `DEMO.BAS`, `GESS.BAS`,
 Run `zxfm` from the shell to open the file manager. Use Tab to switch panels,
 the arrow keys to navigate, Enter to open, F3 to view, F4 to edit an ASCII
 text or `.BAS` file in the built-in editor, F5 to copy, F6 to move, F7 to
-create a directory, and F8 to delete. F4 on a `.TAP` still imports the
+create a directory, and F8 to delete files or directories recursively after
+confirmation. F4 on a `.TAP` still imports the
 native BASIC program. The editor supports arrows, Home/End, PageUp/PageDown,
 Insert, search, go-to-line and save/exit confirmation; binary and non-ASCII
 files are rejected, and VDISK files open read-only.
 After a BASIC program opened from ZXFM exits with `EXIT`, ZXFM resumes with its
 panel paths and selection restored. The guest's `/MNT/VDISK` remains read-only.
-F9 shows the selected file's type and size.
+F9 shows the selected item's type and size; for a directory it reports the
+aggregate size of all files below it.
 
 Run `RUN /USR/BIN/PROCS.ELF` to see process creation and timer scheduling:
 the demo starts `HELLO.ELF` as a child, then sleeps and resumes several times.
@@ -389,11 +405,10 @@ TCP/IP is still in development. SSH supports encrypted password sessions, with
 a remote shell limited to its built-in command set.
 The 48K/128K/+2 snapshot runtime does not yet provide complete Spectrum
 hardware compatibility; additional peripherals and remaining ULA timing work
-remain in development. The +2A/+3 memory map, four ROM banks and paging ports
-are implemented and the bundled `PLUS3.ROM` boots; the +3 floppy controller is
-not implemented yet. The +3 gate-array floating bus is modeled as a retained
-bus latch; the floppy-controller ports return idle 0xFF rather than leaking
-floating-bus data.
+remain in development. The +2A/+3 memory map, four ROM banks, paging ports,
+uPD765A controller and DSK support are implemented, and the bundled
+`PLUS3.ROM` boots. The +3 gate-array floating bus is modeled as a retained bus
+latch.
 +2A/+3 `.Z80` snapshots restore all eight RAM banks plus ports `0x7FFD` and
 `0x1FFD`; SNA has no field for `0x1FFD`, so +2A/+3 snapshots are `.Z80` only.
 The gate-array contention model uses banks 4-7, the 1/0/7/6/5/4/3/2 pattern, a
@@ -413,9 +428,8 @@ TCP/IP общего назначения и расширение SSH shell ос�
 Среда запускает снимки 16K/48K/128K/+2 и отдельные CODE TAP, но полная совместимость
 оборудования, включая часть периферии и некоторые детали ULA, остаётся
 дальнейшей работой. Карта памяти +2A/+3, четыре ROM-банка и порты пейджинга
-реализованы, `PLUS3.ROM` загружается, `ROM16` запускает 48K ROM в 16K-режиме; контроллер диска +3 пока не реализован.
-Floating bus +3 смоделирован как retained-bus latch, а порты контроллера диска
-+3 возвращают idle 0xFF, а не данные floating bus. Снимки +2A/+3 существуют в `.Z80` и восстанавливают
+реализованы, `PLUS3.ROM` загружается, `ROM16` запускает 48K ROM в 16K-режиме; контроллер диска +3 uPD765A и DSK реализованы.
+Floating bus +3 смоделирован как retained-bus latch. Снимки +2A/+3 существуют в `.Z80` и восстанавливают
 восемь банков RAM и порты `0x7FFD`/`0x1FFD`; в `.SNA` нет поля `0x1FFD`.
 Contention +3 смоделирован через банки 4–7, шаблон 1/0/7/6/5/4/3/2, окно 129 T
 и задержку только MREQ. Для `.Z80` +2 используется `PLUS2.ROM`; формат `.SNA`
@@ -434,7 +448,19 @@ core is also MIT licensed; its copyright notice and license are preserved in
 [`src/user/z80/LICENSE`](src/user/z80/LICENSE). The STC parser/player is a
 port of ReVerieTracker's MIT-licensed `stcformat` and `stcengine` packages;
 attribution and the MIT notice are preserved in
-[`src/user/stc_LICENSE.txt`](src/user/stc_LICENSE.txt). The MIT-licensed ZX
+[`src/user/stc_LICENSE.txt`](src/user/stc_LICENSE.txt). The +3 floppy
+controller is based on the zlib-licensed `upd765.h` from
+[floooh/chips](https://github.com/floooh/chips) at commit
+`7ef8776f637a6424ac615da64de6b968b06de791`, vendored in
+[`src/user/upd765.h`](src/user/upd765.h) with its notice retained. The
++3DOS test disk is `hello.dsk` from
+[ha1tch/plus3](https://github.com/ha1tch/plus3) at commit
+`b7eeb82ecd492e9a7ceb9a21a0a239862a8d5c13`, shipped as
+[`tests/fixtures/plus3/HELLO.DSK`](tests/fixtures/plus3/HELLO.DSK) under
+Apache-2.0; its license is in
+[`tests/fixtures/plus3/LICENSE`](tests/fixtures/plus3/LICENSE) and its
+provenance is in [`docs/PLUS3_DISK_LICENSE.md`](docs/PLUS3_DISK_LICENSE.md).
+The MIT-licensed ZX
 Dino game fixture is documented in
 [`docs/ZXDINO_LICENSE.md`](docs/ZXDINO_LICENSE.md) and
 [`docs/ZXSNAKE_LICENSE.md`](docs/ZXSNAKE_LICENSE.md). The bundled original

@@ -308,11 +308,11 @@
       таблицы, а `scripts/test-zx48-plus3-vm.py` прогоняет
       project-owned `PLUS3PG.ROM` с проверкой всех ROM-банков и special
       paging; `make test-zx48-tap-stream` теперь покрывает и +3 LOAD/VERIFY.
-      Контроллер диска +3 пока отсутствует; `.Z80`-снимки +3 добавлены отдельно.
+      Контроллер диска +3 добавлен отдельно (см. сделанный пункт FDC/DSK ниже).
 - [x] +2A/+3 gate-array contention: банки 4–7 считаются contended в любом
       слоте, шаблон `1,0,7,6,5,4,3,2`, окно 129 T, задержка только MREQ
       (I/O и internal cycles не замедляются); 32-T INT pulse +3 и
-      FDC-порты `0x2FFD`/`0x3FFD` (idle 0xFF вместо floating bus). Границы
+      FDC-порты `0x2FFD`/`0x3FFD` (FDC не отдаёт floating-bus данные). Границы
       шаблона, банковский маппинг и декодирование портов покрыты
       `make test-zx48-plus3 test-zx48-timing` и golden-тестом +3 ROM; VM-тест
       raster-фаз для +3 остаётся в пункте остаточной точности ULA.
@@ -359,6 +359,14 @@
       открываются read-only, бинарные/не-ASCII отвергаются. F4 на `.TAP`
       сохраняет импорт в native BASIC. VM-тест `scripts/test-zxfm-editor-vm.py`
       редактирует `/HOME/EDIT.TXT`, сохраняет и проверяет байты.
+- [x] ZXFM: рекурсивное удаление каталогов по F8 с отдельным подтверждением.
+      Вложенные файлы и каталоги удаляются через повторное чтение каталога
+      малыми пакетами; `/MNT/VDISK` остаётся read-only. Добавлен
+      `scripts/test-zxfm-delete-vm.py`, обновлены `docs/ZXFM.md` и M-06.
+- [x] ZXFM: агрегатный размер каталога в F9. Рекурсивный обход суммирует
+      файлы в подкаталогах; при достижении лимита 512 записей показывается
+      `SIZE: UNAVAILABLE`. Добавлен `scripts/test-zxfm-size-vm.py` с
+      golden-фрагментом модального окна `SIZE.PPM`.
 
 - [x] BASIC BEEP/PAUSE timing: PIT channel 0 переведён в режим 2, добавлен
       latched sub-tick счётчик и системный вызов `zx_beep_us` (91). `BEEP`
@@ -372,8 +380,23 @@
       (`make test-vfs-storage` на 320 KiB), поэтому устаревшие ограничения из
       документации удалены. Заодно исправлены устаревшие маркеры `Commands: help` в SSH-
       интеграции.
-Состояние на 2026-12-23: все шесть suites `z80test` проходят полностью; TAP, VFS,
-FAT16 и interrupt-регрессии проходят. `BLOCKIO.SNA` проверен в VM, а
+- [x] Реализовать +3 uPD765A FDC и `.DSK`: стандартные и расширенные CPC-образы,
+      чтение/запись (включая multi-sector), FORMAT TRACK для существующей
+      геометрии образа, seek/recalibrate, sense interrupt/drive status, read
+      ID и specify; контроллер присутствует в +3 и без диска, порты
+      `0x2FFD`/`0x3FFD`. `.DSK` открывается напрямую и из ZXFM, записываемые
+      образы на `/HOME` сохраняются при выходе, `/MNT/VDISK` остаётся
+      read-only. `+3DOS` грузит `A:HELLO.BAS`, сохраняет `A:COPY.BAS` и
+      выполняет `FORMAT "A:"`; `scripts/test-zx48-fdc-vm.py` проверяет
+      `FDCHELLO.PPM`, `FDCSAVE.PPM`, `FDCPROMPT.PPM`, `FDCFORMAT.PPM` и
+      изменённый каталог образа, `make test-zx48-fdc` покрывает контроллер на
+      хосте. Остаются READ TRACK/SCAN/READ DELETED и FDC state в снимках.
+- [x] Исправить адресацию порта `OUTI`/`OUTD`: на шину выходит B уже после
+      декремента; добавить проверки в `make test-z80-block-repeat-wait` и
+      сохранить прохождение всех шести `z80test`. Это разблокировало запись
+      `+3DOS` через FDC.
+Состояние на 2026-12-24: все шесть suites `z80test` проходят полностью; TAP, VFS,
+FAT16, interrupt- и FDC-регрессии проходят. `BLOCKIO.SNA` проверен в VM, а
 `RASTER.SNA`, `RASTERT.SNA`, `RASTER128.SNA`, `RASTERT128.SNA`, `SUBRAS.SNA`
 и `TOPBORDER.SNA` подтвердили border и рассчитанную независимой моделью
 границу red/blue; все шесть режимов `scripts/test-zx48-raster-vm.py`
@@ -452,12 +475,12 @@ ZX Fusion развивается одновременно как совреме�
       INT delay не входит в SNA/Z80
       (`docs/ZX48_RUNTIME.md`, `docs/ARCHITECTURE.md`).
 - [ ] **Модели и расширения.** Память +2A/+3, четыре ROM-банка,
-      gate-array contention и декодирование FDC-портов уже реализованы и
-      покрыты boot/paging/timing тестами; +2A/+3 `.Z80`-снимки уже
-      сохраняют и восстанавливают `0x7FFD`/`0x1FFD`. Остаются сам WD1772
-      FDC, а также Interface 1/MGT/Multiface, SamRom и paged TR-DOS ROM.
-      Для каждого режима добавить понятную диагностику и тесты
-      (`docs/ZX48_RUNTIME.md`).
+      gate-array contention, uPD765A FDC/DSK и +2A/+3 `.Z80`-снимки уже
+      реализованы и покрыты boot/paging/FDC/timing тестами. Остаются
+      Interface 1/MGT/Multiface, SamRom и paged TR-DOS ROM, неиспользуемые
+      FDC-команды READ TRACK/SCAN/READ DELETED и сохранение
+      FDC-состояния в снимках. Для каждого режима добавить понятную
+      диагностику и тесты (`docs/ZX48_RUNTIME.md`).
 ### 2. Совместимость Spectrum: BASIC
 
 - [ ] **Бинарные строки, символы и импорт TAP.** Сделать строки
@@ -495,8 +518,7 @@ ZX Fusion развивается одновременно как совреме�
       проверяются потоковым VFS-тестом на 320 KiB (`README.md`, `docs/ZXFM.md`,
       `docs/SDK.md`, `docs/NETWORKING.md`).
 - [ ] **ZXFM: большие каталоги и UI.** Снять лимит 512 записей, добавить
-      рекурсивное удаление, сохранение отметок между сессиями, action menu и
-      агрегатный размер каталога; обновить stage list в `docs/ZXFM.md`.
+      сохранение отметок между сессиями и action menu.
 - [ ] **ZXFM: расширенный редактор.** Добавить undo/redo, выделение и
       cut/copy/paste, Save As, поддержку UTF-8/кириллического шрифта и
       подсветку синтаксиса; текущий F4-редактор работает с ASCII, tab/LF/CRLF

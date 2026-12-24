@@ -23,8 +23,8 @@ the guest or its RAM, including while paused. Direct paths still default to
 direct 48K launch, TAPE128 and TAPEPLUS2. This checks standard ROM loading;
 custom loaders and arbitrary games still require their own compatibility checks.
 
-For a snapshot, screen, or ROM, open ZXFM, select a `.SNA`, `.Z80`, `.SCR`, or `.ROM` file,
-and press Enter.
+For a snapshot, screen, ROM, or +3 disk image, open ZXFM, select a `.SNA`,
+`.Z80`, `.SCR`, `.ROM`, or `.DSK` file, and press Enter.
 ZXFM passes its full path to ZX48 and resumes with the same panels when ZX48
 exits. This avoids entering a path at the runtime prompt. Snapshots over the
 256 KiB read-file limit are refused before launch. The manual path prompt is
@@ -42,8 +42,8 @@ still available when ZX48 is started directly from the shell.
    `TAPEPLUS2` or `TAPEPLUS3` to boot that ROM with a standard TAP image
    mounted for fast loading. Alternatively, enter an absolute path to a
    16 KiB 48K/16K, 32 KiB 128K or 64 KiB +3 `.ROM`, a 48K/128K `.SNA`, a
-   16K/48K/128K/+2/+2A/+3 `.Z80` snapshot, a 6912-byte `.SCR` screen, or a `.TAP`
-   with standard CODE blocks.
+   16K/48K/128K/+2/+2A/+3 `.Z80` snapshot, a 6912-byte `.SCR` screen, a `.TAP`
+   with standard CODE blocks, or a `.DSK` +3 floppy image.
    `TAPE` prompts for the TAP path. Before the guest starts or resumes, ZX48
    waits briefly for all host keys to be released so the Enter used to submit a
    path is not delivered to the Spectrum keyboard.
@@ -310,9 +310,7 @@ are checked by the host timing and paging helpers. The +3 gate-array floating
 bus keeps a retained video-bus value, updated by display fetches and by CPU
 accesses to home RAM banks 4-7; qualified low mirror ports expose it while
 paging is unlocked, and a display-bank change preserves the old value until the
-next fetch. The FDC ports are decoded to an idle 0xFF so an unimplemented
-controller cannot leak floating-bus data into the ROM's probe; the WD1772
-controller itself remains pending.
+next fetch. The +3 FDC and DSK support is described below.
 
 ## Direct CODE TAP loading
 
@@ -348,9 +346,27 @@ A file named
 halves of a 128K image map to ROM banks 0 and 1 in file order; a 64 KiB +3
 image is four 16 KiB banks in file order. Other lengths are rejected. This is
 the ROM's Z80 BASIC, separate from ZX Fusion's native BASIC application.
-Keyboard and screen output use the ZX48 Spectrum hardware model. The +3
-WD1772 floppy controller is not emulated; its ports read idle 0xFF and writes
-are ignored. See [the separate ROM copyright and redistribution terms](ROM_LICENSE.md).
+Keyboard and screen output use the ZX48 Spectrum hardware model. See
+[the separate ROM copyright and redistribution terms](ROM_LICENSE.md).
+
+## +3 floppy controller and DSK
+
+The +3 model exposes a uPD765A-compatible FDC at `0x2FFD` (main status) and
+`0x3FFD` (data/command). The controller is present even when no image is
+inserted, so the +3 ROM identifies the +3 model and reports its drive set. The
+emulator implements SPECIFY, RECALIBRATE, SEEK, SENSE INTERRUPT STATUS, SENSE
+DRIVE STATUS, READ ID, single- and multi-sector READ DATA/WRITE DATA, and
+FORMAT TRACK. FORMAT keeps the sector geometry already described by the DSK
+track; it does not create a new track layout. Drive
+selects are aliased to one attached image; `A:` is the +3's built-in disk and
+`M:` is its RAMdisk. Standard and extended CPC DSK containers are accepted up to
+the 256 KiB whole-file read limit. A `.DSK` path, or Enter on it in ZXFM, boots
+`PLUS3.ROM` with the image attached. Writable images are committed when ZX48
+returns to the shell; `/MNT/VDISK` images are write-protected. READ TRACK,
+SCAN and READ DELETED DATA are not implemented, and FDC/disk state is not stored
+in `.Z80`/`.SNA` snapshots. Host coverage is `make test-zx48-fdc`; the +3DOS
+load/save/format path and disk persistence are checked by
+`python3 scripts/test-zx48-fdc-vm.py`.
 
 `TAPE` mode opens a standard TAP file for block-by-block reads, then boots the ROM.
 When the ROM calls its [LD-BYTES routine at `0x0556`](https://skoolkid.github.io/rom/asm/0556.html),
@@ -401,9 +417,10 @@ an explanatory message.
   four special all-RAM paging configurations; the +3 gate-array contention
   model is implemented (banks 4-7, 1/0/7/6/5/4/3/2, 129-T window, MREQ only)
   together with its 32-T-state interrupt pulse. +2A/+3 `.Z80` snapshots restore
-  paging and both ports; F5/SNA remains unsupported. The +3 WD1772 controller
-  (beyond its port-decode stub) remains pending. The 16K hardware modifier is
-  supported for `.Z80` images, including F6 save and the upper-RAM open-bus
+  paging and both ports; F5/SNA remains unsupported for +3. The +3 uPD765A FDC
+  and DSK read/write paths plus FORMAT TRACK are implemented; READ TRACK, SCAN,
+  READ DELETED DATA and FDC snapshot state remain pending. The 16K hardware modifier
+  is supported for `.Z80` images, including F6 save and the upper-RAM open-bus
   behavior.
 - Z80 execution with cycle counts, 50 Hz frame pacing, frame interrupts,
   16K/48K/128K/+3 ROM and RAM mapping, ULA keyboard port input, Kempston joystick input,

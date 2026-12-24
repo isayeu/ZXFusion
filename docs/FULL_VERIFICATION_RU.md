@@ -32,7 +32,7 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img make image
 sha256sum build/ZXFusion-verify.img
 ```
 
-После хостовых проверок H-01–H-13 запустите ВМ в отдельном терминале и
+После хостовых проверок H-01–H-14 запустите ВМ в отдельном терминале и
 дождитесь `ZX>`:
 
 ```sh
@@ -110,6 +110,13 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img ./scripts/run-qemu.sh
   результат: `PLAYWAV: 72 PCM format/rate cases, 32-bit PCM, float/extensible
   WAV, stereo mix, bounded writes, short reads, cancellation and malformed WAV
   passed`.
+- [ ] **H-14 — +3 uPD765A FDC и DSK на хосте.** `make test-zx48-fdc`
+  проверяет reset, READ ID, одиночное и multi-sector чтение/запись, FORMAT
+  TRACK, seek, write-protect и разбор DSK. `make test-z80-block-repeat-wait`
+  проверяет, что `OUTI`/`OUTD` выводят на порт с B после декремента, а
+  `make test-z80-reference` проходит все шесть наборов. Ожидаемый результат:
+  `ZX48 FDC: uPD765 reset, read/write, multi-sector, format, seek and DSK parsing passed`
+  и прохождение всех Z80-наборов.
 
 Эти команды запускают существующие проверки проекта. Они не заменяют проверки
 в ВМ и не утверждают совместимость с произвольной программой Spectrum.
@@ -182,8 +189,11 @@ rm /HOME/VERIFY
 - [ ] **M-01 — панели.** Tab переключает панели; стрелки перемещают выбор;
   Enter открывает каталог; Backspace переходит к родителю; R обновляет список.
 - [ ] **M-02 — просмотр и сведения.** F3 показывает текстовый файл; F9
-  показывает тип и размер; прокрутка работает в каталоге длиннее видимой
-  области.
+  показывает тип и размер, а для каталога — суммарный размер вложенных файлов;
+  прокрутка работает в каталоге длиннее видимой области. Автоматически:
+  `python3 scripts/test-zxfm-size-vm.py` — ожидается
+  `{"case": "zxfm-size", "directory": "DIR", "bytes": 600, "golden": "SIZE.PPM"}`
+  и `ZXFM aggregate directory size VM: 1 case passed`.
 - [ ] **M-03 — изменение файлов.** F2 переименовывает, F5 копирует, F6
   перемещает, F7 создаёт каталог, F8 удаляет после подтверждения. Проверяйте
   фактические имена в `ls` после выхода. Проверяйте отказ при существующем
@@ -192,9 +202,13 @@ rm /HOME/VERIFY
   I инвертирует, U снимает отметки; F5/F6 действуют на отмеченные файлы.
 - [ ] **M-05 — возврат из BASIC.** Откройте `.BAS` через Enter, затем
   введите `EXIT` в BASIC. ZXFM должен восстановить оба пути и выбранный файл.
-- [ ] **M-06 — предохранители.** В `/VAR/LIB/ZXFM/DELTEST` удаление пустого
-  каталога допустимо; непустой каталог должен быть отклонён. Используйте
-  подготовленные файлы оттуда, не личные данные.
+- [ ] **M-06 — предохранители и рекурсивное удаление.** В
+  `/VAR/LIB/ZXFM/DELTEST` F8 удаляет пустой каталог и каталог `FULL` вместе с
+  вложенным `KEEP.TXT` после отдельного подтверждения; соседние файлы должны
+  остаться. Все элементы `/MNT/VDISK` по-прежнему должны отклоняться.
+  Автоматически: `python3 scripts/test-zxfm-delete-vm.py` — ожидается
+  `{"case": "zxfm-delete", "tree": "removed recursively", "kept": "KEEP.TXT"}`
+  и `ZXFM recursive directory delete VM: 1 case passed`.
 - [ ] **M-07 — прямой запуск снимка.** В `/MNT/VDISK` нажмите Enter на
   `Z80DEMO.SNA` и `Z80DEMO.Z80`. Должен запуститься ZX48 без приглашения
   ввести путь. Нажмите Escape; обе панели и выбранный файл должны
@@ -378,11 +392,23 @@ Escape или Ctrl+C и проверьте возврат к `ZX>`.
   border), а в 48K-модели прочитался бы нулевой байт страницы 4 (красный
   border). Ожидаемый результат: `{"case": "zx16k", "snapshot": "ZX16K.Z80",
   "border": 4}` и `ZX48 16K hardware modifier VM: 1 case passed`.
+- [ ] **Z-20 — +3 FDC, DSK и FORMAT в ВМ.**
+  `python3 scripts/test-zx48-fdc-vm.py` загружает `PLUS3.ROM`, подключает
+  лицензированный `HELLO.DSK` (read-only из VDISK, а для записи и
+  форматирования — копии в `/HOME`), выбирает +3 BASIC и выполняет
+  `LOAD "A:HELLO.BAS"`, `SAVE "A:COPY.BAS"` и `FORMAT "A:"` через ROM +3DOS.
+  Экраны сравниваются с `FDCHELLO.PPM`, `FDCSAVE.PPM`, `FDCPROMPT.PPM` и
+  `FDCFORMAT.PPM`. После выхода ZX48 тест извлекает `/HOME/HELLO.DSK`,
+  проверяет запись `COPY.BAS`, затем отсутствие `HELLO`/`COPY` и заполнение
+  отформатированного образа байтами `0xE5`. Ожидаемый результат: три JSON-кейса
+  `fdc-hello`/`fdc-save`/`fdc-format` и строка
+  `ZX48 FDC VM: +3 ROM probe, uPD765 read/write/format and +3DOS HELLO.BAS/COPY.BAS persistence passed`.
 
 Теперь beeper и AY сводятся в единый 44.1 kHz PCM-поток при наличии AC'97;
 без AC'97 остаётся одноголосный PC-speaker fallback. Ожидаемыми ограничениями
 остаются TZX control-flow/direct-recording блоки, отдельные
-instruction-internal bus-idle и отдельные floating-bus края, +3 FDC и `.SNA`-снимки +3,
+instruction-internal bus-idle и отдельные floating-bus края, `.SNA`-снимки
++3, FDC READ TRACK/SCAN/READ DELETED и FDC-состояние в снимках,
 часть моделей/периферии и полнота аудиофазы в снимках. Дополнительно: ROM `LD-BYTES`
 читает `DE` байт данных и следующий checksum; остаток физического TAP-блока
 относится к паузе/следующей leader-секции и fast-адаптер потребляет его вместе

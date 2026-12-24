@@ -99,11 +99,13 @@ The block-I/O formulas follow section 4.3 of the
 [Undocumented Z80 Documented](https://www.z80.info/zip/z80-documented.pdf).
 Repeated block instructions expose their internal repeat interval through the
 same `bus_cyc` phase used by ULA contention; host coverage is provided by
-`make test-z80-block-repeat-wait`.
+`make test-z80-block-repeat-wait`. `OUTI` and `OUTD` place the post-decrement
+B value on the high half of the port address; the repeat test asserts this
+because +3DOS uses `OUTI` to reach FDC data port `0x3FFD`.
 
 The native BASIC work continues. ZX48 already provides 48K, 128K, original
-+2 and +3 memory models, ROM execution, direct TAP block loading, and
-SNA/Z80 snapshots.
++2 and +3 memory models, ROM execution, +3 FDC/DSK support, direct TAP block
+loading, and SNA/Z80 snapshots.
 Timing and hardware compatibility still require broader program coverage. The BASIC feature matrix is maintained in
 [BASIC compatibility](BASIC_COMPATIBILITY.md). The
 [Fuse reference review](FUSE_REFERENCE.md) records useful implementation

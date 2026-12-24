@@ -24,6 +24,21 @@ The sources are pinned, their license texts are retained, and the freestanding
 build uses the small compatibility layer in `src/user/ogg/`. No math library is
 required by the decoder.
 
+## Floppy controller dependency added on 2026-12-24
+
+- [floooh/chips](https://github.com/floooh/chips) at commit
+  `7ef8776f637a6424ac615da64de6b968b06de791` provides the standalone
+  zlib-licensed `chips/upd765.h` NEC uPD765 model. It is vendored as
+  `src/user/upd765.h` with its license notice retained; the local freestanding,
+  multi-sector, seek-interrupt and FORMAT TRACK changes are recorded in the file
+  header.
+- [ha1tch/plus3](https://github.com/ha1tch/plus3) at commit
+  `b7eeb82ecd492e9a7ceb9a21a0a239862a8d5c13` provides the Apache-2.0
+  `pkg/diskimg/testdata/hello.dsk` fixture, used as
+  `tests/fixtures/plus3/HELLO.DSK`. Its license is copied to
+  `tests/fixtures/plus3/LICENSE` and its provenance is recorded in
+  `docs/PLUS3_DISK_LICENSE.md`.
+
 ## Review of the projects supplied on 2026-12-21
 
 The links below were checked as reference material. No external source was
