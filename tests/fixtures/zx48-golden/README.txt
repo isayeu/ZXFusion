@@ -37,3 +37,15 @@ The four ROM boot screens are checked independently:
 
     python3 scripts/test-zx48-rom-vm.py
     python3 scripts/test-zx48-rom-vm.py --update-golden
+
+FDCHELLO.PPM, FDCSAVE.PPM, FDCPROMPT.PPM and FDCFORMAT.PPM are normalized
++3 BASIC screens from the uPD765A FDC test. FDCHELLO is the 0 OK result of
+LOAD "A:HELLO.BAS" from the license-cleared HELLO.DSK; FDCSAVE is the 0 OK
+result after SAVE "A:COPY.BAS"; FDCPROMPT is the "Disk is already formatted"
+prompt of FORMAT "A:"; FDCFORMAT is the 0 OK result after formatting. The test
+also extracts the rewritten /HOME disk images after ZX48 exits and checks for
+the new COPY.BAS directory entry, then for the cleared names and 0xE5 fill of
+the formatted image:
+
+    python3 scripts/test-zx48-fdc-vm.py
+    python3 scripts/test-zx48-fdc-vm.py --update-golden

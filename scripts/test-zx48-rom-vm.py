@@ -28,7 +28,10 @@ CASES = {
     "rom16": {"fixture": "48.ROM", "golden": "ROM48.PPM", "command": "ROM16"},
     "rom128": {"fixture": "128.ROM", "golden": "ROM128.PPM"},
     "romplus2": {"fixture": "PLUS2.ROM", "golden": "ROMPLUS2.PPM"},
-    "romplus3": {"fixture": "PLUS3.ROM", "golden": "ROMPLUS3.PPM"},
+    # The real uPD765A probe postpones the +3 menu for a few seconds, so wait
+    # past the stable blank/copyright frame before accepting a boot screen.
+    "romplus3": {"fixture": "PLUS3.ROM", "golden": "ROMPLUS3.PPM",
+                 "settle": 5.0},
 }
 QCODES = {" ": "spc", "\n": "ret", "/": "slash", ".": "dot", "-": "minus"}
 
@@ -223,6 +226,8 @@ def run_case(name: str) -> dict:
         time.sleep(0.5)
         entry = case.get("command") or "/mnt/vdisk/" + fixture.lower()
         type_text(command, entry + "\n")
+        if case.get("settle"):
+            time.sleep(case["settle"])
 
         frame_path = out / "boot.ppm"
         previous = None

@@ -741,7 +741,8 @@ static uint8_t ind(z80* const z) {
 static uint8_t outi(z80* const z) {
   mark_flags_modified(z);
   const uint8_t val = rb(z, get_hl(z));
-  io_out(z, get_bc(z), val);
+  /* OUTI/OUTD place the post-decrement B on the address bus. */
+  io_out(z, (uint16_t)(get_bc(z) - 0x100u), val);
   set_hl(z, get_hl(z) + 1);
   z->b -= 1;
   block_io_flags(z, val, z->l);
@@ -752,7 +753,8 @@ static uint8_t outi(z80* const z) {
 static uint8_t outd(z80* const z) {
   mark_flags_modified(z);
   const uint8_t val = rb(z, get_hl(z));
-  io_out(z, get_bc(z), val);
+  /* OUTI/OUTD place the post-decrement B on the address bus. */
+  io_out(z, (uint16_t)(get_bc(z) - 0x100u), val);
   set_hl(z, get_hl(z) - 1);
   z->b -= 1;
   block_io_flags(z, val, z->l);

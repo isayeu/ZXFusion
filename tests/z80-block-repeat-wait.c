@@ -8,6 +8,8 @@ static unsigned int phases[8];
 static unsigned int phase_count;
 static unsigned int port_reads;
 static unsigned int port_writes;
+static unsigned int last_port_in;
+static unsigned int last_port_out;
 
 static unsigned int bc(const z80 *cpu) {
     return ((unsigned int)cpu->b << 8) | cpu->c;
@@ -33,14 +35,14 @@ static unsigned int memory_wait(z80 *cpu, uint16_t address, bool write) {
 
 static unsigned char port_in(z80 *cpu, uint16_t port) {
     (void)cpu;
-    (void)port;
+    last_port_in = port;
     ++port_reads;
     return 0x5a;
 }
 
 static void port_out(z80 *cpu, uint16_t port, unsigned char value) {
     (void)cpu;
-    (void)port;
+    last_port_out = port;
     (void)value;
     ++port_writes;
 }
@@ -49,6 +51,7 @@ static void init(z80 *cpu, unsigned char opcode) {
     memset(memory, 0, sizeof(memory));
     memset(phases, 0, sizeof(phases));
     phase_count = port_reads = port_writes = 0;
+    last_port_in = last_port_out = 0;
     memory[0] = 0xed;
     memory[1] = opcode;
     z80_init(cpu);
@@ -98,6 +101,8 @@ static void check_inir(void) {
     assert(cpu.pc == 0 && bc(&cpu) == 0x0101);
     assert(cpu.cyc == 21 && cpu.bus_cyc == 24);
     assert(port_reads == 1 && memory[0x4000] == 0x5a);
+    /* INI/IND use B before it is decremented; OUTI/OUTD after. */
+    assert(last_port_in == 0x0201);
     assert(phase_count == 3 && phases[0] == 0 && phases[1] == 4 &&
            phases[2] == 16);
 }
@@ -108,7 +113,7 @@ static void check_otir(void) {
     z80_step(&cpu);
     assert(cpu.pc == 0 && bc(&cpu) == 0x0101);
     assert(cpu.cyc == 21 && cpu.bus_cyc == 20);
-    assert(port_writes == 1);
+    assert(port_writes == 1 && last_port_out == 0x0101);
     assert(phase_count == 3 && phases[0] == 0 && phases[1] == 4 &&
            phases[2] == 8);
 }

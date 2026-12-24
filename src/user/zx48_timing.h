@@ -19,7 +19,7 @@ enum {
     ZX48_DISPLAY_FETCH_START = 14338,
     ZX128_DISPLAY_FETCH_START = 14364,
     /* The +2A/+3 gate array presents a retained ULA bus byte through the
-     * WD1772-adjacent floating-bus control; its first fetch is three T-states
+     * gate-array floating-bus control; its first fetch is three T-states
      * after the 128K fetch point (Fuse's +3 bus model uses 14367). */
     ZXPLUS3_BUS_FIRST_FETCH = 14367,
     /* The Amstrad gate array holds /WAIT for one extra T-state at the end of

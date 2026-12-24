@@ -45,9 +45,9 @@ static inline int zx48_plus3_7ffd_port(unsigned int port) {
     return (port & 0x8002u) == 0 && (port & 0x4000u) != 0;
 }
 
-/* The +3 gate array decodes its WD1772 controller at 0x2FFD (status/command)
- * and 0x3FFD (data). A12 selects the register and A1 is clear; the other low
- * address bits are mirrors. */
+/* The +3 gate array decodes its uPD765A floppy controller at 0x2FFD (main
+ * status) and 0x3FFD (data/command). A12 selects the register and A1 is clear;
+ * the other low address bits are mirrors. */
 static inline int zx48_plus3_fdc_port(unsigned int port) {
     unsigned int decoded = port & 0xf002u;
     return decoded == 0x2000u || decoded == 0x3000u;

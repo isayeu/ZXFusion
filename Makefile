@@ -37,6 +37,7 @@ OGG_OBJS := $(OGG_TREMOR_OBJS) $(OGG_LIBOGG_OBJS) \
 HOST_OGG_SRCS := $(addprefix src/user/ogg/,$(OGG_TREMOR_SRCS)) \
 	$(addprefix src/user/ogg/libogg/src/,$(OGG_LIBOGG_SRCS))
 ZX48_LOG_OBJ := $(BUILD_DIR)/zx48-log-user.o
+ZX48_FDC_OBJ := $(BUILD_DIR)/zx48-fdc-user.o
 USER_RUNTIME_OBJ := $(BUILD_DIR)/user-runtime.o
 USER_SYSCALL_OBJ := $(BUILD_DIR)/user-syscall.o
 USER_SHA256_OBJ := $(BUILD_DIR)/sha256-user.o
@@ -50,7 +51,7 @@ USER_SHA512_OBJ := $(BUILD_DIR)/sha512-user.o
 USER_ED25519_OBJ := $(BUILD_DIR)/ed25519-user.o
 USER_CHACHAPOLY_OBJ := $(BUILD_DIR)/ssh-chachapoly-user.o
 
-.PHONY: all image run crypto test-crypto test-sshd test-basic-numeric test-basic-snake test-basic-space test-zx48-interrupts test-zx48-timing test-zx48-plus3 test-zx48-floating-bus test-z80-reference test-z80-memory-wait test-z80-block-repeat-wait test-z80-io-wait test-fat16-app-read test-fat16-lfn-fold test-ay-mixer test-ay-stream test-beeper-mixer test-zx48-audio test-stc-player fpu-context-app clean
+.PHONY: all image run crypto test-crypto test-sshd test-basic-numeric test-basic-snake test-basic-space test-zx48-interrupts test-zx48-timing test-zx48-plus3 test-zx48-fdc test-zx48-floating-bus test-z80-reference test-z80-memory-wait test-z80-block-repeat-wait test-z80-io-wait test-fat16-app-read test-fat16-lfn-fold test-ay-mixer test-ay-stream test-beeper-mixer test-zx48-audio test-stc-player fpu-context-app clean
 
 all: image
 
@@ -210,11 +211,18 @@ test-zx48-plus3:
 		tests/zx48-plus3.c -o $(BUILD_DIR)/test-zx48-plus3
 	$(BUILD_DIR)/test-zx48-plus3
 
+test-zx48-fdc:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user \
+		tests/zx48-fdc.c src/user/zx48_fdc.c -o $(BUILD_DIR)/test-zx48-fdc
+	$(BUILD_DIR)/test-zx48-fdc tests/fixtures/plus3/HELLO.DSK
+
 test-zx48-floating-bus:
 	@mkdir -p $(BUILD_DIR)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
 		-Isrc/user -Isrc/user/include tests/zx48-floating-bus.c \
-		src/user/spectrum_input.c src/user/ay_mixer.c -Wl,--gc-sections \
+		src/user/spectrum_input.c src/user/ay_mixer.c src/user/zx48_fdc.c \
+		-Wl,--gc-sections \
 		-o $(BUILD_DIR)/test-zx48-floating-bus
 	$(BUILD_DIR)/test-zx48-floating-bus
 
@@ -489,7 +497,13 @@ $(APP_PROTECT): $(BUILD_DIR)/protect-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_O
 $(APP_PROCESS_DEMO): $(BUILD_DIR)/process-demo-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
 	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/process-demo-user.o
 
-$(BUILD_DIR)/zx48-user.o: src/user/zx48.c src/user/zx48_tap_stream.h src/user/z80/z80.h src/user/zx48_timing.h src/user/zx48_tap.h src/user/zx48_pulse.h src/user/zx48_tzx.h src/user/zx48_z80.h src/user/zx48_log.h src/user/include/zxos.h src/abi/syscall.h src/user/beeper_mixer.h
+$(BUILD_DIR)/zx48-user.o: src/user/zx48.c src/user/zx48_tap_stream.h src/user/z80/z80.h src/user/zx48_timing.h src/user/zx48_tap.h src/user/zx48_pulse.h src/user/zx48_tzx.h src/user/zx48_z80.h src/user/zx48_log.h src/user/zx48_paging.h src/user/zx48_fdc.h src/user/upd765.h src/user/include/zxos.h src/abi/syscall.h src/user/beeper_mixer.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
+
+$(ZX48_FDC_OBJ): src/user/zx48_fdc.c src/user/zx48_fdc.h src/user/upd765.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
@@ -537,8 +551,8 @@ $(BUILD_DIR)/z80-core-user.o: src/user/z80/z80.c src/user/z80/z80.h
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -DZX_FREESTANDING -c $< -o $@
 
-$(APP_ZX48): $(ZX48_LOG_OBJ) $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(BUILD_DIR)/ay-mixer-user.o $(BUILD_DIR)/beeper-mixer-user.o $(BUILD_DIR)/pcm-sink-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/z80-core-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(ZX48_LOG_OBJ) $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(BUILD_DIR)/ay-mixer-user.o $(BUILD_DIR)/beeper-mixer-user.o $(BUILD_DIR)/pcm-sink-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/z80-core-user.o
+$(APP_ZX48): $(ZX48_LOG_OBJ) $(ZX48_FDC_OBJ) $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(BUILD_DIR)/ay-mixer-user.o $(BUILD_DIR)/beeper-mixer-user.o $(BUILD_DIR)/pcm-sink-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/z80-core-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(ZX48_LOG_OBJ) $(ZX48_FDC_OBJ) $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(BUILD_DIR)/ay-mixer-user.o $(BUILD_DIR)/beeper-mixer-user.o $(BUILD_DIR)/pcm-sink-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/z80-core-user.o
 
 $(BUILD_DIR)/ay-mixer-user.o: src/user/ay_mixer.c src/user/ay_mixer.h
 	@mkdir -p $(BUILD_DIR)
@@ -632,7 +646,7 @@ run: image
 
 clean:
 	rm -f $(ZX48_LOG_OBJ) $(BUILD_DIR)/vfs.o $(BUILD_DIR)/playwav-user.o $(OGG_OBJS) $(BUILD_DIR)/host-oggdecode
-	rm -f $(BUILD_DIR)/uefi.obj $(KERNEL_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(BUILD_DIR)/hello-user.o $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/draw-user.o $(BUILD_DIR)/mc-user.o $(BUILD_DIR)/MC.ELF $(BUILD_DIR)/zxfm-user.o $(BUILD_DIR)/stc-player-user.o $(BUILD_DIR)/ay-mixer-user.o $(BUILD_DIR)/protect-user.o $(BUILD_DIR)/process-demo-user.o $(BUILD_DIR)/sshd-user.o $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(BUILD_DIR)/beeper-mixer-user.o $(BUILD_DIR)/z80-core-user.o $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_SSHD) $(APP_ZX48) $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_FAT_OBJ) \
+	rm -f $(BUILD_DIR)/uefi.obj $(KERNEL_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(BUILD_DIR)/hello-user.o $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/draw-user.o $(BUILD_DIR)/mc-user.o $(BUILD_DIR)/MC.ELF $(BUILD_DIR)/zxfm-user.o $(BUILD_DIR)/stc-player-user.o $(BUILD_DIR)/ay-mixer-user.o $(BUILD_DIR)/protect-user.o $(BUILD_DIR)/process-demo-user.o $(BUILD_DIR)/sshd-user.o $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(ZX48_FDC_OBJ) $(BUILD_DIR)/beeper-mixer-user.o $(BUILD_DIR)/z80-core-user.o $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_SSHD) $(APP_ZX48) $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_FAT_OBJ) \
 		$(KERNEL_ELF) $(KERNEL_BIN) $(EFI_APP) $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(USER_SHA256_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) $(KERNEL_NET_OBJ)
 
 $(BUILD_DIR)/vfs.o: src/kernel/vfs.c src/kernel/vfs.h src/kernel/fat16.h src/abi/syscall.h

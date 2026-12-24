@@ -7,6 +7,7 @@
 #include "zx48_z80.h"
 #include "zx48_timing.h"
 #include "zx48_paging.h"
+#include "zx48_fdc.h"
 #include "zx48_log.h"
 #include "ay_mixer.h"
 #include "beeper_mixer.h"
@@ -27,6 +28,10 @@ typedef struct {
     unsigned char ram128[8][16384];
     unsigned char rom128[4][16384];
     unsigned char file[ZX48_FILE_MAX];
+    unsigned int disk_size;
+    unsigned char disk_writable;
+    char disk_path[64];
+    zx48_fdc fdc;
     unsigned char snapshot[ZX48_SNA128_DUP_SIZE];
     zx48_tap_stream tape_stream;
     unsigned int tape_size;
@@ -482,10 +487,14 @@ static unsigned char port_read(z80 *cpu, uint16_t port) {
         if (m->ay_fuller && (port & 0xffu) == 0x7fu)
             return fuller_joystick(m);
     }
-    /* The +3 FDC is not emulated yet, but its ports must not fall through to
-     * the floating bus. Return the idle/no-device value so the ROM's probe is
-     * deterministic; full WD1772 behavior remains pending. */
-    if (m->mode_plus3 && zx48_plus3_fdc_port(port)) return 0xffu;
+    /* A +3 exposes the uPD765A status register at 0x2FFD and its data
+     * register at 0x3FFD. Boot setup installs the controller before execution;
+     * the uninitialised fallback keeps such reads off the floating bus. */
+    if (m->mode_plus3 && zx48_plus3_fdc_port(port)) {
+        if (!m->fdc.controller) return 0xffu;
+        return (port & 0x1000u) ? zx48_fdc_read_data(&m->fdc) :
+                                  zx48_fdc_status(&m->fdc);
+    }
     if (m->mode_plus3) {
         if (zx48_plus3_bus_port(port)) {
             if (m->paging & 0x20u) return 0xffu;
@@ -508,6 +517,11 @@ static unsigned char port_read(z80 *cpu, uint16_t port) {
 
 static void port_write(z80 *cpu, uint16_t port, unsigned char value) {
     zx48_machine *m = (zx48_machine *)cpu->userdata;
+    if (m->mode_plus3 && zx48_plus3_fdc_port(port)) {
+        if (m->fdc.controller && (port & 0x1000u))
+            zx48_fdc_write_data(&m->fdc, value);
+        return;
+    }
     if (m->ay_present) {
         if (ay_register_port(m, port))
             m->ay_selected = value & 15u;
@@ -998,6 +1012,39 @@ static int load_optional_rom_plus3(zx48_machine *m) {
     return 0;
 }
 
+static int path_prefix_ci(const char *path, const char *prefix) {
+    unsigned int i = 0;
+    for (; prefix[i]; ++i) {
+        char ch = path[i];
+        if (!ch) return 0;
+        if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
+        if (ch != prefix[i]) return 0;
+    }
+    return 1;
+}
+
+static int path_is_read_only(const char *path) {
+    return path_prefix_ci(path, "/MNT/VDISK") ||
+           path_prefix_ci(path, "/VDISK");
+}
+
+static int load_disk_image(zx48_machine *m, const char *path) {
+    int size = zx_read_file(path, (char *)m->file, sizeof(m->file));
+    if (size <= 0) return 0;
+    int read_only = path_is_read_only(path);
+    zx48_fdc_init(&m->fdc, m->file, (unsigned int)size, read_only);
+    if (!m->fdc.present) return 0;
+    m->disk_size = (unsigned int)size;
+    m->disk_writable = (unsigned char)!read_only;
+    unsigned int i = 0;
+    while (path[i] && i < sizeof(m->disk_path) - 1u) {
+        m->disk_path[i] = path[i];
+        ++i;
+    }
+    m->disk_path[i] = 0;
+    return 1;
+}
+
 static int command_is(const char *path, const char *command) {
     unsigned int i = 0;
     while (command[i] && path[i]) {
@@ -1302,6 +1349,11 @@ static void run_machine(void) {
     machine.mode_plus3 = 0;
     machine.paging = 0;
     machine.port1ffd = 0;
+    machine.fdc.controller = 0;
+    machine.fdc.present = 0;
+    machine.disk_size = 0;
+    machine.disk_writable = 0;
+    machine.disk_path[0] = 0;
     if (length < 0) {
         say("CANNOT RECEIVE SPECTRUM FILE PATH\n");
         return;
@@ -1338,9 +1390,31 @@ static void run_machine(void) {
     int boot_plus2 = command_is(path, "ROMPLUS2") || tape_plus2;
     int boot_plus3 = command_is(path, "ROMPLUS3") || tape_plus3;
     int direct_rom = has_extension(path, "ROM");
+    int direct_disk = has_extension(path, "DSK");
     int boot_rom = command_is(path, "ROM") || boot16 || boot128 || boot_plus2 ||
                    boot_plus3 || mount_tape || direct_rom;
-    if (boot_rom) {
+    if (direct_disk) {
+        if (!load_optional_rom_plus3(&machine)) {
+            say("+3 ROM MISSING OR INVALID (NEED EXACTLY 65536 BYTES)\n");
+            return;
+        }
+        if (!load_disk_image(&machine, path)) {
+            say("DISK IMAGE MISSING OR NOT A VALID +3 DSK\n");
+            return;
+        }
+        machine.mode128 = 1;
+        machine.mode16k = 0;
+        machine.mode_plus2 = 0;
+        machine.mode_plus3 = 1;
+        machine.ay_present = 1;
+        machine.ay_fuller = 0;
+        machine.input_mode = ZX_INPUT_ROM_CURSOR;
+        init_cpu(&machine);
+        say(machine.disk_writable ?
+            "DISK IMAGE ATTACHED; WRITABLE\n" :
+            "DISK IMAGE ATTACHED; READ-ONLY\n");
+        say("+3 ROM + DISK BOOT; STARTING SPECTRUM BASIC\n");
+    } else if (boot_rom) {
         int loaded;
         if (boot16) loaded = load_optional_rom(&machine);
         else if (boot_plus2) loaded = load_optional_rom_plus2(&machine);
@@ -1500,6 +1574,9 @@ static void run_machine(void) {
                                 load_optional_rom(&machine)))
             say("ROM MISSING; RAM-ONLY SNAPSHOTS CAN STILL RUN\n");
     }
+    /* A real +3 always has the uPD765A controller; media may be absent. */
+    if (machine.mode_plus3 && !machine.fdc.controller)
+        zx48_fdc_init(&machine.fdc, machine.file, 0, 1);
     wait_for_key_release();
     machine.bus_value = 0xffu;
     machine.bus_time = machine.cpu.cyc;
@@ -1606,6 +1683,14 @@ stop:
         say_unsigned("FAILED READS: ", machine.tape_reads_failed);
         say_unsigned("FILE OFFSET: ", machine.tape_position);
         say_unsigned("FILE SIZE: ", machine.tape_size);
+    }
+    if (machine.fdc.present && machine.disk_writable &&
+        zx48_fdc_dirty(&machine.fdc) && machine.disk_path[0]) {
+        if (zx_replace_file(machine.disk_path, (const char *)machine.file,
+                            machine.disk_size) < 0)
+            say("DISK SAVE FAILED\n");
+        else
+            say("DISK SAVED\n");
     }
     say("ZX48 STOPPED\n");
 }
