@@ -32,7 +32,7 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img make image
 sha256sum build/ZXFusion-verify.img
 ```
 
-После хостовых проверок H-01–H-10 запустите ВМ в отдельном терминале и
+После хостовых проверок H-01–H-13 запустите ВМ в отдельном терминале и
 дождитесь `ZX>`:
 
 ```sh
@@ -61,10 +61,11 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img ./scripts/run-qemu.sh
   кодом 0.
 - [ ] **H-03 — протокол SSH.** `make test-sshd` завершается с кодом 0.
 - [ ] **H-04 — BASIC.** `make test-basic-numeric test-basic-snake
-  test-basic-space` завершается с кодом 0. Для двух последних нужны исходные
-  `vdisk/SNAKE10.TAP` и `vdisk/SPACE10.TAP`; их происхождение описано в
-  `vdisk/TAP_SOURCES.TXT`. При отсутствии файла ставьте «пропущено», а не
-  «пройдено».
+  test-basic-space` завершается с кодом 0. `test-basic-numeric` также
+  проверяет, что `BEEP 0.125,0` преобразуется в 125000 мкс. Для двух последних
+  нужны исходные `vdisk/SNAKE10.TAP` и `vdisk/SPACE10.TAP`; их происхождение
+  описано в `vdisk/TAP_SOURCES.TXT`. При отсутствии файла ставьте «пропущено»,
+  а не «пройдено».
 - [ ] **H-05 — подготовка образа.** После сборки контрольная сумма образа
   записана в отчёт, а ВМ запущена именно с этим образом.
 - [ ] **H-06 — диагностическое приложение FPU.** При проверке сохранения
@@ -87,6 +88,28 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img ./scripts/run-qemu.sh
   (14 записей) с эталонным хешем MIT-движка ReVerieTracker `stcengine`.
   Ожидаемый результат: тест завершается с кодом 0 и печатает
   `STC player: 100 frames, 14 register writes`.
+- [ ] **H-11 — +2A/+3 пейджинг, contention и .Z80-снимки на хосте.**
+  `make test-zx48-plus3 test-zx48-timing test-zx48-interrupts` проверяет
+  четыре ROM-банка, выбор старшего банка через `0x1FFD`, таблицу special
+  all-RAM конфигураций, декодирование портов `0x7FFD`/`0x1FFD` и FDC-портов
+  `0x2FFD`/`0x3FFD`, contended-банки 4–7, шаблон `1,0,7,6,5,4,3,2`, окно
+  129 T, MREQ-only поведение, 32-T INT pulse +3, roundtrip `0x7FFD`/`0x1FFD`
+  в 55-байтовом `.Z80`-расширении и 16K hardware modifier. Ожидаемый результат:
+  `ZX48 +2A/+3 paging helpers passed`,
+  `ZX48 raster contention: 48K/128K/+3 frame and scanline boundaries passed`
+  и `ZX48 interrupt checks passed: ... +2A/+3 .Z80 snapshots, 16K hardware
+  modifier ...`.
+- [ ] **H-12 — Floating bus 48K/128K/+3.**
+  `make test-zx48-floating-bus` проверяет сэмплирование 48K/128K на I/O bus
+  cycle, +3 retained-bus latch, квалификацию low mirror ports, блокировку
+  paging, home-RAM transfers и switch display bank. Ожидаемый результат:
+  `ZX48 floating bus: 48K/128K bus-cycle sampling and +3 bus latch passed`.
+- [ ] **H-13 — WAV-форматы PLAYWAV.** `make test-playwav` проверяет 72
+  сочетания PCM 8/16/24/32-bit, float/extensible WAV, stereo downmix,
+  partial accept/backpressure, отмену и повреждённые RIFF-файлы. Ожидаемый
+  результат: `PLAYWAV: 72 PCM format/rate cases, 32-bit PCM, float/extensible
+  WAV, stereo mix, bounded writes, short reads, cancellation and malformed WAV
+  passed`.
 
 Эти команды запускают существующие проверки проекта. Они не заменяют проверки
 в ВМ и не утверждают совместимость с произвольной программой Spectrum.
@@ -308,22 +331,59 @@ Escape или Ctrl+C и проверьте возврат к `ZX>`.
   passed. Фикстуры генерирует `scripts/make-z80-demo.py`; эталон обновляется
   только после проверенного изменения рендерера через `--update-golden`.
 - [ ] **Z-12 — ROM boot screens.** `python3 scripts/test-zx48-rom-vm.py`
-  загружает `48.ROM`, `128.ROM` и `PLUS2.ROM` без программы, ждёт
-  стабильный белый border и сравнивает нормализованный кадр 256x192 с
-  `ROM48.PPM`, `ROM128.PPM` и `ROMPLUS2.PPM`. Ожидаемый результат: 3 cases
-  passed. Эталоны обновляются через `--update-golden` после проверенного
-  изменения ROM-набора или рендерера.
+  загружает `48.ROM`, `ROM16`, `128.ROM`, `PLUS2.ROM` и `PLUS3.ROM` без
+  программы, ждёт стабильный белый border и сравнивает нормализованный кадр
+  256x192 с `ROM48.PPM`, `ROM128.PPM`, `ROMPLUS2.PPM` и `ROMPLUS3.PPM`
+  (`ROM16` переиспользует `ROM48.PPM`). Ожидаемый результат: 5 cases passed.
+  Эталоны обновляются через `--update-golden` после проверенного изменения
+  ROM-набора или рендерера.
 - [ ] **Z-13 — STC playback.** `python3 scripts/test-playstc-vm.py` запускает
   `STCDEMO.STC` через shell (до завершения) и через ZXFM (с отменой Ctrl+C),
   захватывает AC'97 PCM и проверяет непустой звук. Ожидаемый результат:
   2 cases passed; для ручной проверки можно использовать
   `ACDC_Variations.stc`. Сам поток AY-регистров проверяет H-10.
+- [ ] **Z-14 — Лицензионный игровой корпус: ZX Dino.**
+  `python3 scripts/test-zx48-zxdino-vm.py` загружает MIT-снимок `ZXDINO.Z80`
+  через ZXFM, проверяет golden-сообщения GAME OVER, титульного экрана и
+  self-playing DEMO, а также захватывает ненулевой PC-speaker PCM. Ожидаемый
+  результат: 1 case passed, состояния `over -> demo -> wait -> demo`.
+- [ ] **Z-15 — Лицензионный TAP-корпус: ZX Snake.**
+  `python3 scripts/test-zx48-zxsnake-vm.py` загружает MIT-TAP `ZXSNAKE.TAP`
+  через ZXFM, проверяет меню, выбирает QAOP, ждёт GAME OVER при отсутствии
+  ввода, возвращает игру в меню клавишей и требует ненулевой PC-speaker PCM.
+  Ожидаемый результат: 1 case passed, состояния `menu -> over -> menu`.
+- [ ] **Z-16 — BASIC BEEP/PAUSE.** `python3 scripts/test-basic-beep-vm.py`
+  открывает `BEEPTEST.BAS` через native BASIC, выполняет два 0.125-секундных
+  `BEEP` через `PAUSE 25` и проверяет сумму тонов в PC-speaker PCM. Ожидаемый
+  результат: 1 case passed, около 0.25 с тона; второй `BEEP` подтверждает, что
+  `PAUSE` завершился.
+- [ ] **Z-17 — +2A/+3 пейджинг в ВМ.** `python3 scripts/test-zx48-plus3-vm.py`
+  загружает собственный 64-КиБ `PLUS3PG.ROM` как +3-модель. ROM проверяет
+  выбор всех четырёх ROM-банков, переходит в special configuration 2, читает
+  и записывает банки 4/5/6/3 через четыре слота и восстанавливает normal map.
+  Ожидаемый результат: `{"case": "plus3-paging", "fixture": "PLUS3PG.ROM",
+  "border": 4}` и `ZX48 +2A/+3 paging VM: 1 case passed`; красный border
+  означает ошибку.
+- [ ] **Z-18 — +2A/+3 `.Z80`-снимок в ВМ.**
+  `python3 scripts/test-zx48-plus3-snapshot-vm.py` загружает `PLUS3.ROM`,
+  ждёт меню, нажимает F6, проверяет 55-байтовое расширение v3 и hardware
+  mode 7, затем во второй ВМ загружает `/HOME/SNAP0000.Z80` и сравнивает
+  восстановленное меню с `ROMPLUS3.PPM`. Ожидаемый результат:
+  `{"case": "plus3-snapshot", "bytes": ..., "extension": 55,
+  "hardware": 7}` и `ZX48 +2A/+3 snapshot VM: 1 case passed`.
+- [ ] **Z-19 — 16K hardware modifier в ВМ.**
+  `python3 scripts/test-zx48-16k-vm.py` загружает собственный `ZX16K.Z80`,
+  у которого установлен Spectaculator bit 7. Программа читает `0x8000`: в
+  16K-модели верхние 32K не установлены и возвращают `0xFF` (зелёный
+  border), а в 48K-модели прочитался бы нулевой байт страницы 4 (красный
+  border). Ожидаемый результат: `{"case": "zx16k", "snapshot": "ZX16K.Z80",
+  "border": 4}` и `ZX48 16K hardware modifier VM: 1 case passed`.
 
 Теперь beeper и AY сводятся в единый 44.1 kHz PCM-поток при наличии AC'97;
 без AC'97 остаётся одноголосный PC-speaker fallback. Ожидаемыми ограничениями
 остаются TZX control-flow/direct-recording блоки, отдельные
-instruction-internal bus-idle и per-slot contention случаи, часть
-моделей/периферии и полнота аудиофазы в снимках. Дополнительно: ROM `LD-BYTES`
+instruction-internal bus-idle и отдельные floating-bus края, +3 FDC и `.SNA`-снимки +3,
+часть моделей/периферии и полнота аудиофазы в снимках. Дополнительно: ROM `LD-BYTES`
 читает `DE` байт данных и следующий checksum; остаток физического TAP-блока
 относится к паузе/следующей leader-секции и fast-адаптер потребляет его вместе
 с блоком, поэтому переносить его в следующий вызов не требуется. `RTYPE.TAP`
@@ -364,7 +424,7 @@ ssh -p 2322 zx@127.0.0.1
 - [ ] **N-05 — файловые операции.** В гостевой `/HOME` проверьте создание,
   чтение, переименование и удаление тестового файла через SSH/SFTP; убедитесь,
   что `/MNT/VDISK` остаётся read-only. Скрипт проверяет также побайтовый
-  обмен SFTP и `scp`.
+  обмен SFTP, включая файл >32 KiB, и `scp`.
 - [ ] **N-06 — защита учётных данных.** Попытки прочитать
   `/ETC/SSH/HOSTKEY` и `/ETC/SSH/PASSWORD` через SSH завершаются отказом;
   после отказа сервис продолжает работать.

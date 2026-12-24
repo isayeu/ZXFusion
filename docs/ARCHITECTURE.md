@@ -26,7 +26,8 @@ runtime. The modern-OS track shapes the kernel and system services:
 
 - protected ring-3 processes with private CR3 address spaces, lazy BSS,
   NX/read-only kernel pages and fault recovery;
-- a preemptive round-robin scheduler, 100 Hz PIT timer, UEFI boot and PCI
+- a preemptive round-robin scheduler, 100 Hz PIT timer with a 1.193 MHz
+  sub-tick latch for blocking PC-speaker timing, UEFI boot and PCI
   device discovery;
 - a VFS with explicit mounts, persistent `/HOME`, read-only snapshots and
   process-owned streaming handles;
@@ -100,8 +101,9 @@ Repeated block instructions expose their internal repeat interval through the
 same `bus_cyc` phase used by ULA contention; host coverage is provided by
 `make test-z80-block-repeat-wait`.
 
-The native BASIC work continues. ZX48 already provides 48K, 128K and original
-+2 models, ROM execution, direct TAP block loading, and SNA/Z80 snapshots.
+The native BASIC work continues. ZX48 already provides 48K, 128K, original
++2 and +3 memory models, ROM execution, direct TAP block loading, and
+SNA/Z80 snapshots.
 Timing and hardware compatibility still require broader program coverage. The BASIC feature matrix is maintained in
 [BASIC compatibility](BASIC_COMPATIBILITY.md). The
 [Fuse reference review](FUSE_REFERENCE.md) records useful implementation

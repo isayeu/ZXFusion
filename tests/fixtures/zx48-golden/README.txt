@@ -1,8 +1,26 @@
 Z80DEMO.PPM is the normalized 256x192 RGB golden frame for the project-owned
 Z80DEMO.TAP, Z80DEMO.SNA, Z80DEMO.Z80 and Z80V3.Z80 fixtures.
 
-ROM48.PPM, ROM128.PPM and ROMPLUS2.PPM are normalized 256x192 boot screens
-for the bundled 48.ROM, 128.ROM and PLUS2.ROM images.
+ROM48.PPM, ROM128.PPM, ROMPLUS2.PPM and ROMPLUS3.PPM are normalized 256x192
+boot screens for the bundled 48.ROM, 128.ROM, PLUS2.ROM and PLUS3.ROM images.
+The +3 paging diagnostic is checked by a separate VM test:
+`python3 scripts/test-zx48-plus3-vm.py`.
+
+ZXDINO_WAIT.PPM, ZXDINO_DEMO.PPM and ZXDINO_OVER.PPM are normalized 256x192
+reference frames for the MIT-licensed ZXDINO.Z80 game. Its clouds animate and
+the HUD changes, so the VM test compares only the stable message rows from
+these frames (x=64..191, y=64..87). The test checks the title ("START - ANY
+KEY"), the self-playing DEMO, GAME OVER, the automatic DEMO restart and
+non-silent PC-speaker audio:
+
+    python3 scripts/test-zx48-zxdino-vm.py
+
+ZXSNAKE_MENU.PPM and ZXSNAKE_OVER.PPM are other normalized 256x192 reference
+frames and belong to the MIT TAP game `ZXSNAKE.TAP`. The test compares the
+whole menu frame and only the non-flashing "PRESS ANY KEY" row of the GAME OVER
+screen, because "GAME OVER!" uses the Spectrum flash attribute:
+
+    python3 scripts/test-zx48-zxsnake-vm.py
 
 The test waits for the demo's red border, samples the Spectrum display area
 from a QEMU screendump and compares it with this file:
@@ -15,7 +33,7 @@ To refresh it after a reviewed rendering change, run:
 
 The update is rejected unless all four formats produce the same screen.
 
-The ROM boot screens are checked independently:
+The four ROM boot screens are checked independently:
 
     python3 scripts/test-zx48-rom-vm.py
     python3 scripts/test-zx48-rom-vm.py --update-golden

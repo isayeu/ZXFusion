@@ -62,6 +62,7 @@ consumer when every short press matters.
 | `int zx_inkey(void)` | 27 | Returns a held printable key without consuming it only when exactly one non-modifier key is down; returns `0` when none, a non-printing key, or multiple keys are held. PC arrows are represented by Spectrum cursor digits `5`–`8`. |
 | `int zx_check_break(void)` | 28 | Consumes pending keyboard scans and reports whether Ctrl+C was pressed. |
 | `int zx_beep(unsigned int frequency_hz, unsigned int ticks)` | 26 | Plays a blocking PC-speaker tone; time is measured in 100 Hz PIT ticks. |
+| `int zx_beep_us(unsigned int frequency_hz, unsigned int microseconds)` | 91 | Plays a blocking PC-speaker tone with a rounded-up microsecond duration; uses the PIT sub-tick counter. |
 | `int zx_tone(unsigned int frequency_hz)` | 77 | Sets a nonblocking 20–20,000 Hz PC-speaker tone; `0` stops the caller's tone. Another process cannot take over an active tone. Exit or fault releases it. |
 | `int zx_gfx_read_byte(unsigned int address)` | 70 | Reads one byte from the virtual Spectrum bitmap (16384–22527), attribute (22528–23295), or UDG (65368–65535) region. Returns `-1` outside those ranges. |
 | `void zx_yield(void)` | 38 | Gives up the current time slice at the next 100 Hz timer tick. |
@@ -227,8 +228,10 @@ and `zx_playwav_take_path()` (syscall 90) consumes it once. The shell's
 `PLAYWAV [PATH]` command sets that startup path directly and otherwise selects
 `/MNT/VDISK/PCMTEST.WAV`. PLAYWAV decodes Ogg Vorbis with the bundled fixed-point
 Tremor decoder (mono/stereo, 22.05/44.1/48 kHz, seekable single-stream files),
-plays STC Sound Tracker modules through a native 50 Hz AY engine ported from
-ReVerieTracker, and sends the same mono 44.1 kHz stream to AC'97.
+plays integer PCM 8/16/24/32-bit and 32-bit IEEE-float WAV files (including
+`WAVE_FORMAT_EXTENSIBLE`), plays STC Sound Tracker modules through a native
+50 Hz AY engine ported from ReVerieTracker, and sends the same mono 44.1 kHz
+stream to AC'97.
 
 ## Building and installing
 

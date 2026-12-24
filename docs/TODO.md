@@ -224,6 +224,14 @@
       памяти/сортировки, поддержка `.OGG` в `PLAYWAV` и ZXFM. VM-проверка
       `scripts/test-playwav-ogg-vm.py` сравнивает 44.1 kHz mono и 48 kHz
       stereo с эталоном и подтверждает запуск OGG из ZXFM.
+- [x] Расширить WAV-часть PLAYWAV: 32-битный integer PCM, 32-битный IEEE
+      float и `WAVE_FORMAT_EXTENSIBLE` (PCM/float GUID). Float-сэмплы
+      ограничиваются [-1,1], 32-bit PCM берёт знаковое старшее слово.
+      `make test-playwav` проверяет 72 сочетания PCM, float/extensible,
+      stereo downmix, backpressure, отмену и повреждённые файлы; STC/AY
+      stub'ы в host-тесте заодно восстановили его сборку после добавления STC.
+      `scripts/test-playwav-vm.py` дополнительно проигрывает 32-битный PCM
+      в ВМ (`five formats, ten playbacks`).
 - [x] Реализовать единый beeper + AY PCM-микс: захват bit 4 порта `0xFE` на
       точном bus-цикле, 882 выборки на 50 Hz кадр, AC-связь 1-битного DAC и
       суммирование с трёхканальным AY (tone/noise/envelope) в 44.1 kHz PCM для
@@ -288,10 +296,49 @@
       `tests/fixtures/zx48-golden/Z80DEMO.PPM`; все четыре формата дают
       одинаковый SHA-256, 4 кейса проходят.
 - [x] ROM boot conformance: `scripts/test-zx48-rom-vm.py` загружает
-      `48.ROM`, `128.ROM` и `PLUS2.ROM`, ждёт стабильный белый border и
-      сравнивает нормализованные boot-экраны с `ROM48.PPM`, `ROM128.PPM` и
-      `ROMPLUS2.PPM`; 3 кейса проходят. Проверка ловит чёрный промежуточный
-      кадр между инициализацией ROM и отрисовкой приглашения/меню.
+      `48.ROM`, `ROM16`, `128.ROM`, `PLUS2.ROM` и `PLUS3.ROM`, ждёт
+      стабильный белый border и сравнивает нормализованные boot-экраны с
+      `ROM48.PPM`, `ROM128.PPM`, `ROMPLUS2.PPM` и `ROMPLUS3.PPM`; 5 кейсов
+      проходят (`ROM16` переиспользует `ROM48.PPM`). Проверка ловит чёрный
+      промежуточный кадр между инициализацией ROM и отрисовкой
+      приглашения/меню.
+- [x] +2A/+3 memory model: добавлен 64-КиБ `PLUS3.ROM`, четыре ROM-банка,
+      порты `0x7FFD`/`0x1FFD` и специальные all-RAM конфигурации. Boot-тест
+      сверяет экран +3 ROM, host-тест `make test-zx48-plus3` проверяет
+      таблицы, а `scripts/test-zx48-plus3-vm.py` прогоняет
+      project-owned `PLUS3PG.ROM` с проверкой всех ROM-банков и special
+      paging; `make test-zx48-tap-stream` теперь покрывает и +3 LOAD/VERIFY.
+      Контроллер диска +3 пока отсутствует; `.Z80`-снимки +3 добавлены отдельно.
+- [x] +2A/+3 gate-array contention: банки 4–7 считаются contended в любом
+      слоте, шаблон `1,0,7,6,5,4,3,2`, окно 129 T, задержка только MREQ
+      (I/O и internal cycles не замедляются); 32-T INT pulse +3 и
+      FDC-порты `0x2FFD`/`0x3FFD` (idle 0xFF вместо floating bus). Границы
+      шаблона, банковский маппинг и декодирование портов покрыты
+      `make test-zx48-plus3 test-zx48-timing` и golden-тестом +3 ROM; VM-тест
+      raster-фаз для +3 остаётся в пункте остаточной точности ULA.
+- [x] +2A/+3 `.Z80` snapshots: hardware modes 7/8/13, 55-байтовое расширение
+      v3 с `0x1FFD`, сохранение +3 в режиме 7; `.SNA` по-прежнему не
+      представляет +3. Host-roundtrip проверяет `make test-zx48-interrupts`,
+      VM-сохранение/загрузку — `scripts/test-zx48-plus3-snapshot-vm.py`.
+- [x] 16K hardware modifier: `.Z80` v2/v3 с 48K base и Spectaculator bit 7
+      загружается как 16K-модель с `0xFF` на верхних 32K и игнорированием
+      записей туда; `ROM16` запускает 48K ROM в 16K-режиме, F6 сохраняет bit
+      7, F5 `.SNA` из 16K отклоняется. Host-проверка в
+      `make test-zx48-interrupts`, VM-диагностика `ZX16K.Z80` в
+      `scripts/test-zx48-16k-vm.py`, ROM16 входит в 5 кейсов ROM-теста.
+- [x] Floating bus 48K/128K/+2A/+3: 48K/128K сэмплируются на I/O bus cycle,
+      а +3 использует retained-bus latch с квалификацией low mirror ports,
+      блокировкой paging, обновлением от display fetch и CPU-доступов к home
+      RAM banks 4–7; смена display bank сохраняет старое значение до
+      следующего fetch. Проверяет `make test-zx48-floating-bus`.
+- [x] License-cleared game corpus: добавлен MIT-снимок `ZXDINO.Z80`
+      (ZX Dino); `scripts/test-zx48-zxdino-vm.py` проверяет GAME OVER,
+      титульный экран, self-playing DEMO и PC-speaker PCM. Golden-сообщения и
+      полные кадры лежат в `tests/fixtures/zx48-golden/ZXDINO_*.PPM`.
+- [x] License-cleared TAP corpus: добавлен MIT-TAP `ZXSNAKE.TAP` (zxSnake);
+      `scripts/test-zx48-zxsnake-vm.py` проверяет меню, прохождение QAOP без
+      ввода до GAME OVER, возврат в меню и PC-speaker PCM. Golden-кадры:
+      `tests/fixtures/zx48-golden/ZXSNAKE_MENU.PPM` и `ZXSNAKE_OVER.PPM`.
 - [x] STC Sound Tracker: портирован MIT-плеер ReVerieTracker
       (`stcformat`/`stcengine`) в `src/user/stc_player.c`; PLAYWAV играет
       `.STC` через существующий AY-микшер и AC'97, ZXFM открывает их по Enter.
@@ -313,6 +360,18 @@
       сохраняет импорт в native BASIC. VM-тест `scripts/test-zxfm-editor-vm.py`
       редактирует `/HOME/EDIT.TXT`, сохраняет и проверяет байты.
 
+- [x] BASIC BEEP/PAUSE timing: PIT channel 0 переведён в режим 2, добавлен
+      latched sub-tick счётчик и системный вызов `zx_beep_us` (91). `BEEP`
+      передаёт дробные секунды в микросекундах, `PAUSE` выравнивается по
+      следующей границе 50-Гц кадра. Host-тест проверяет перевод `0.125` в
+      125000 мкс, VM-тест `scripts/test-basic-beep-vm.py` измеряет два тона
+      вокруг `PAUSE 25` по PC-speaker PCM.
+- [x] Перевести SFTP read/write/stat на `zx_file_*` handles и поднять
+      reassembly SFTP-пакетов до 64 KiB: `scripts/sshd-check.py` теперь гоняет
+      файл >32 KiB через put/ls/get/rename/remove. VFS copy/move уже потоковые
+      (`make test-vfs-storage` на 320 KiB), поэтому устаревшие ограничения из
+      документации удалены. Заодно исправлены устаревшие маркеры `Commands: help` в SSH-
+      интеграции.
 Состояние на 2026-12-23: все шесть suites `z80test` проходят полностью; TAP, VFS,
 FAT16 и interrupt-регрессии проходят. `BLOCKIO.SNA` проверен в VM, а
 `RASTER.SNA`, `RASTERT.SNA`, `RASTER128.SNA`, `RASTERT128.SNA`, `SUBRAS.SNA`
@@ -377,19 +436,28 @@ ZX Fusion развивается одновременно как совреме�
       вступление разобраны (см. «Сделано»). Для локального RTYPE остаются
       полный проход и звук; fast-start SNA и рабочий набор QAOP+Space уже
       проверены (см. «Сделано»). Для Z80DEMO добавлен golden-frame тест, а
-      Fuller Box получил host/VM-проверки. Остаются лицензионно чистые игры и
-      аудио-эталоны, а также расширенный peripheral conformance; базовые
-      boot-экраны 48K/128K/+2 уже закреплены golden-тестом
+      Fuller Box получил host/VM-проверки. Лицензионный корпус начат:
+      `ZXDINO.Z80` (MIT, Z80) проверяется `scripts/test-zx48-zxdino-vm.py`
+      (GAME OVER, титульный экран, self-playing DEMO, beeper), а
+      `ZXSNAKE.TAP` (MIT, TAP) — `scripts/test-zx48-zxsnake-vm.py`
+      (меню, QAOP, GAME OVER, возврат в меню, beeper). Остаются SNA-игра,
+      расширение корпуса другими играми, эталонные аудио-фрагменты и
+      расширенный peripheral conformance; базовые boot-экраны
+      48K/128K/+2/+3 уже закреплены golden-тестом
       `scripts/test-zx48-rom-vm.py`.
 - [ ] **Остаточная точность ULA.** Закрыть оставшиеся instruction-internal
-      bus-idle случаи, точный per-slot memory contention и floating bus для
-      sub-frame raster-эффектов; добавить VM-тесты этих фаз и явно зафиксировать
-      в протоколе, что pending INT delay не входит в SNA/Z80
+      bus-idle случаи; bank-aware contention +3 с MREQ-only и floating bus
+      48K/128K/+3 уже реализованы (`make test-zx48-floating-bus`). Добавить
+      VM-тесты оставшихся фаз и явно зафиксировать в протоколе, что pending
+      INT delay не входит в SNA/Z80
       (`docs/ZX48_RUNTIME.md`, `docs/ARCHITECTURE.md`).
-- [ ] **Модели и расширения.** Реализовать поддержку отклонённых сейчас
-      режимов: +2A/+3, Interface 1/MGT/Multiface, 16K hardware modifier,
-      SamRom и paged TR-DOS ROM; для каждого добавить понятную диагностику и
-      тесты (`docs/ZX48_RUNTIME.md`).
+- [ ] **Модели и расширения.** Память +2A/+3, четыре ROM-банка,
+      gate-array contention и декодирование FDC-портов уже реализованы и
+      покрыты boot/paging/timing тестами; +2A/+3 `.Z80`-снимки уже
+      сохраняют и восстанавливают `0x7FFD`/`0x1FFD`. Остаются сам WD1772
+      FDC, а также Interface 1/MGT/Multiface, SamRom и paged TR-DOS ROM.
+      Для каждого режима добавить понятную диагностику и тесты
+      (`docs/ZX48_RUNTIME.md`).
 ### 2. Совместимость Spectrum: BASIC
 
 - [ ] **Бинарные строки, символы и импорт TAP.** Сделать строки
@@ -400,9 +468,6 @@ ZX Fusion развивается одновременно как совреме�
 - [ ] **Числовая модель Spectrum.** Перейти от Q16.16 к 5-байтовому
       формату/точности Spectrum и точному math-округлению; уменьшить
       расхождения `LN/EXP` и дробных степеней (`docs/BASIC_COMPATIBILITY.md`).
-- [ ] **BASIC: длительности BEEP/PAUSE.** Сейчас BEEP квантуется по 10 ms PIT,
-      а PAUSE не совпадает по циклам со Spectrum; добавить более точный
-      таймер/проверку длительностей в host/VM (`docs/BASIC_COMPATIBILITY.md`).
 - [ ] **Недостающие команды, каналы и принтер.** Реализовать `OUT`, числовой
       `USR`, `LOAD/SAVE CODE`, `CAT`, `OPEN#/CLOSE#`, `FORMAT`, `MOVE`,
       `COPY`; добавить динамические каналы и отдельный принтер (сейчас
@@ -422,11 +487,13 @@ ZX Fusion развивается одновременно как совреме�
       handles между процессами; сейчас взаимодействие ограничено файлами и
       сетевыми сокетами, а handles не наследуются при `zx_spawn`
       (`docs/SDK.md`, `docs/NETWORKING.md`).
-- [ ] **ZXFM, shell и SFTP: большие файлы и перезапись.** Снять лимит 32 KiB
-      для copy/move и SFTP-записи, ограничение `cat` в 1400 байт и 256 KiB для
-      whole-file операций, переведя их на `zx_file_*` handles; добавить
-      overwrite confirmation для ZXFM и расширить VFS/VM-тесты (`README.md`,
-      `docs/ZXFM.md`, `docs/SDK.md`, `docs/NETWORKING.md`).
+- [ ] **ZXFM, shell и SFTP: оставшиеся ограничения больших файлов и перезапись.**
+      Снять ограничение `cat` в 1400 байт, 256 KiB для whole-file операций и
+      `FSETSTAT` size >32 KiB; добавить overwrite confirmation для ZXFM и
+      расширить VFS/VM-тесты. SFTP read/write/stat уже переведены на
+      `zx_file_*` handles, reassembly пакетов поднят до 64 KiB, а copy/move
+      проверяются потоковым VFS-тестом на 320 KiB (`README.md`, `docs/ZXFM.md`,
+      `docs/SDK.md`, `docs/NETWORKING.md`).
 - [ ] **ZXFM: большие каталоги и UI.** Снять лимит 512 записей, добавить
       рекурсивное удаление, сохранение отметок между сессиями, action menu и
       агрегатный размер каталога; обновить stage list в `docs/ZXFM.md`.
@@ -439,8 +506,9 @@ ZX Fusion развивается одновременно как совреме�
       обновить VFS, shell, ZXFM и SSH (`docs/FILESYSTEM.md`).
 - [ ] **Медиа/PLAYWAV.** Расширить OGG за пределы seekable single-stream
       mono/stereo 22.05/44.1/48 kHz (streaming/chained, не-seekable,
-      дополнительные rates/channels) и WAV за пределы PCM 8/16/24-bit
-      (float/32-bit/extensible) (`docs/ZXFM.md`, `docs/SDK.md`).
+      дополнительные rates/channels); WAV PCM 8/16/24/32-bit, 32-bit float и
+      `WAVE_FORMAT_EXTENSIBLE` уже поддержаны и проверены
+      `make test-playwav` (`docs/ZXFM.md`, `docs/SDK.md`).
 
 ### 4. Современная ОС: сеть и SSH
 
@@ -495,9 +563,11 @@ ZX Fusion развивается одновременно как совреме�
       уже синхронизированы.
 - [ ] **Полный прогон FULL_VERIFICATION_RU.** Провести и записать
       H/K/F/M/B/G/Z/N-пункты и блок хранения на текущем образе; добавить в
-      протокол ID для F4 full-frame border, OGG и WAV path (H-07/H-08/H-09,
-      Z-08/Z-09/Z-10/Z-11/Z-12/Z-13 для аудио/ввода/STC/waveform/golden/ROM
-      уже добавлены);
+      протокол ID для F4 full-frame border, OGG и WAV path
+      (H-07/H-08/H-09/H-11/H-12/H-13,
+      Z-08/Z-09/Z-10/Z-11/Z-12/Z-13/Z-14/Z-15/Z-16/Z-17/Z-18/Z-19 для
+      аудио/ввода/STC/waveform/golden/ROM/ZX Dino/ZX Snake/BEEP/+3,
+      +3-снимка и 16K уже добавлены);
       отметить ожидаемые ограничения (TZX control-flow/direct-recording,
       keyboard rollover и т. д.)
       и по возможности автоматизировать повторяемые проверки.

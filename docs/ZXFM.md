@@ -34,16 +34,16 @@ playback ends; F3 shows its audio type. ZXFM never loads these containers into
 its text viewer.
 
 Use `PLAYWAV` (default `/MNT/VDISK/PCMTEST.WAV`) or `PLAYWAV PATH` from the
-shell; the explicit path is consumed by the player. The player accepts integer
-PCM 8/16/24-bit, mono/stereo, 22.05/44.1/48 kHz WAV files and Ogg Vorbis
-streams (mono/stereo, 22.05/44.1/48 kHz, seekable single-stream files), converts stereo to
-mono, and streams bounded blocks to the AC'97 44.1 kHz device. Ogg Vorbis is
-decoded by the bundled fixed-point Tremor decoder. Press Ctrl+C to
-stop. 8-bit PCM is unsigned; 16/24-bit PCM is signed little endian. Conversion
-from 24-bit discards the low byte. 48 kHz input passes through a 63-tap
+shell; the explicit path is consumed by the player. The player accepts integer PCM 8/16/24/32-bit, 32-bit IEEE-float and
+`WAVE_FORMAT_EXTENSIBLE` WAV files, mono/stereo, 22.05/44.1/48 kHz, and Ogg
+Vorbis streams (mono/stereo, 22.05/44.1/48 kHz, seekable single-stream files),
+converts stereo to mono, and streams bounded blocks to the AC'97 44.1 kHz
+device. Ogg Vorbis is decoded by the bundled fixed-point Tremor decoder. Press
+Ctrl+C to stop. 8-bit PCM is unsigned; 16/24/32-bit PCM is signed little
+endian. Conversion from 24-bit or 32-bit PCM discards the low sample byte/word;
+float samples are clamped to [-1,1]. 48 kHz input passes through a 63-tap
 anti-alias FIR low-pass filter before downsampling; 22.05 kHz is linearly
-interpolated to 44.1 kHz and 44.1 kHz passes through. Compressed (non-PCM),
-float and extensible WAV are unsupported; the format and data headers must fit
+interpolated to 44.1 kHz and 44.1 kHz passes through. Compressed (non-PCM) WAV is unsupported; the format and data headers must fit
 within the first 4096 bytes.
 The player validates RIFF bounds, frame alignment and byte rate, waits for DMA
 completion, and clears queued audio when cancelled or on a read error.
@@ -64,10 +64,10 @@ ASCII letter case.
   `.TAP` in ZX48 with automatic direct block loading, runs
   a `.SNA`/`.Z80` snapshot, displays a 6912-byte `.SCR` screen, plays a
   `.WAV`/`.OGG`/`.STC` file in PLAYWAV, or boots a
-  16 KiB 48K or 32 KiB 128K `.ROM` in the
+  16 KiB 48K, 32 KiB 128K or 64 KiB +3 `.ROM` in the
   separate ZX48 Spectrum process. Escape exits ZX48 and returns to ZXFM with
   both panel directories and selections restored. F3 previews text files and
-  identifies binary TAP, snapshot, screen, and ROM images; F4 opens an ASCII
+  identifies binary TAP, snapshot, screen, and 48K/128K/+2/+3 ROM images; F4 opens an ASCII
   text or `.BAS` file in the full-screen editor, while F4 on a `.TAP` still
   opens the native BASIC importer for editing/loading.
   BASIC-loader TAPs automatically submit LOAD to the original 48K ROM after
@@ -94,8 +94,8 @@ ASCII letter case.
   report successful and failed counts; names that already exist are refused.
   F5 can copy a file from `/MNT/VDISK`, but writes only to the system FAT16 volume. F6 moves a
   file between directories on the system volume. The destination directory must
-  exist and must not already contain a file with the same name. Files up to
-  32 KiB can be copied, including empty files.
+  exist and must not already contain a file with the same name. Files are copied in
+  4 KiB chunks and can be larger than 32 KiB; empty files are supported.
 - F7 opens a centered modal name box; type an 8.3 name, Enter creates it, and Esc
   cancels. Backspace edits the name. `/MNT/VDISK` is read-only. The parent directory
   must have a free entry.

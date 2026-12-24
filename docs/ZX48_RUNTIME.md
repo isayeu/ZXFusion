@@ -1,6 +1,6 @@
 # ZX48 runtime
 
-`/USR/BIN/ZX48.ELF` is a ZX Spectrum 48K/128K compatibility process. It owns a
+`/USR/BIN/ZX48.ELF` is a ZX Spectrum 16K/48K/128K/+3 compatibility process. It owns a
 private Z80 address space with optional 128K banked RAM. The native kernel remains x86-64 and provides
 the display, keyboard, scheduler, and file access through syscalls. Running a
 snapshot or tape program therefore cannot read or write kernel memory or
@@ -14,10 +14,10 @@ for custom EAR loaders: the 48K ROM is booted and the user runs the normal ROM
 loader, or F9 restarts the waveform. These explicit modes drive port `0xFE`
 bit 6 (EAR); direct TAP and the `TAPE` command keep the fast file-block path.
 
-`TAPE128` and `TAPEPLUS2` mount a TAP file with the corresponding ROM and
-banked RAM. Invoke LOAD from the ROM to request direct file blocks. The ROM
-loader trap operates only in ROM bank 1 on these models and checks its entry
-bytes before consuming a block. F9 rewinds an attached TAP without resetting
+`TAPE128`, `TAPEPLUS2` and `TAPEPLUS3` mount a TAP file with the corresponding
+ROM and banked RAM. Invoke LOAD from the ROM to request direct file blocks. The ROM
+loader trap operates only in ROM bank 1 on 128K/+2 and in the 48 BASIC page
+(ROM bank 3) on +3; it checks the entry bytes before consuming a block. F9 rewinds an attached TAP without resetting
 the guest or its RAM, including while paused. Direct paths still default to
 48K. A 327,739-byte BASIC TAP has been loaded and executed in QEMU using
 direct 48K launch, TAPE128 and TAPEPLUS2. This checks standard ROM loading;
@@ -33,14 +33,20 @@ still available when ZX48 is started directly from the shell.
 1. Build with `make image` and boot the VM with `scripts/run-qemu.sh`.
 2. At the `ZX>` prompt, enter `RUN ZX48`.
 3. Press Enter to run the bundled, ROM-independent `Z80DEMO.TAP`; enter `ROM`
-   to boot a 48K ROM from `/HOME/48.ROM` or `/MNT/VDISK/48.ROM`, or `ROM128`
+   to boot a 48K ROM from `/HOME/48.ROM` or `/MNT/VDISK/48.ROM`, or `ROM16`
+   for the same 48K ROM with only 16K of RAM, or `ROM128`
    to boot a 32 KiB 128K ROM from `/HOME/128.ROM` or `/MNT/VDISK/128.ROM`, or
-   `ROMPLUS2` for the original +2 ROM from `/HOME/PLUS2.ROM` or `/MNT/VDISK/PLUS2.ROM`; enter `TAPE`
-   to boot that ROM with a standard TAP image mounted for fast loading.
-   Alternatively, enter an absolute
-   path to a 16 KiB 48K or 32 KiB 128K `.ROM`, a 48K/128K `.SNA` or `.Z80` snapshot, a 6912-byte
-   `.SCR` screen, or a `.TAP` with
-   standard CODE blocks. `TAPE` prompts for the TAP path.
+   `ROMPLUS2` for the original +2 ROM from `/HOME/PLUS2.ROM` or
+   `/MNT/VDISK/PLUS2.ROM`, or `ROMPLUS3` for the four-bank +3 ROM from
+   `/HOME/PLUS3.ROM` or `/MNT/VDISK/PLUS3.ROM`; enter `TAPE`, `TAPE128`,
+   `TAPEPLUS2` or `TAPEPLUS3` to boot that ROM with a standard TAP image
+   mounted for fast loading. Alternatively, enter an absolute path to a
+   16 KiB 48K/16K, 32 KiB 128K or 64 KiB +3 `.ROM`, a 48K/128K `.SNA`, a
+   16K/48K/128K/+2/+2A/+3 `.Z80` snapshot, a 6912-byte `.SCR` screen, or a `.TAP`
+   with standard CODE blocks.
+   `TAPE` prompts for the TAP path. Before the guest starts or resumes, ZX48
+   waits briefly for all host keys to be released so the Enter used to submit a
+   path is not delivered to the Spectrum keyboard.
 4. Press F9 to rewind an attached TAP to its first block.
    Press F5 while the Z80 is running to save a `.SNA` snapshot to the first
    available `/HOME/SNAP0000.SNA` through `/HOME/SNAP9999.SNA` name. ZX48
@@ -131,7 +137,7 @@ pulse engine; the native BASIC importer and snapshot limits are unchanged.
 
 `make test-zx48-tap-stream` checks 393,222-byte input, maximum-size blocks,
 short reads, truncated payloads, cancellation, read errors and rewind. It also
-exercises the runtime's LOAD/VERIFY code with the bundled 48K/128K/+2 ROMs,
+exercises the runtime's LOAD/VERIFY code with the bundled 48K/128K/+2/+3 ROMs,
 including bank selection, EOF and rejection of an altered ROM entry.
 
 Enter on a `.TAP` in ZXFM, or an explicit TAP path in ZX48, automatically
@@ -216,16 +222,21 @@ single-voice PC-speaker fallback remains. Envelope phase is not stored in
 
 The runtime restores 48K `.Z80` version 1, 2, and 3 CPU registers, border,
 and RAM. It accepts both compressed and uncompressed version 1 images; version
-2/3 48K images use pages 8, 4, and 5. Plain 128K and original Spectrum +2
+2/3 48K images use pages 8, 4, and 5. Spectaculator's bit 7 in the extended
+header turns a 48K image into 16K; the upper 32K reads as `0xFF` and ignores
+writes, and the model uses `48.ROM`. Plain 128K and original Spectrum +2
 version 2/3 images use all eight pages 3 through 10 and restore port `0x7FFD`.
 The +2 model is selected by hardware mode 12 or the modified-hardware flag
 on a 128K image; it uses the separate `PLUS2.ROM`. Pages may be compressed or
 raw. Missing, duplicate, truncated, or overflowing pages are rejected.
-Peripheral modes, including Interface 1, MGT, `+2A`, and `+3`, are rejected.
-The 16K hardware modifier and paged Interface 1/MGT/Multiface ROM flags are
-also rejected, even when the base model field says 48K. Version-1 SamRom
-images are unsupported. Truncated extended headers are reported as invalid
-files before model detection. Loading clears pending INT/NMI requests, EI
++2A/+3 version-3 `.Z80` snapshots use hardware modes 7, 8, or 13 and restore
+all eight pages plus ports `0x7FFD` and `0x1FFD`; hardware mode 13 selects the
++2A variant. The 55-byte v3 extension carries the `0x1FFD` byte (a 54-byte +3
+image is accepted with `0x1FFD` zero). These images use the `PLUS3.ROM` image.
+Interface 1, MGT, paged TR-DOS and SamRom snapshot modes remain rejected.
+Version-1 SamRom images are unsupported. Truncated extended headers
+are reported as invalid files before model detection. Loading clears pending
+INT/NMI requests, EI
 delay, HALT and the internal WZ register; these states are not stored in Z80.
 128K `.SNA` snapshots restore the eight RAM banks, CPU registers, PC, border,
 and paging latch; snapshots with a paged TR-DOS ROM are rejected. The 48K
@@ -240,30 +251,38 @@ snapshots. The 48K variant needs two writable stack bytes in Spectrum RAM;
 when SP cannot accommodate them, ZX48 reports an error without changing the
 running machine. SNA does not record tape position, AY registers, or the exact
 interrupt-delay state, so those peripheral details are not restored by SNA.
-F6 writes 48K or 128K `.Z80` snapshots with the CPU PC stored separately from
-the stack. In 128K mode the file also carries the paging latch, AY register
-selection, and all 16 AY registers. A +2 session is saved as hardware mode 12.
-Each 16 KiB RAM page uses the standard `ED ED count value` encoding when it
-reduces size; otherwise the page is written raw with length `0xFFFF`. Runs
+F6 writes 16K, 48K, 128K or +2A/+3 `.Z80` snapshots with the CPU PC stored
+separately from the stack. A 16K session sets Spectaculator's hardware-modifier
+bit 7. In 128K and +2A/+3 mode the file also carries the paging latch, AY
+register selection, and all 16 AY registers. A +2 session is saved as hardware
+mode 12; a +3 session uses hardware mode 7 and the 55-byte v3 extension with
+port `0x1FFD`. F5 from the +3 model is refused because SNA has no field for
+`0x1FFD`, and F5 from 16K is refused because SNA has no 16K model bit; use F6.
+Each 16 KiB RAM page uses the standard
+`ED ED count value` encoding when it reduces size; otherwise the page is written
+raw with length `0xFFFF`. Runs
 are split at 255 bytes, pairs of ED bytes are escaped, and the byte following
 a literal ED remains literal to prevent ambiguity. Version-3 pages have no
-version-1 end marker. The maximum file size remains 49,247 bytes for 48K and
-131,182 bytes for 128K/+2; the actual size depends on RAM contents. This
+version-1 end marker. The maximum file size remains 49,247 bytes for 16K/48K,
+131,182 bytes for 128K/+2 and 131,183 bytes for +2A/+3; the actual size depends
+on RAM contents. This
 reduces disk traffic for compressible snapshots without changing their guest
 state. See the [Z80 compression specification](https://worldofspectrum.net/faq/reference/z80format.htm).
 SNA does not identify whether a 128K machine was a +2, so loading a 128K SNA
-uses the original 128K ROM. Neither snapshot format records tape position or
+uses the original 128K ROM; it also has no field for +2A/+3 `0x1FFD`, so those
+models require `.Z80`. Neither snapshot format records tape position or
 the beeper/AY mixer and DC-filter phase, so those resume from defaults. This
 is an explicit format boundary: use `.Z80` when AY state must survive, and
 treat the remaining SNA/Z80 omissions as accepted losses rather than pending
 snapshot features. `make test-zx48-interrupts` covers the restored frame
 phase, compressed/raw RAM, paging and AY register/selection roundtrip for
-48K AY, Fuller Box, 128K and +2.
+48K AY, Fuller Box, 128K, +2, +2A/+3 and the 16K hardware modifier.
 Version-3 `.Z80` snapshots store the current T-state within the frame. ZX48
 restores that position and runs only the remaining part of the frame before
 the next INT; older `.Z80` versions and `.SNA` begin at frame start. Sub-frame
-raster effects still differ without exact per-slot memory contention, and the CPU's pending
-interrupt delay is not stored by these formats. See the [Z80 timing-field
+raster effects still differ around instruction-internal bus-idle and some
+floating-bus edge cases, and the CPU's pending interrupt delay is not stored by
+these formats. See the [Z80 timing-field
 description](https://rk.nvg.ntnu.no/sinclair/formats/z80-format.html).
 
 In 128K mode, bank 5 occupies `0x4000–0x7FFF`, bank 2 occupies
@@ -272,9 +291,28 @@ In 128K mode, bank 5 occupies `0x4000–0x7FFF`, bank 2 occupies
 0 or 1, and bit 5 locks further paging writes until reset. ZX48 also keeps
 AY register selection and readback state. With AC'97 it uses the full AY mixer
 together with the beeper; without AC'97 it approximates one AY tone through
-the PC speaker. Exact per-slot contention timing is still pending. The 128K
-frame uses 70,908 Z80 T-states.
+the PC speaker. The 128K/+3 frame uses 70,908 Z80 T-states.
 See the [128K hardware reference](https://worldofspectrum.org/faq/reference/128kreference.htm).
+
+The +2A/+3 model adds port `0x1FFD`. In normal mode, `0x7FFD` retains the 128K
+layout, while `0x1FFD` bit 2 is the high ROM-bank bit and bit 0 is the special
+paging enable. Four special all-RAM configurations then replace the ROM and
+fixed RAM slots, selected by `0x1FFD` bits 1–2: banks 0–3, banks 4–7,
+banks 4/5/6/3, and banks 4/7/6/3 from `0x0000` to `0xFFFF`. Port `0x7FFD`
+continues to select the displayed bank 5 or 7 and keeps the top-bank latch for
+when normal mode returns; bit 5 latches both paging ports. The paging behavior
+was cross-checked against the Apache-2.0 [ZenZX](https://github.com/ha1tch/zenzx)
+implementation and the CC-BY-SA [speccy-bootcamp memory reference](https://github.com/alfishe/speccy-bootcamp/blob/main/05_development/03_memory_and_io/memory_and_io_plus3.md).
+The four-bank ROM, normal and special maps, and the +3 boot path have host
+and VM diagnostics. The +3 gate-array contention model (contended banks,
+129-T-state window, and MREQ-only gating) and its 32-T-state interrupt pulse
+are checked by the host timing and paging helpers. The +3 gate-array floating
+bus keeps a retained video-bus value, updated by display fetches and by CPU
+accesses to home RAM banks 4-7; qualified low mirror ports expose it while
+paging is unlocked, and a display-bank change preserves the old value until the
+next fetch. The FDC ports are decoded to an idle 0xFF so an unimplemented
+controller cannot leak floating-bus data into the ROM's probe; the WD1772
+controller itself remains pending.
 
 ## Direct CODE TAP loading
 
@@ -287,25 +325,32 @@ the streaming file API, without the 262,144-byte whole-file read limit.
 The standalone CODE path skips BASIC loader statements; a CODE block's load
 address is not necessarily its true entry point. TAP files starting with a
 BASIC header automatically use the ROM's LOAD command instead. Use `TAPE`
-for manual ROM loading, or `TAPE128`/`TAPEPLUS2` for the banked models.
+for manual ROM loading, or `TAPE128`/`TAPEPLUS2`/`TAPEPLUS3` for the banked
+models.
 The old cassette-signal path is not used by ZX Fusion.
 
 ## ROM boot and optional ROM
 
 Enter `ROM` at the ZX48 prompt to reset the Z80 at address 0 and execute the
 original 48K Spectrum BASIC ROM. Place a 16,384-byte ROM at `/HOME/48.ROM` or
-`/MNT/VDISK/48.ROM`. `ROM128` uses a 32,768-byte image at `/HOME/128.ROM` or
+`/MNT/VDISK/48.ROM`. `ROM16` boots the same 48K ROM with only the lower 16K of
+RAM fitted; upper reads return `0xFF` and writes are ignored. `ROM128` uses a
+32,768-byte image at `/HOME/128.ROM` or
 `/MNT/VDISK/128.ROM`. `ROMPLUS2` boots the original Spectrum +2 using
-`/HOME/PLUS2.ROM` or `/MNT/VDISK/PLUS2.ROM`. All three VDisk ROM paths are
-supplied with ZX Fusion.
+`/HOME/PLUS2.ROM` or `/MNT/VDISK/PLUS2.ROM`; `ROMPLUS3` boots the four-bank +3
+ROM from `/HOME/PLUS3.ROM` or `/MNT/VDISK/PLUS3.ROM`. All four VDisk ROM paths
+are supplied with ZX Fusion.
 An absolute `.ROM` path, including one selected in ZXFM,
-chooses 48K or 128K automatically from the exact file size. A file named
+chooses 48K, 128K or +3 automatically from the exact file size; it cannot
+distinguish 16K from 48K because both use the same 16 KiB ROM, so use `ROM16`.
+A file named
 `PLUS2.ROM` selects the +2 model when opened directly. The two 16 KiB
-halves of a 128K image map to ROM banks 0 and 1 in file order. Other lengths
-are rejected. This is the ROM's Z80 BASIC, separate from
-ZX Fusion's native BASIC application. Keyboard and screen output use the ZX48
-Spectrum hardware model. See [the separate ROM copyright and redistribution
-terms](ROM_LICENSE.md).
+halves of a 128K image map to ROM banks 0 and 1 in file order; a 64 KiB +3
+image is four 16 KiB banks in file order. Other lengths are rejected. This is
+the ROM's Z80 BASIC, separate from ZX Fusion's native BASIC application.
+Keyboard and screen output use the ZX48 Spectrum hardware model. The +3
+WD1772 floppy controller is not emulated; its ports read idle 0xFF and writes
+are ignored. See [the separate ROM copyright and redistribution terms](ROM_LICENSE.md).
 
 `TAPE` mode opens a standard TAP file for block-by-block reads, then boots the ROM.
 When the ROM calls its [LD-BYTES routine at `0x0556`](https://skoolkid.github.io/rom/asm/0556.html),
@@ -339,21 +384,30 @@ after observing the waveform.
 
 Snapshots and CODE programs may also call ROM routines; ZX48 loads the model's
 ROM from the standard paths when present. The bundled ROMs are available at
-`/MNT/VDISK/48.ROM`, `/MNT/VDISK/128.ROM`, and `/MNT/VDISK/PLUS2.ROM`;
-their [redistribution terms](ROM_LICENSE.md)
+`/MNT/VDISK/48.ROM`, `/MNT/VDISK/128.ROM`, `/MNT/VDISK/PLUS2.ROM`, and
+`/MNT/VDISK/PLUS3.ROM`; their [redistribution terms](ROM_LICENSE.md)
 are separate from the ZX Fusion and CPU-core licenses.
 When a program enters the ROM area without a ROM image, the runtime stops with
 an explanatory message.
 
 ## Implemented and pending
 
-- 48K ROM reset boot and standard TAP fast-load through ROM LD-BYTES;
-  explicit PULSE/TZX waveform playback for custom EAR loaders; 48K/128K `.SNA`
-  and `.Z80` snapshot restore; validated direct loading of standard CODE TAP
-  blocks.
-- Z80 execution with cycle counts, 50 Hz frame pacing, frame interrupts, 48K/128K
-  ROM read-only mapping, ULA keyboard port input, Kempston joystick input,
-  floating-bus reads from unattached odd ports during display fetches,
+- 48K ROM reset boot (including `ROM16` with only 16K of RAM) and standard
+  TAP fast-load through ROM LD-BYTES; explicit PULSE/TZX waveform playback for
+  custom EAR loaders; 48K/128K `.SNA`
+  and 16K/48K/128K/+2/+2A/+3 `.Z80` snapshot restore; validated direct loading of
+  standard CODE TAP blocks.
+- +2A/+3 ROM boot with four 16 KiB ROM banks, ports `0x7FFD`/`0x1FFD`, and
+  four special all-RAM paging configurations; the +3 gate-array contention
+  model is implemented (banks 4-7, 1/0/7/6/5/4/3/2, 129-T window, MREQ only)
+  together with its 32-T-state interrupt pulse. +2A/+3 `.Z80` snapshots restore
+  paging and both ports; F5/SNA remains unsupported. The +3 WD1772 controller
+  (beyond its port-decode stub) remains pending. The 16K hardware modifier is
+  supported for `.Z80` images, including F6 save and the upper-RAM open-bus
+  behavior.
+- Z80 execution with cycle counts, 50 Hz frame pacing, frame interrupts,
+  16K/48K/128K/+3 ROM and RAM mapping, ULA keyboard port input, Kempston joystick input,
+  48K/128K floating-bus reads and the +2A/+3 retained-bus latch,
   128K RAM paging and shadow screen, per-T-state border capture for every
   scanline, per-T-state left/right border detail, F4 full-frame top/bottom
   border view, bitmap and attribute rendering, flash attributes, and
@@ -361,7 +415,7 @@ an explanatory message.
   AY sample mixer on AC'97; without AC'97 the process falls back to single-voice
   PC-speaker tones.
 - Missing: TZX control-flow/direct-recording block types, remaining
-  instruction-internal bus-idle and per-slot contention cases, additional
+  instruction-internal bus-idle cases, additional
   models/peripherals, and full ROM/peripheral conformance checks.
 
 ## Beeper
@@ -408,17 +462,26 @@ The fixtures (`AUDIOBEP.SNA`, `AY48.Z80`, `AY128.Z80`, `AYP2.Z80`,
 `scripts/make-zx48-audio-demo.py`.
 
 Frame timing is based on the 100 Hz host PIT. The display is submitted once per
-frame. Frames contain 69,888 T-states in 48K mode and 70,908 in 128K/+2 mode.
-The live ULA INT input is asserted for the first 32 or 36 T-states respectively
-and sampled at instruction boundaries, respecting the delay after `EI`.
-An unaccepted pulse is not latched for a later frame. ZX48 applies the ULA
-contention callback to contended RAM and even-port I/O using the standard
-`6,5,4,3,2,1,0,0` delay pattern. Contention is active only during the 128
-display-fetch T-states of each of the 192 visible lines: the window starts at
-T=14335 on 48K and T=14361 on 128K, and border/retrace time is uncontended.
-The phase resets at every scanline, including the 228-T-state 128K scanline.
-`RASTER.SNA` and `scripts/test-zx48-raster-vm.py` verify the frame/scanline
-phase in a VM against an independent timing model. The border is captured at
+frame. Frames contain 69,888 T-states in 48K mode and 70,908 in 128K/+2/+3 mode.
+The live ULA INT input is asserted for 32 T-states on 48K and +2A/+3, and for
+36 T-states on 128K/+2. It is sampled at instruction boundaries, respecting the
+delay after `EI`.
+An unaccepted pulse is not latched for a later frame. On 48K and 128K/+2,
+ZX48 applies the ULA contention callback to contended RAM and even-port I/O
+using the standard `6,5,4,3,2,1,0,0` delay pattern. Contention is active only
+during the 128 display-fetch T-states of each of the 192 visible lines: the
+window starts at T=14335 on 48K and T=14361 on 128K, and border/retrace time
+is uncontended. The phase resets at every scanline, including the 228-T-state
+128K scanline.
+
+The +2A/+3 gate array contends banks 4-7 in any slot, including the all-RAM
+special modes, with pattern `1,0,7,6,5,4,3,2`, onset T=14361, and a 129-T-state
+window. It pulls WAIT only on MREQ cycles, so I/O and internal T-states are not
+contended on +3. The reference is the
+[+2A/+3 contention timing](https://github.com/alfishe/speccy-bootcamp/blob/main/05_development/05_display_and_timing/contention_timing.md).
+`RASTER.SNA` and
+`scripts/test-zx48-raster-vm.py` verify the frame/scanline phase in a VM against
+an independent timing model. The border is captured at
 T-state resolution for every scanline: the normal 4x view shows that detail
 in the left/right border, while F4 switches to a 3x view whose 112-pixel
 top/bottom borders expose every scanline and render its per-T-state colour
@@ -427,12 +490,19 @@ Unattached odd-port reads now follow the 48K/128K ULA display-fetch pattern:
 bitmap and attribute bytes from the visible screen bank appear during active
 fetch T-states, while border and idle periods return `0xFF`. Kempston and AY
 ports retain their device values. The fetch pattern uses the same T-state
-phase as the contention model. The default 4x layout compresses top/bottom
-border scanlines into 16 pixels; F4's full-frame view shows every line.
+phase as the contention model, and the read samples the I/O bus cycle rather
+than the instruction-start T-state. On +2A/+3, low mirror ports
+`A15..A12=0, A1=0, A0=1` return the gate array's retained bus byte while paging
+is unlocked; it is driven by display fetches and CPU accesses to home RAM banks
+4-7, with a display-bank switch preserving the old byte until the next fetch.
+The schedule follows Fuse's [`specplus3_bus_*`](https://github.com/fuse-emulator/fuse/blob/master/machines/specplus3.c) model.
+The default 4x layout compresses top/bottom border scanlines into 16 pixels;
+F4's full-frame view shows every line.
 Programs depending on exact beam position may still differ from physical hardware.
 See the [floating-bus timing reference](https://sinclair.wiki.zxnet.co.uk/wiki/Floating_bus).
-Even-port I/O now also goes through the ULA contention callback, adding the
-phase-dependent wait before the device operation. ZX48 records the border
+On the Ferranti ULA models, even-port I/O also goes through the contention
+callback, adding the phase-dependent wait before the device operation; +3 I/O
+is not delayed. ZX48 records the border
 colour for every T-state of every scanline and submits the full frame through
 `ZX_SYS_GFX_BORDER_RASTER_FULL`; the older per-line
 `ZX_SYS_GFX_BORDER_RASTER` path remains as a fallback and for simpler clients.
@@ -497,12 +567,43 @@ key-down/key-up events and checks the resulting border colour. It verifies
 Kempston directions/fire, the Cursor profile, and the QAOP profile after four
 F8 transitions; generated by `scripts/make-zx48-input-demo.py`.
 
-`python3 scripts/test-zx48-rom-vm.py` boots `48.ROM`, `128.ROM` and
-`PLUS2.ROM` with no program, waits for a stable white-border picture and
-compares the normalized 256x192 boot screen with `ROM48.PPM`, `ROM128.PPM`
-and `ROMPLUS2.PPM` under `tests/fixtures/zx48-golden/`. The test rejects the
-intermediate black frame that precedes the 48K copyright notice or 128K/+2
-menu.
+`python3 scripts/test-zx48-rom-vm.py` boots `48.ROM`, `ROM16`, `128.ROM`,
+`PLUS2.ROM` and `PLUS3.ROM` with no program, waits for a stable white-border
+picture and compares the normalized 256x192 boot screen with `ROM48.PPM`,
+`ROM128.PPM`, `ROMPLUS2.PPM` and `ROMPLUS3.PPM` under
+`tests/fixtures/zx48-golden/`; `ROM16` reuses the 48K screen. The test rejects
+the intermediate black frame that precedes the 48K copyright notice or
+128K/+2/+3 menu.
+
+`python3 scripts/test-zx48-16k-vm.py` loads the project-owned `ZX16K.Z80`
+16K-modifier snapshot. Its program reads `0x8000`, which must return `0xFF` on
+a 16K machine but would read page 4's zero byte on a 48K machine; it reports a
+green or red border accordingly.
+
+`make test-zx48-plus3` checks the ROM-bank selector, special-paging helper
+table, contended-bank mapping and port decoding. `make test-zx48-timing` checks
+the 48K/128K/+3 contention windows and delay patterns.
+`make test-zx48-floating-bus` checks 48K/128K I/O-bus-cycle sampling and the
++3 retained-bus latch, port qualification, paging lock, home-RAM transfers and
+display-bank changes. `python3
+scripts/test-zx48-plus3-vm.py` boots the project-owned 64 KiB `PLUS3PG.ROM`,
+which checks all four ROM banks, enters special configuration 2, reads and
+writes banks 4/5/6/3 through the four slots,
+restores the normal map and reports success with a green border.
+`python3 scripts/test-zx48-plus3-snapshot-vm.py` boots `PLUS3.ROM`, saves a
+snapshot with F6, checks the 55-byte v3 extension and +3 hardware mode, then
+loads it in a second VM and compares the restored menu with `ROMPLUS3.PPM`.
+
+`python3 scripts/test-zx48-zxdino-vm.py` is the first license-cleared game
+corpus entry. It loads the MIT `ZXDINO.Z80` snapshot through ZXFM and checks
+golden GAME OVER, title and self-playing DEMO message states together with
+captured PC-speaker audio.
+
+`python3 scripts/test-zx48-zxsnake-vm.py` loads the MIT `ZXSNAKE.TAP` game
+through ZXFM, checks its menu, selects QAOP, waits for a no-input GAME OVER,
+presses a key to return to the menu and captures PC-speaker audio. The game
+uses the 48K ROM `BEEP` routine, so the test supplies `48.ROM` in its
+temporary HOME image.
 
 The decoder propagates low signals through pressed switches, including matrix
 ghosting: holding CAPS SHIFT, B, and V also makes Space appear pressed when its

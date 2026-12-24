@@ -209,11 +209,13 @@ metadata, directory listing, downloads, uploads, file/directory removal,
 directory creation, and rename across the system filesystem. The `zx` SSH
 account is an administrator; only the root directory itself cannot be replaced
 or removed, and the SSH host key and login password remain protected from file
-reads. File writes are committed on handle close through a staged FAT16
-replacement; files are limited to 32 KiB
-per file. OpenSSH's current `scp` client is verified in its default SFTP mode,
-including `scp -p` metadata preservation. The legacy SCP protocol selected by
-`scp -O` and additional algorithm families are not implemented. OpenSSH tests
+reads. File content is read, written and measured through kernel `zx_file_*`
+handles, so transfers are not limited to 32 KiB; SFTP packets are reassembled up
+to 64 KiB. `FSETSTAT` size changes above 32 KiB are not supported yet. Metadata
+is applied on handle close. OpenSSH's current `scp` client is verified in its
+default SFTP mode, including `scp -p` metadata preservation. The legacy SCP
+protocol selected by `scp -O` and additional algorithm families are not
+implemented. OpenSSH tests
 force ChaCha20-Poly1305 and AES-128/192/256-CTR sessions with standard and
 encrypt-then-MAC SHA-2 tags; ChaCha20-Poly1305 and AES-256 are also forced
 through client-initiated rekey.
@@ -250,7 +252,8 @@ aligns packets to at least eight bytes, obtains padding from HMAC-DRBG, and
 authenticates `sequence_number || packet` before exposing decoded payload.
 The clear framing entry points cover the initial exchange before NEWKEYS;
 MAC-protected framing is available after a caller has negotiated and derived a
-key. Packets are bounded to 32 KiB of payload and 35,000 bytes total.
+key. Packets are bounded to 32 KiB of payload and 35,000 bytes total;
+SFTP messages may be reassembled across several such packets up to 64 KiB.
 
 `src/user/crypto/ssh_transport.c` parses CRLF-terminated SSH identification
 lines and encodes/decodes `SSH_MSG_KEXINIT`. The parser handles bounded server

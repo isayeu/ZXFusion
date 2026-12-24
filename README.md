@@ -10,12 +10,13 @@ TCP/IP stack, with SSH implemented as a user-space server.
 It also includes a native BASIC interpreter, FAT16 storage, a two-panel file
 manager, a 256×192 graphics mode, and PC-speaker sound. Full Spectrum
 compatibility is a project goal, not current functionality: the Z80 runtime can
-execute 48K/128K `.SNA` and `.Z80` snapshots and directly load standard CODE
+execute 48K/128K `.SNA` and 16K/48K/128K/+2/+2A/+3 `.Z80` snapshots and directly load standard CODE
 `.TAP` blocks. AY (including standard 48K expansions in `.Z80` snapshots) now
 runs through a three-channel PCM mixer together with a T-state-timed 1-bit
 beeper; without AC'97 the earlier single-voice PC-speaker fallback remains.
-Several peripherals, additional Spectrum models and remaining ULA timing
-details are still missing. The modern-OS
+Several peripherals and some ULA timing details are still missing; the 16K
+hardware modifier, +2A/+3 memory map, four-bank ROM boot and +3 floating-bus
+latch are now present. The modern-OS
 roadmap includes process ABI v2, IPC, SMP/threads, user permissions,
 ACPI/power management, security hardening and a richer storage stack.
 
@@ -29,12 +30,14 @@ read-only страницы ядра, вытесняющее планирован
 как пользовательский сервер. В систему также входят интерпретатор BASIC, FAT16,
 двухпанельный файловый менеджер, графический режим 256×192 и звук через
 PC speaker. Полная совместимость со Spectrum — цель, а не текущее состояние:
-среда Z80 запускает снимки 48K/128K `.SNA` и `.Z80` и напрямую загружает
+среда Z80 запускает снимки 48K/128K `.SNA` и 16K/48K/128K/+2/+2A/+3 `.Z80` и напрямую загружает
 стандартные блоки CODE из `.TAP`. AY (включая штатные 48K-расширения в `.Z80`)
 теперь сводится в трёхканальный PCM-микс вместе с T-state-точным 1-битным
-beeper; без AC'97 остаётся прежний одноголосный PC-speaker fallback. Часть
-периферии, дополнительные модели Spectrum и оставшаяся точность ULA всё ещё
-отсутствуют. В планах современной
+beeper; без AC'97 остаётся прежний одноголосный PC-speaker fallback. Карта
+памяти +2A/+3, загрузка четырёхбанкового ROM и 16K hardware modifier уже
+реализованы; часть периферии, FDC +3 и `.SNA` для +3 всё ещё отсутствуют;
++3 floating-bus latch
+и базовая точность ULA уже реализованы. В планах современной
 ОС — process ABI v2, IPC, SMP/потоки, права пользователей, ACPI/управление
 питанием, усиление безопасности и более развитый стек хранения.
 
@@ -99,21 +102,26 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   guest, and guest changes do not persist.
 - ZX Fusion BASIC with program editing, loops, branches, subroutines, arrays,
   string operations, graphics commands, `LOAD`/`SAVE`, `RND`, `INKEY$`, and
-  `BEEP`. `Ctrl+C` interrupts a running program; `CONTINUE` resumes it.
+  `BEEP`. `BEEP` accepts fractional seconds through a microsecond PC-speaker
+  path; `PAUSE` aligns to the next 50 Hz frame. `Ctrl+C` interrupts a running
+  program; `CONTINUE` resumes it.
 - `ZXFM`, a two-panel file manager with navigation, BASIC open/view/edit,
   copy, move, directory creation, marking, and delete operations.
-- `PLAYWAV` plays integer PCM WAV, Ogg Vorbis and compiled STC Sound Tracker
-  modules. STC uses a native 50 Hz AY engine and the same 44.1 kHz AC'97
+- `PLAYWAV` plays integer and IEEE-float PCM WAV (8/16/24/32-bit PCM,
+  32-bit float, WAVE_FORMAT_EXTENSIBLE), Ogg Vorbis and compiled STC Sound
+  Tracker modules. STC uses a native 50 Hz AY engine and the same 44.1 kHz AC'97
   output; Ctrl+C stops playback.
 - Native graphics API and PC-speaker tones generated through PIT channel 2.
-- `ZX48.ELF`, a separate user process that runs 48K/128K/+2 `.SNA` and `.Z80`
-  snapshots and standalone CODE blocks from `.TAP` files. It has private
+- `ZX48.ELF`, a separate user process that runs 48K/128K/+2 `.SNA` and
+  16K/48K/128K/+2/+2A/+3 `.Z80` snapshots, 48K/128K/+2/+3 ROM images (`ROM16`
+  boots the 48K ROM in 16K mode) and standalone CODE blocks from `.TAP`
+  files. It has private
   memory, keyboard and Kempston joystick reads, border output, a 256×192
   screen, T-state-timed beeper and three-channel AY PCM mixing on AC'97
   (single-voice PC-speaker fallback without AC'97), 50 Hz frame pacing, and
   Spectrum ULA interrupt timing. `RUN ZX48` starts it; press Enter for
-  `Z80DEMO.TAP`, enter `ROM`, `ROM128`, or `ROMPLUS2` to boot the bundled
-  Spectrum BASIC ROM, enter `TAPE` for direct ROM file-block loading, or an
+  `Z80DEMO.TAP`, enter `ROM`, `ROM128`, `ROMPLUS2`, or `ROMPLUS3` to boot the
+  bundled Spectrum ROM, enter `TAPE` for direct ROM file-block loading, or an
   absolute file path. Explicit `PULSE`/`TZX` commands opt into waveform loading
   for custom EAR loaders; direct TAP files keep the fast file-block path.
   Escape or
@@ -124,8 +132,8 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   See [ZX48 runtime](docs/ZX48_RUNTIME.md) for ROM setup and current limits.
 - Direct TAP loading streams blocks through VFS, allowing files larger than
   256 KiB without buffering the complete image. A 327,739-byte BASIC TAP has
-  been loaded in QEMU in 48K, 128K and +2 modes; `TAPE128`/`TAPEPLUS2` select
-  the banked models for manual ROM loading.
+  been loaded in QEMU in 48K, 128K and +2 modes; `TAPE128`/`TAPEPLUS2`/`TAPEPLUS3`
+  select the banked models for manual ROM loading.
 - In ZXFM, Enter on a `.TAP` automatically loads it in ZX48 using file blocks
   through the original ROM (no cassette pulses or manual LOAD); F4 on a TAP retains
   native BASIC import. Custom loaders that bypass ROM can use the explicit
@@ -143,8 +151,8 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   Curve25519/Ed25519, AES-128/192/256-CTR, HMAC-SHA-256/512 including
   OpenSSH Encrypt-then-MAC, password,
   keyboard-interactive and optional
-  public-key authentication, basic shell/exec channels, SFTP v3, and verified
-  OpenSSH `scp` transfers. OpenSSH local `-L` forwarding supports one
+  public-key authentication, basic shell/exec channels, SFTP v3 with
+  file-handle I/O for large files, and verified OpenSSH `scp` transfers. OpenSSH local `-L` forwarding supports one
   `direct-tcpip` IPv4-literal target per session. The SSH shell offers per-session
   `pwd`/`cd`, filesystem-backed `ls`/`cat`, and PTY echo/edit keys.
 - Run `make test-sshd` for the protocol check and
@@ -165,17 +173,37 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
 - Run `make test-stc-player` for the native STC parser/player event-stream
   regression and `python3 scripts/test-playstc-vm.py` for shell/ZXFM launch,
   completion/cancellation and QEMU audio capture.
+- Run `python3 scripts/test-basic-beep-vm.py` for BASIC BEEP/PAUSE audio:
+  two fractional-duration beeps around a PAUSE are captured from the PC speaker,
+  and `make test-basic-numeric` checks the exact microsecond conversion.
 - Run `python3 scripts/test-zx48-golden-vm.py` to load the project-owned
   `Z80DEMO.TAP`/`SNA`/`Z80` fixtures and compare their normalized 256x192
   screen with `tests/fixtures/zx48-golden/Z80DEMO.PPM`.
-- Run `python3 scripts/test-zx48-rom-vm.py` to boot `48.ROM`, `128.ROM` and
-  `PLUS2.ROM` and compare their normalized boot screens with
-  `tests/fixtures/zx48-golden/ROM48.PPM`, `ROM128.PPM` and `ROMPLUS2.PPM`.
+- Run `python3 scripts/test-zx48-rom-vm.py` to boot `48.ROM`, `ROM16`,
+  `128.ROM`, `PLUS2.ROM` and `PLUS3.ROM` and compare their normalized boot screens with
+  `tests/fixtures/zx48-golden/ROM48.PPM`, `ROM128.PPM`, `ROMPLUS2.PPM` and
+  `ROMPLUS3.PPM` (`ROM16` reuses the 48K golden; 5 cases). `make test-zx48-plus3` checks the paging and FDC-port decode
+  helpers, `make test-zx48-timing` checks the 48K/128K/+3 contention windows
+  and INT pulses, `python3 scripts/test-zx48-plus3-vm.py` runs the
+  project-owned +3 paging diagnostic ROM, and
+  `python3 scripts/test-zx48-plus3-snapshot-vm.py` saves and reloads a +3
+  `.Z80` snapshot through F6 and the path loader, and
+  `python3 scripts/test-zx48-16k-vm.py` checks the 16K hardware-modifier
+  diagnostic.
+- Run `python3 scripts/test-zx48-zxdino-vm.py` for the license-cleared ZX Dino
+  corpus entry (`ZXDINO.Z80`, MIT); it checks GAME OVER, title, the self-playing
+  demo and non-silent PC-speaker audio. `python3 scripts/test-zx48-zxsnake-vm.py`
+  loads the MIT `ZXSNAKE.TAP`, selects QAOP, checks menu/GAME OVER/menu and
+  captures PC-speaker audio.
 - Run `python3 scripts/test-zxfm-editor-vm.py` for the ZXFM F4 text editor:
   open `EDIT.TXT` in `/HOME`, append text and a second line, save with F2,
   exit with Esc and compare the written bytes.
-- Run `make test-zx48-interrupts test-zx48-tap-stream test-basic-numeric` for
-  the current ZX48/BASIC host regressions. Run `make test-z80-reference` for
+- Run `make test-playwav` for the PLAYWAV WAV formats (PCM 8/16/24/32-bit,
+  float and extensible). Run `make test-zx48-interrupts test-zx48-tap-stream
+  test-basic-numeric test-zx48-plus3 test-zx48-timing test-zx48-floating-bus`
+  for the current ZX48/BASIC host regressions.
+  Run
+  `make test-z80-reference` for
   all six Z80 reference suites, including strict flags and MEMPTR. The MIT
   `z80test` fixtures are under `tests/fixtures/z80test/`.
 - Native process calls: `zx_spawn`, `zx_yield`, and `zx_sleep`; each process
@@ -220,7 +248,8 @@ boot so the service is available for remote debugging; it returns to the shell
 if the service exits.
 
 Run `python3 scripts/test-playwav-vm.py` after `make image` to check synthetic
-8/24-bit PCM files at 22.05/48 kHz, repeated playback and captured samples.
+8/24/32-bit PCM files at 22.05/44.1/48 kHz, repeated playback and
+captured samples.
 The test needs free VM ports and uses the development `zx` account. Generated
 fixtures, captures and results are stored in `build/pcm-vm-test/`.
 `ZXFUSION_VDISK_DIR` selects an alternative host directory for the read-only
@@ -268,7 +297,7 @@ rm OLD.TXT
 `rm` deletes files or empty directories only. The VDisk snapshot is read-only;
 copying from it to the boot disk is supported, while moving or deleting files
 there is not. Copy and move destinations must be new filenames, not existing
-directories. Copies support empty files and files up to 32 KiB.
+directories. Copies use 4 KiB chunks and support files larger than 32 KiB.
 
 The bundled synthetic STC module is a quick player check:
 
@@ -329,7 +358,8 @@ text diagnostics through the host-forwarded port. See
 
 See [CHANGELOG.md](CHANGELOG.md) for the major development milestones.
 
-For host-side ZX48 timing and snapshot checks, run `make test-zx48-interrupts`.
+For host-side ZX48 timing, floating-bus and snapshot checks, run
+`make test-zx48-interrupts test-zx48-floating-bus`.
 This verifies the 48K and 128K/+2 INT windows, `EI`/`DI`, `HALT`, IM0/IM1/IM2,
 NMI priority, version-3 `.Z80` frame-phase restoration, and AY
 register/selection roundtrip for 48K AY, Fuller Box, 128K and +2. It does not
@@ -359,9 +389,18 @@ TCP/IP is still in development. SSH supports encrypted password sessions, with
 a remote shell limited to its built-in command set.
 The 48K/128K/+2 snapshot runtime does not yet provide complete Spectrum
 hardware compatibility; additional peripherals and remaining ULA timing work
-remain in development. Original +2 snapshots use
-hardware mode 12 and the bundled `PLUS2.ROM` image. `.SNA` cannot identify
-whether a 128K image came from a +2, so 128K SNA files use `128.ROM`.
+remain in development. The +2A/+3 memory map, four ROM banks and paging ports
+are implemented and the bundled `PLUS3.ROM` boots; the +3 floppy controller is
+not implemented yet. The +3 gate-array floating bus is modeled as a retained
+bus latch; the floppy-controller ports return idle 0xFF rather than leaking
+floating-bus data.
++2A/+3 `.Z80` snapshots restore all eight RAM banks plus ports `0x7FFD` and
+`0x1FFD`; SNA has no field for `0x1FFD`, so +2A/+3 snapshots are `.Z80` only.
+The gate-array contention model uses banks 4-7, the 1/0/7/6/5/4/3/2 pattern, a
+129-T-state window, and MREQ-only gating. Original
++2 snapshots use hardware mode 12 and the bundled `PLUS2.ROM` image. `.SNA`
+cannot identify whether a 128K image came from a +2, so 128K SNA files use
+`128.ROM`.
 The modern-OS track is equally active: SMP/threads, user permissions,
 ACPI/power management, security hardening and a richer storage/network stack are
 on the roadmap.
@@ -371,10 +410,16 @@ folder for each QEMU launch.
 ZX Fusion запускает до четырёх пользовательских процессов по планировщику и
 имеет базовый сетевой путь E1000 для QEMU и ранний TCP API до четырёх клиентов;
 TCP/IP общего назначения и расширение SSH shell остаются дальнейшей работой.
-Среда запускает снимки 48K/128K/+2 и отдельные CODE TAP, но полная совместимость
-оборудования, включая часть периферии и оставшуюся точность ULA, остаётся
-дальнейшей работой. Для `.Z80` +2 используется
-`PLUS2.ROM`; формат `.SNA` не сохраняет различие между 128K и +2.
+Среда запускает снимки 16K/48K/128K/+2 и отдельные CODE TAP, но полная совместимость
+оборудования, включая часть периферии и некоторые детали ULA, остаётся
+дальнейшей работой. Карта памяти +2A/+3, четыре ROM-банка и порты пейджинга
+реализованы, `PLUS3.ROM` загружается, `ROM16` запускает 48K ROM в 16K-режиме; контроллер диска +3 пока не реализован.
+Floating bus +3 смоделирован как retained-bus latch, а порты контроллера диска
++3 возвращают idle 0xFF, а не данные floating bus. Снимки +2A/+3 существуют в `.Z80` и восстанавливают
+восемь банков RAM и порты `0x7FFD`/`0x1FFD`; в `.SNA` нет поля `0x1FFD`.
+Contention +3 смоделирован через банки 4–7, шаблон 1/0/7/6/5/4/3/2, окно 129 T
+и задержку только MREQ. Для `.Z80` +2 используется `PLUS2.ROM`; формат `.SNA`
+не сохраняет различие между 128K и +2.
 Направление современной ОС развивается равноправно: SMP/потоки, права
 пользователей, ACPI/управление питанием, усиление безопасности и более развитый
 стек хранения/сети — в планах.
@@ -389,7 +434,10 @@ core is also MIT licensed; its copyright notice and license are preserved in
 [`src/user/z80/LICENSE`](src/user/z80/LICENSE). The STC parser/player is a
 port of ReVerieTracker's MIT-licensed `stcformat` and `stcengine` packages;
 attribution and the MIT notice are preserved in
-[`src/user/stc_LICENSE.txt`](src/user/stc_LICENSE.txt). The bundled original
+[`src/user/stc_LICENSE.txt`](src/user/stc_LICENSE.txt). The MIT-licensed ZX
+Dino game fixture is documented in
+[`docs/ZXDINO_LICENSE.md`](docs/ZXDINO_LICENSE.md) and
+[`docs/ZXSNAKE_LICENSE.md`](docs/ZXSNAKE_LICENSE.md). The bundled original
 Spectrum ROM images have [separate redistribution terms](docs/ROM_LICENSE.md)
 and are not MIT-licensed. The bundled fixed-point Ogg Vorbis decoder is Tremor
 and its framing/bitreader is libogg; both are BSD-licensed. Their notices are
