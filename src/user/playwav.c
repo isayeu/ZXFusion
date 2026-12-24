@@ -28,11 +28,21 @@ static int tag(const unsigned char *p, char a, char b, char c, char d) {
            p[2] == (unsigned char)c && p[3] == (unsigned char)d;
 }
 
-static int32_t sample16(const unsigned char *p, unsigned int bits) {
+static int32_t sample16(const unsigned char *p, unsigned int bits,
+                        int float_samples) {
+    if (float_samples) {
+        union { uint32_t word; float value; } sample;
+        sample.word = le32(p);
+        float value = sample.value;
+        if (value != value) return 0;
+        if (value <= -1.0f) return -32768;
+        if (value >= 1.0f) return 32767;
+        return (int32_t)(value * 32767.0f);
+    }
     if (bits == 8) return ((int32_t)p[0] - 128) * 256;
     if (bits == 16) return (int16_t)le16(p);
-    /* Drop the low byte, preserving the signed high 16 bits. */
-    return (int16_t)le16(p + 1);
+    if (bits == 24) return (int16_t)le16(p + 1);
+    return (int16_t)le16(p + 2); /* 32-bit PCM: keep the signed high word. */
 }
 
 static int read_exact(int fd, unsigned char *buffer, unsigned int length) {
@@ -70,7 +80,8 @@ static int path_has_stc_extension(const char *path) {
 }
 
 static int parse_wav(int fd, unsigned int *channels, unsigned int *rate,
-                     unsigned int *bits, unsigned int *data_offset, uint32_t *data_size) {
+                     unsigned int *bits, int *float_samples,
+                     unsigned int *data_offset, uint32_t *data_size) {
     unsigned char header[PLAYWAV_HEADER_MAX];
     long long file_size = zx_file_seek(fd, 0, ZX_SEEK_END);
     if (file_size < 12 || zx_file_seek(fd, 0, ZX_SEEK_SET) < 0) return -1;
@@ -92,15 +103,39 @@ static int parse_wav(int fd, unsigned int *channels, unsigned int *rate,
         if (payload > (unsigned int)got) break;
         if (tag(header + offset, 'f', 'm', 't', ' ') && size >= 16) {
             if (size > (unsigned int)got - payload) break;
-            if (le16(header + payload) != 1 ||
-                (le16(header + payload + 2) != 1 && le16(header + payload + 2) != 2) ||
-                (le16(header + payload + 14) != 8 &&
-                 le16(header + payload + 14) != 16 &&
-                 le16(header + payload + 14) != 24)) return -1;
-            *channels = le16(header + payload + 2);
+            unsigned int format = le16(header + payload);
+            unsigned int channel_count = le16(header + payload + 2);
+            unsigned int sample_bits = le16(header + payload + 14);
+            unsigned int float_format = 0;
+            if (format == 0xfffeu) {
+                static const unsigned char guid_tail[8] = {
+                    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71
+                };
+                if (size < 40 || le16(header + payload + 16) < 22) return -1;
+                format = le32(header + payload + 24);
+                if ((format != 1u && format != 3u) ||
+                    le16(header + payload + 28) != 0 ||
+                    le16(header + payload + 30) != 0x0010u) return -1;
+                for (unsigned int i = 0; i < sizeof(guid_tail); ++i)
+                    if (header[payload + 32u + i] != guid_tail[i]) return -1;
+                unsigned int valid_bits = le16(header + payload + 18);
+                if (!valid_bits || valid_bits > sample_bits) return -1;
+            }
+            if (format == 3u) {
+                if (sample_bits != 32u) return -1;
+                float_format = 1;
+            } else if (format == 1u) {
+                if (sample_bits != 8u && sample_bits != 16u &&
+                    sample_bits != 24u && sample_bits != 32u) return -1;
+            } else {
+                return -1;
+            }
+            if (channel_count != 1u && channel_count != 2u) return -1;
+            *channels = channel_count;
             *rate = le32(header + payload + 4);
-            *bits = le16(header + payload + 14);
-            unsigned int align = *channels * (*bits / 8u);
+            *bits = sample_bits;
+            *float_samples = (int)float_format;
+            unsigned int align = channel_count * (sample_bits / 8u);
             if (le16(header + payload + 12) != align ||
                 (*rate != 22050u && *rate != 44100u && *rate != 48000u) ||
                 le32(header + payload + 8) != *rate * align) return -1;
@@ -443,15 +478,17 @@ void zx_main(void) {
     }
 
     unsigned int channels = 0, rate = 0, bits = 0, data_offset = 0;
+    int float_samples = 0;
     uint32_t data_size = 0;
-    if (parse_wav(fd, &channels, &rate, &bits, &data_offset, &data_size) < 0 ||
+    if (parse_wav(fd, &channels, &rate, &bits, &float_samples,
+                  &data_offset, &data_size) < 0 ||
         zx_file_seek(fd, data_offset, ZX_SEEK_SET) < 0) {
-        message("PLAYWAV: unsupported WAV (PCM 8/16/24-bit, 22.05/44.1/48 kHz required)\n");
+        message("PLAYWAV: unsupported WAV (PCM 8/16/24/32-bit or 32-bit float, 22.05/44.1/48 kHz required)\n");
         zx_file_close(fd);
         zx_exit();
     }
 
-    unsigned char raw[PLAYWAV_BLOCK_FRAMES * 6u];
+    unsigned char raw[PLAYWAV_BLOCK_FRAMES * 8u];
     int16_t mono[PLAYWAV_OUTPUT_FRAMES];
     uint32_t remaining = data_size;
     unsigned int sample_bytes = bits / 8u;
@@ -469,9 +506,10 @@ void zx_main(void) {
         unsigned int frames = bytes / frame_bytes;
         unsigned int frames_in_block = 0;
         for (unsigned int i = 0; i < frames; ++i) {
-            int32_t left = sample16(raw + i * frame_bytes, bits);
+            int32_t left = sample16(raw + i * frame_bytes, bits, float_samples);
             if (channels == 2) {
-                int32_t right = sample16(raw + i * frame_bytes + sample_bytes, bits);
+                int32_t right = sample16(raw + i * frame_bytes + sample_bytes,
+                                         bits, float_samples);
                 left = (left + right) / 2;
             }
             playwav_resampler_push(&resampler, (int16_t)left, mono,

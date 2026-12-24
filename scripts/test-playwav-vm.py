@@ -45,12 +45,12 @@ def resample(src,rate):
   out.append(a+rounded)
  return out
 
-for bits,rate,ch in [(8,22050,1),(24,48000,2),(8,48000,2),(24,22050,1)]:
+for bits,rate,ch in [(8,22050,1),(24,48000,2),(8,48000,2),(24,22050,1),(32,44100,1)]:
  name=f'{bits}-{rate}-{ch}'; folder=out/name; folder.mkdir(exist_ok=True)
  data=bytearray()
  for i in range(rate):
   x=int(8192*math.sin(2*math.pi*440*i/rate)) if rate//10<=i<9*rate//10 else 0
-  sample=bytes([128+x//256]) if bits==8 else (x*256).to_bytes(3,'little',signed=True)
+  sample=bytes([128+x//256]) if bits==8 else (x*256).to_bytes(3,'little',signed=True) if bits==24 else (x*65536).to_bytes(4,'little',signed=True)
   data.extend(sample*ch)
  with wave.open(str(folder/'PCMTEST.WAV'),'wb') as w: w.setparams((ch,bits//8,rate,0,'NONE','')); w.writeframes(data)
  capture=out/(name+'-capture.wav'); qmp=out/(name+'.sock')
@@ -77,7 +77,7 @@ for bits,rate,ch in [(8,22050,1),(24,48000,2),(8,48000,2),(24,22050,1)]:
  samples=[]
  for i in range(rate):
   p=i*ch*(bits//8)
-  samples.append((data[p]-128)*256 if bits==8 else int.from_bytes(data[p+1:p+3],'little',signed=True))
+  samples.append((data[p]-128)*256 if bits==8 else int.from_bytes(data[p+1:p+3] if bits==24 else data[p+2:p+4],'little',signed=True))
  converted=resample(lowpass(samples) if rate==48000 else samples,rate)
  active=[i for i,x in enumerate(left) if abs(x)>256]; groups=[]
  for i in active:
@@ -106,5 +106,5 @@ for bits,rate,ch in [(8,22050,1),(24,48000,2),(8,48000,2),(24,22050,1)]:
  assert len(captured)==len(reference) and mismatches == 0, result
  assert 7900 <= result['peak'] <= 8300, result
  assert n / 44100 < 5.0, result
-print('PCM VM: four formats, eight playbacks and DMA restart passed')
+print('PCM VM: five formats, ten playbacks and DMA restart passed')
 ask.unlink()
