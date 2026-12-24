@@ -1,1 +1,1 @@
-Keep this file to verify that F8 refuses to delete a non-empty directory.
+Keep this file to verify recursive ZXFM directory deletion.

@@ -43,12 +43,14 @@ static int is_tap_file(const zx_dir_entry *entry);
 static int is_snapshot_file(const zx_dir_entry *entry);
 static int is_screen_file(const zx_dir_entry *entry);
 static int is_rom_file(const zx_dir_entry *entry);
+static int is_disk_file(const zx_dir_entry *entry);
 static int is_audio_file(const zx_dir_entry *entry);
 static int is_stc_file(const zx_dir_entry *entry);
 static int is_wav_file(const zx_dir_entry *entry);
 static int is_ogg_file(const zx_dir_entry *entry);
 static int is_key(int key, char upper, char lower);
 static void copy_text(char *target, const char *source, unsigned int capacity);
+static int make_child_path(char result[64], const char *parent, const char *name);
 
 static int save_session_state(void) {
     mc_session_state state;
@@ -196,6 +198,7 @@ static void draw_entry(char line[MC_LINE_WIDTH + 1], unsigned int offset,
          is_snapshot_file(entry) ? "SNAP" :
          is_screen_file(entry) ? "SCREEN" :
          is_rom_file(entry) ? "ROM" :
+         is_disk_file(entry) ? "DISK" :
          is_audio_file(entry) ? "AUDIO" :
          is_stc_file(entry) ? "STC" : "FILE");
     if (!entry->is_directory) {
@@ -373,9 +376,10 @@ static int read_item_name(const char *title, const char *action, char name[13]) 
     }
 }
 
-static int confirm_delete(const char *name) {
+static int confirm_delete(const char *name, int directory) {
     draw_modal_border(8, 1);
-    draw_modal_row(9, "DELETE SELECTED ITEM?", MC_WHITE, MC_BLUE);
+    draw_modal_row(9, directory ? "DELETE DIRECTORY AND CONTENTS?" :
+                                  "DELETE SELECTED ITEM?", MC_WHITE, MC_BLUE);
     draw_modal_row(10, name, MC_YELLOW, MC_BLUE);
     draw_modal_row(11, "Y: DELETE", MC_WHITE, MC_BLUE);
     draw_modal_row(12, "N / ESC: CANCEL", MC_WHITE, MC_BLUE);
@@ -391,6 +395,68 @@ static int confirm_delete(const char *name) {
     }
 }
 
+#define MC_TREE_DEPTH 16
+static zx_dir_entry directory_entries[MC_MAX_ENTRIES];
+
+static int same_text(const char *left, const char *right) {
+    while (*left && *left == *right) {
+        ++left;
+        ++right;
+    }
+    return *left == *right;
+}
+
+static int delete_directory_tree(const char *path, unsigned int depth) {
+    if (depth >= MC_TREE_DEPTH) return 0;
+    for (;;) {
+        int count = zx_list_directory(path, directory_entries, MC_MAX_ENTRIES);
+        if (count < 0) return 0;
+        if (count == 0) break;
+        char child[64];
+        if (!make_child_path(child, path, directory_entries[0].name)) return 0;
+        if (directory_entries[0].is_directory) {
+            if (!delete_directory_tree(child, depth + 1u)) return 0;
+        } else if (zx_delete_path(child) < 0) {
+            return 0;
+        }
+    }
+    return zx_delete_path(path) >= 0;
+}
+
+static int directory_tree_size(const char *path, unsigned int depth,
+                               unsigned int *total) {
+    if (depth >= MC_TREE_DEPTH) return 0;
+    char last[16];
+    last[0] = '\0';
+    for (;;) {
+        int count = zx_list_directory(path, directory_entries, MC_MAX_ENTRIES);
+        if (count < 0) return 0;
+        if (count == 0) break;
+        if (count == MC_MAX_ENTRIES) return 0;
+        int index = 0;
+        if (last[0]) {
+            index = -1;
+            for (int i = 0; i < count; ++i) {
+                if (same_text(directory_entries[i].name, last)) {
+                    index = i + 1;
+                    break;
+                }
+            }
+            if (index < 0 || index >= count) break;
+        }
+        zx_dir_entry *entry = &directory_entries[index];
+        copy_text(last, entry->name, sizeof(last));
+        if (entry->is_directory) {
+            char child[64];
+            if (!make_child_path(child, path, entry->name)) return 0;
+            if (!directory_tree_size(child, depth + 1u, total)) return 0;
+        } else {
+            *total += entry->size;
+        }
+    }
+    return 1;
+}
+
 static void show_item_information(const mc_panel *panel) {
     if (panel->selected < 0 || panel->selected >= panel->count) {
         set_status("NO ITEM SELECTED");
@@ -402,6 +468,7 @@ static void show_item_information(const mc_panel *panel) {
                        is_snapshot_file(entry) ? "SPECTRUM SNAPSHOT" :
                        is_screen_file(entry) ? "SPECTRUM SCREEN" :
                        is_rom_file(entry) ? "SPECTRUM ROM" :
+                       is_disk_file(entry) ? "+3 FLOPPY DISK" :
                        is_audio_file(entry) ? "PCM AUDIO FILE" :
                        is_stc_file(entry) ? "STC AY MUSIC MODULE" : "FILE";
     if (!entry->is_directory) {
@@ -410,18 +477,35 @@ static void show_item_information(const mc_panel *panel) {
             entry->name[length - 3] == 'E' && entry->name[length - 2] == 'L' &&
             entry->name[length - 1] == 'F') kind = "APPLICATION";
     }
+    unsigned int value = entry->size;
+    int size_known = 1;
+    if (entry->is_directory) {
+        char path[64];
+        value = 0;
+        if (!make_child_path(path, panel->path, entry->name) ||
+            !directory_tree_size(path, 0, &value)) size_known = 0;
+    }
     char size_text[32], reversed[12];
-    unsigned int value = entry->size, digits = 0, length = 0;
-    const char prefix[] = "SIZE: ";
-    for (unsigned int i = 0; i < sizeof(prefix) - 1; ++i) size_text[length++] = prefix[i];
-    do {
-        reversed[digits++] = (char)('0' + value % 10);
-        value /= 10;
-    } while (value && digits < sizeof(reversed));
-    while (digits) size_text[length++] = reversed[--digits];
-    const char suffix[] = " BYTES";
-    for (unsigned int i = 0; i < sizeof(suffix) - 1; ++i) size_text[length++] = suffix[i];
-    size_text[length] = '\0';
+    unsigned int digits = 0, length = 0;
+    if (!size_known) {
+        const char unavailable[] = "SIZE: UNAVAILABLE";
+        for (unsigned int i = 0; i < sizeof(unavailable) - 1; ++i)
+            size_text[length++] = unavailable[i];
+        size_text[length] = '\0';
+    } else {
+        const char prefix[] = "SIZE: ";
+        for (unsigned int i = 0; i < sizeof(prefix) - 1; ++i)
+            size_text[length++] = prefix[i];
+        do {
+            reversed[digits++] = (char)('0' + value % 10);
+            value /= 10;
+        } while (value && digits < sizeof(reversed));
+        while (digits) size_text[length++] = reversed[--digits];
+        const char suffix[] = " BYTES";
+        for (unsigned int i = 0; i < sizeof(suffix) - 1; ++i)
+            size_text[length++] = suffix[i];
+        size_text[length] = '\0';
+    }
 
     draw_modal_border(8, 1);
     draw_modal_row(9, "ITEM INFORMATION", MC_WHITE, MC_BLUE);
@@ -474,12 +558,13 @@ static void show_file(const mc_panel *panel) {
         return;
     }
     if (is_tap_file(entry) || is_snapshot_file(entry) ||
-        is_screen_file(entry) || is_rom_file(entry) || is_audio_file(entry) ||
-        is_stc_file(entry)) {
+        is_screen_file(entry) || is_rom_file(entry) || is_disk_file(entry) ||
+        is_audio_file(entry) || is_stc_file(entry)) {
         const char *description = is_screen_file(entry) ?
             "BINARY ZX SPECTRUM 6912-BYTE SCREEN" :
             is_snapshot_file(entry) ? "BINARY ZX SPECTRUM SNA/Z80 SNAPSHOT" :
             is_rom_file(entry) ? "BINARY ZX SPECTRUM 48K/128K/+2/+3 ROM" :
+            is_disk_file(entry) ? "BINARY +3 FLOPPY DISK (DSK)" :
             is_audio_file(entry) ? "PCM AUDIO FILE (WAV/OGG)" :
             is_stc_file(entry) ? "AY MUSIC MODULE (STC)" :
             "BINARY ZX SPECTRUM CASSETTE IMAGE";
@@ -487,6 +572,7 @@ static void show_file(const mc_panel *panel) {
             "ENTER IN FILE LIST DISPLAYS THIS SCREEN IN ZX48" :
             is_snapshot_file(entry) ? "ENTER IN FILE LIST RUNS THIS SNAPSHOT IN ZX48" :
             is_rom_file(entry) ? "ENTER IN FILE LIST BOOTS THIS ROM IN ZX48" :
+            is_disk_file(entry) ? "ENTER IN FILE LIST BOOTS THIS +3 DISK IN ZX48" :
             is_audio_file(entry) ? (is_wav_file(entry) ?
                 "ENTER IN FILE LIST PLAYS THIS WAV IN PLAYWAV" :
                 "ENTER IN FILE LIST PLAYS THIS OGG IN PLAYWAV") :
@@ -635,6 +721,13 @@ static int is_rom_file(const zx_dir_entry *entry) {
            entry->name[length - 1] == 'M';
 }
 
+static int is_disk_file(const zx_dir_entry *entry) {
+    unsigned int length = text_length(entry->name);
+    return length >= 4 && entry->name[length - 4] == '.' &&
+           entry->name[length - 3] == 'D' && entry->name[length - 2] == 'S' &&
+           entry->name[length - 1] == 'K';
+}
+
 static int is_audio_file(const zx_dir_entry *entry) {
     unsigned int length = text_length(entry->name);
     if (length < 4 || entry->name[length - 4] != '.') return 0;
@@ -696,8 +789,9 @@ static void open_spectrum_file(const mc_panel *panel) {
         (!is_snapshot_file(&panel->entries[panel->selected]) &&
          !is_screen_file(&panel->entries[panel->selected]) &&
          !is_tap_file(&panel->entries[panel->selected]) &&
-         !is_rom_file(&panel->entries[panel->selected]))) {
-        set_status("SELECT A TAP, SNA, Z80, SCR OR ROM FILE");
+         !is_rom_file(&panel->entries[panel->selected]) &&
+         !is_disk_file(&panel->entries[panel->selected]))) {
+        set_status("SELECT A TAP, SNA, Z80, SCR, ROM OR DSK FILE");
         return;
     }
     if (is_screen_file(&panel->entries[panel->selected]) &&
@@ -879,22 +973,25 @@ static void delete_selection(mc_panel *panel) {
         return;
     }
     const zx_dir_entry *entry = &panel->entries[panel->selected];
+    int was_directory = entry->is_directory;
     char path[64];
     if (!make_child_path(path, panel->path, entry->name)) {
         set_status("PATH TOO LONG");
         return;
     }
-    if (!confirm_delete(entry->name)) {
+    if (!confirm_delete(entry->name, was_directory)) {
         set_status("DELETE CANCELLED");
         return;
     }
-    if (zx_delete_path(path) < 0) {
-        set_status("DELETE FAILED - DIR NOT EMPTY OR READ ONLY");
+    int deleted = was_directory ? delete_directory_tree(path, 0) :
+                                  zx_delete_path(path) >= 0;
+    if (!deleted) {
+        set_status("DELETE FAILED - READ ONLY OR BUSY");
         return;
     }
     clear_marks(panel);
     (void)reload_panel(panel);
-    set_status("ITEM DELETED");
+    set_status(was_directory ? "DIRECTORY DELETED" : "ITEM DELETED");
 }
 
 /* ------------------------------------------------------------------------- */
