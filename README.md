@@ -392,6 +392,7 @@ replace the interactive VM checks in [FULL_VERIFICATION_RU.md](docs/FULL_VERIFIC
 - `docs/` — compatibility, API, and application documentation
 - `tests/fixtures/` — small filesystem-manager fixtures
 - `scripts/` — image creation and QEMU launch scripts
+- `AUTHORS` — project author and maintainer
 
 The original `3DGOLF.BAS` listing is not distributed in this repository because
 its redistribution license is not specified. The interpreter compatibility
@@ -440,10 +441,17 @@ Contention +3 смоделирован через банки 4–7, шаблон
 Файловая система — FAT16; `/MNT/VDISK` доступен только для чтения и заново
 формируется из каталога хоста при каждом запуске QEMU.
 
+## Author / Автор
+
+**Isayeu Andrei** ([@isayeu](https://github.com/isayeu)) — author and
+maintainer of ZX Fusion / автор и основной разработчик ZX Fusion. See
+[AUTHORS](AUTHORS).
+
 ## License
 
 Original ZX Fusion code, documentation, and examples in this repository are
-licensed under the MIT License. See [LICENSE](LICENSE). The vendored Z80 CPU
+licensed under the MIT License. See [LICENSE](LICENSE) and [AUTHORS](AUTHORS).
+The vendored Z80 CPU
 core is also MIT licensed; its copyright notice and license are preserved in
 [`src/user/z80/LICENSE`](src/user/z80/LICENSE). The STC parser/player is a
 port of ReVerieTracker's MIT-licensed `stcformat` and `stcengine` packages;
