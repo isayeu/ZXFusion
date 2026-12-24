@@ -2893,10 +2893,35 @@ static int execute_pause(const char *argument) {
     frames = fixed_round(frames);
     if (frames < 0 || frames > 65535) return BASIC_ILLEGAL_ARGUMENT;
 
+    if (frames == 0) {
+        for (;;) {
+            if (zx_check_break()) return BASIC_BREAK;
+            if (zx_get_key() != 0) break;
+            __asm__ __volatile__("pause");
+        }
+        return BASIC_OK;
+    }
+
+    /* Spectrum PAUSE waits from the next frame interrupt.  Align to the next
+       50 Hz frame boundary before counting frames. */
+    unsigned long tick = zx_ticks();
+    for (;;) {
+        if (zx_check_break()) return BASIC_BREAK;
+        if (zx_get_key() != 0) return BASIC_OK;
+        if (zx_ticks() != tick) break;
+        __asm__ __volatile__("pause");
+    }
+    for (;;) {
+        if (zx_check_break()) return BASIC_BREAK;
+        if (zx_get_key() != 0) return BASIC_OK;
+        if ((zx_ticks() & 1u) == 0) break;
+        __asm__ __volatile__("pause");
+    }
+
     unsigned long start = zx_ticks() / 2;
     for (;;) {
         if (zx_check_break()) return BASIC_BREAK;
-        if (frames != 0 && zx_ticks() / 2 - start >= (unsigned long)frames) break;
+        if (zx_ticks() / 2 - start >= (unsigned long)frames) break;
         if (zx_get_key() != 0) break;
         __asm__ __volatile__("pause");
     }
@@ -2913,10 +2938,12 @@ static int execute_beep(const char *argument) {
     if (error != BASIC_OK) return error;
     pitch = fixed_round(pitch);
     if (duration < 0 || pitch < -60 || pitch > 69) return BASIC_ILLEGAL_ARGUMENT;
-    unsigned long long ticks = ((unsigned long long)duration * 100u +
-                                BASIC_FIXED_ONE / 2) / BASIC_FIXED_ONE;
-    if (ticks == 0) ticks = 1;
-    if (ticks > 60000) return BASIC_ILLEGAL_ARGUMENT;
+    if (duration > 600ll * BASIC_FIXED_ONE) return BASIC_ILLEGAL_ARGUMENT;
+    unsigned long long microseconds =
+        ((unsigned long long)duration * 1000000u + BASIC_FIXED_ONE / 2) /
+        BASIC_FIXED_ONE;
+    if (microseconds == 0) microseconds = 1;
+    if (microseconds > 600000000u) return BASIC_ILLEGAL_ARGUMENT;
     unsigned int frequency = 131;
     while (pitch > 0) {
         frequency = (frequency * 69433u + 32768u) / 65536u;
@@ -2926,7 +2953,7 @@ static int execute_beep(const char *argument) {
         frequency = (frequency * 65536u + 34716u) / 69433u;
         ++pitch;
     }
-    return zx_beep(frequency, (unsigned int)ticks) < 0
+    return zx_beep_us(frequency, (unsigned int)microseconds) < 0
         ? BASIC_ILLEGAL_ARGUMENT : BASIC_OK;
 }
 

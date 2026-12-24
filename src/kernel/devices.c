@@ -42,16 +42,44 @@ int pc_speaker_tone(unsigned int frequency_hz) {
     return 1;
 }
 
-int pc_speaker_beep(unsigned int frequency_hz, unsigned int duration_ticks) {
-    if (frequency_hz == 0 || duration_ticks == 0 ||
+static zx_u64 timer_clocks(void) {
+    for (;;) {
+        zx_u64 first = timer_ticks();
+        outb(0x43, 0x00); /* Latch PIT channel 0 without changing its mode. */
+        unsigned int count = inb(0x40);
+        count |= (unsigned int)inb(0x40) << 8;
+        zx_u64 second = timer_ticks();
+        if (first == second)
+            return first * 11932u + (11932u - count);
+    }
+}
+
+int pc_speaker_beep_us(unsigned int frequency_hz, unsigned int duration_us) {
+    if (frequency_hz == 0 || duration_us == 0 ||
         !pc_speaker_tone(frequency_hz)) return 0;
 
-    unsigned long long started = timer_ticks();
-    while (timer_ticks() - started < duration_ticks)
+    const unsigned long long pit_hz = 1193182ull;
+    unsigned long long duration_clocks =
+        ((unsigned long long)duration_us * pit_hz + 500000ull) / 1000000ull;
+    if (duration_clocks == 0) duration_clocks = 1;
+    unsigned long long target = timer_clocks() + duration_clocks;
+    /* HLT until the last two 100 Hz ticks, then spin for sub-tick precision. */
+    unsigned long long margin = 2ull * (pit_hz / 100ull);
+    while (target > timer_clocks() + margin)
         __asm__ __volatile__("sti; hlt; cli" : : : "memory");
+    /* Keep ticks flowing during the final sub-tick spin. */
+    __asm__ __volatile__("sti" : : : "memory");
+    while (timer_clocks() < target)
+        __asm__ __volatile__("pause");
+    __asm__ __volatile__("cli" : : : "memory");
 
     pc_speaker_tone(0);
     return 1;
+}
+
+int pc_speaker_beep(unsigned int frequency_hz, unsigned int duration_ticks) {
+    if (duration_ticks > 60000u) return 0;
+    return pc_speaker_beep_us(frequency_hz, duration_ticks * 10000u);
 }
 
 static void io_wait(void) {
@@ -73,7 +101,7 @@ static void pic_remap(void) {
 
 static void pit_start_100hz(void) {
     const unsigned short divisor = 11932;
-    outb(0x43, 0x36);
+    outb(0x43, 0x34); /* Channel 0, mode 2 rate generator. */
     outb(0x40, (unsigned char)(divisor & 0xff));
     outb(0x40, (unsigned char)(divisor >> 8));
 }

@@ -39,6 +39,13 @@ int zx_gfx_set_udg(unsigned int index, const unsigned char rows[8]) {
 int zx_beep(unsigned int frequency_hz, unsigned int ticks) {
     (void)frequency_hz; (void)ticks; return 0;
 }
+static unsigned int test_beep_frequency;
+static unsigned int test_beep_microseconds;
+int zx_beep_us(unsigned int frequency_hz, unsigned int microseconds) {
+    test_beep_frequency = frequency_hz;
+    test_beep_microseconds = microseconds;
+    return 0;
+}
 int zx_write(const char *text, zx_size_t length) {
     for (zx_size_t i = 0; i < length && test_output_length + 1 < sizeof(test_output); ++i)
         test_output[test_output_length++] = text[i];
@@ -249,6 +256,19 @@ int main(void) {
     if (execute_statement("ON 0 GO TO 100,200", &branch,
                           &branch_target) != BASIC_OK || branch != 0) {
         fputs("Out-of-range ON selector should not branch\n", stderr);
+        return 1;
+    }
+    test_beep_frequency = 0;
+    test_beep_microseconds = 0;
+    if (execute_beep("0.125,0") != BASIC_OK ||
+        test_beep_frequency != 131 || test_beep_microseconds != 125000) {
+        fputs("BEEP did not pass a rounded microsecond duration\n", stderr);
+        return 1;
+    }
+    test_beep_microseconds = 0;
+    if (execute_beep("601,0") != BASIC_ILLEGAL_ARGUMENT ||
+        test_beep_microseconds != 0) {
+        fputs("BEEP accepted a duration beyond its limit\n", stderr);
         return 1;
     }
 

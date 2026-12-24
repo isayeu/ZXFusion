@@ -10,6 +10,7 @@ zx_u64 timer_ticks(void);
 zx_u64 scheduler_tick(zx_u64 frame_pointer);
 int keyboard_pop_scancode(unsigned char *scancode);
 int pc_speaker_beep(unsigned int frequency_hz, unsigned int duration_ticks);
+int pc_speaker_beep_us(unsigned int frequency_hz, unsigned int duration_us);
 int pc_speaker_tone(unsigned int frequency_hz);
 
 #endif

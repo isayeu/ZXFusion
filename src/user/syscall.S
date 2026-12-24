@@ -598,6 +598,13 @@ zx_beep:
     int $0x80
     ret
 
+.global zx_beep_us
+.type zx_beep_us, @function
+zx_beep_us:
+    movq $ZX_SYS_BEEP_US, %rax
+    int $0x80
+    ret
+
 .global zx_tone
 .type zx_tone, @function
 zx_tone:

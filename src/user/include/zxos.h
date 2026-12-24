@@ -208,6 +208,8 @@ int zx_gfx_set_udg(unsigned int index, const unsigned char rows[8]);
 /* Set BRIGHT and INVERSE for subsequent graphics text. */
 int zx_gfx_style(int bright, int inverse);
 int zx_beep(unsigned int frequency_hz, unsigned int ticks);
+/* Blocking PC-speaker beep with a rounded-up microsecond duration. */
+int zx_beep_us(unsigned int frequency_hz, unsigned int microseconds);
 /* Set a continuous PC-speaker tone without blocking; 0 silences this process's tone. */
 int zx_tone(unsigned int frequency_hz);
 /* Queue signed mono PCM samples for the system audio backend; the kernel

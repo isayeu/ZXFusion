@@ -2172,12 +2172,15 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         keyboard_break_pending = 0;
         return (zx_u64)pressed;
     }
-    if (number == ZX_SYS_BEEP) {
+    if (number == ZX_SYS_BEEP || number == ZX_SYS_BEEP_US) {
+        zx_u64 maximum = number == ZX_SYS_BEEP ? 60000u : 600000000u;
         if (speaker_tone_owner || argument1 > 20000 ||
-            argument2 == 0 || argument2 > 60000)
+            argument2 == 0 || argument2 > maximum)
             return (zx_u64)-1;
-        return pc_speaker_beep((unsigned int)argument1,
-                               (unsigned int)argument2) ? 0 : (zx_u64)-1;
+        int success = number == ZX_SYS_BEEP ?
+            pc_speaker_beep((unsigned int)argument1, (unsigned int)argument2) :
+            pc_speaker_beep_us((unsigned int)argument1, (unsigned int)argument2);
+        return success ? 0 : (zx_u64)-1;
     }
     if (number == ZX_SYS_TONE) {
         if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
