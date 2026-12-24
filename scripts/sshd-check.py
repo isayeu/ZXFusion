@@ -482,13 +482,13 @@ def check_openssh(host: str, port: int, timeout: float, password: str,
             f"{private_file_probe.stderr!r}"
         )
     print("SSHD system tree accessible; SSH credentials remain protected")
-    if aes192_result.returncode != 0 or "Commands: help" not in aes192_result.stdout:
+    if aes192_result.returncode != 0 or "ZX Fusion system shell (zx administrator)" not in aes192_result.stdout:
         raise RuntimeError(
             "OpenSSH AES-192-CTR/HMAC-SHA-512 session failed: "
             f"{aes192_result.returncode}, {aes192_result.stderr.strip()}"
         )
     print("SSHD OpenSSH AES-192-CTR/HMAC-SHA-512 session OK")
-    if etm256_result.returncode != 0 or "Commands: help" not in etm256_result.stdout:
+    if etm256_result.returncode != 0 or "ZX Fusion system shell (zx administrator)" not in etm256_result.stdout:
         raise RuntimeError(
             "OpenSSH AES-128-CTR/HMAC-SHA-256-ETM session failed: "
             f"{etm256_result.returncode}, {etm256_result.stderr.strip()}"
@@ -543,7 +543,7 @@ def check_openssh(host: str, port: int, timeout: float, password: str,
             capture_output=True, text=True, timeout=timeout + 10,
             env=keyboard_environment, check=False,
         )
-    if keyboard_result.returncode != 0 or "Commands: help" not in keyboard_result.stdout:
+    if keyboard_result.returncode != 0 or "ZX Fusion system shell (zx administrator)" not in keyboard_result.stdout:
         raise RuntimeError(
             "OpenSSH keyboard-interactive authentication failed: "
             f"{keyboard_result.returncode}, {keyboard_result.stdout!r}, "
@@ -787,7 +787,7 @@ def check_openssh(host: str, port: int, timeout: float, password: str,
             )
         upload_source = pathlib.Path(temporary) / "upload.txt"
         upload_result = pathlib.Path(temporary) / "upload-result.txt"
-        upload_source.write_bytes(b"ZX Fusion SFTP upload round trip\r\n" + bytes(range(256)) * 3)
+        upload_source.write_bytes(b"ZX Fusion SFTP upload round trip\r\n" + bytes(range(256)) * 200)
         sftp_write = subprocess.run(
             [
                 setsid, "-w", sftp, "-F", "/dev/null", "-P", str(port),
@@ -801,6 +801,7 @@ def check_openssh(host: str, port: int, timeout: float, password: str,
                    "rm /HOME/SFTPTEST.DIR/SFTPTEST.TXT\n"
                    "rmdir /HOME/SFTPTEST.DIR\n"
                    f"put {upload_source} /HOME/SFTPTEST.TXT\n"
+                   "ls -l /HOME/SFTPTEST.TXT\n"
                    "mkdir /HOME/SFTPTEST.DIR\n"
                    "rename /HOME/SFTPTEST.TXT /HOME/SFTPTEST.DIR/SFTPTEST.TXT\n"
                    f"get /HOME/SFTPTEST.DIR/SFTPTEST.TXT {upload_result}\n"
@@ -857,8 +858,8 @@ def check_openssh(host: str, port: int, timeout: float, password: str,
                 f"get={scp_download_result.returncode}:{scp_download_result.stderr!r} "
                 f"cleanup={cleanup.returncode}:{cleanup.stderr!r}"
             )
-    print("SSHD OpenSSH SFTP v3 directory listing and 32 KiB download OK")
-    print("SSHD OpenSSH SFTP create/upload/readback/rename/remove/mkdir/rmdir OK")
+    print("SSHD OpenSSH SFTP v3 directory listing/download OK")
+    print("SSHD OpenSSH SFTP >32 KiB create/upload/readback/rename/remove/mkdir/rmdir OK")
     print("SSHD OpenSSH scp upload/download byte-for-byte round trip OK")
     if identity:
         key_command = [

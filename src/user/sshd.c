@@ -30,7 +30,7 @@ enum { SSH_MAC_NONE, SSH_MAC_SHA256, SSH_MAC_SHA512,
 #define SSH_REKEY_INTERVAL_TICKS (60UL * 60UL * 100UL)
 #define SSH_AUTHORIZED_KEY_LIMIT 16u
 #define SSH_REMOTE_FORWARD_LIMIT 8u
-#define SFTP_PACKET_MAX 32768u
+#define SFTP_PACKET_MAX 65536u
 #define SFTP_RESPONSE_MAX 4096u
 #define SFTP_READ_MAX 3000u
 
@@ -87,7 +87,9 @@ static unsigned char sftp_rx[CHANNEL_LIMIT][SFTP_PACKET_MAX];
 static unsigned int sftp_rx_length[CHANNEL_LIMIT];
 static unsigned char sftp_file_open[CHANNEL_LIMIT], sftp_dir_open[CHANNEL_LIMIT];
 static unsigned char sftp_file_readable[CHANNEL_LIMIT], sftp_file_writable[CHANNEL_LIMIT];
-static unsigned char sftp_file_append[CHANNEL_LIMIT], sftp_file_dirty[CHANNEL_LIMIT];
+static unsigned char sftp_file_append[CHANNEL_LIMIT];
+static int sftp_file_fd[CHANNEL_LIMIT];
+static unsigned int sftp_file_flags[CHANNEL_LIMIT];
 static unsigned char sftp_file_metadata_flags[CHANNEL_LIMIT];
 static char sftp_file_path[CHANNEL_LIMIT][64];
 static unsigned int sftp_file_size[CHANNEL_LIMIT], sftp_file_mode[CHANNEL_LIMIT];
@@ -95,7 +97,6 @@ static unsigned int sftp_file_atime[CHANNEL_LIMIT], sftp_file_mtime[CHANNEL_LIMI
 static unsigned int sftp_dir_count[CHANNEL_LIMIT];
 static unsigned int sftp_dir_offset[CHANNEL_LIMIT];
 static zx_dir_entry sftp_directory[CHANNEL_LIMIT][ZX_SYS_DIR_MAX];
-static unsigned char sftp_file_buffer[CHANNEL_LIMIT][ZX_SYS_FILE_MAX];
 static unsigned char sftp_scratch[ZX_SYS_FILE_MAX];
 /* A channel is either an SFTP subsystem or direct-tcpip stream. The receive
    buffer is shared between those mutually exclusive modes on that channel. */
@@ -302,7 +303,9 @@ static int allocate_channel(unsigned int slot, unsigned int peer_id)
         pty_escape_state[i] = 0;
         sftp_file_open[i] = sftp_dir_open[i] = 0;
         sftp_file_readable[i] = sftp_file_writable[i] = 0;
-        sftp_file_append[i] = sftp_file_dirty[i] = 0;
+        sftp_file_append[i] = 0;
+        sftp_file_fd[i] = 0;
+        sftp_file_flags[i] = 0;
         sftp_file_metadata_flags[i] = 0;
         sftp_dir_count[i] = sftp_dir_offset[i] = 0;
         /* Start remote sessions in the conventional home directory while
@@ -355,7 +358,15 @@ static void release_channel(unsigned int index)
     session_env_count[index] = 0;
     sftp_active[index] = 0;
     sftp_rx_length[index] = 0;
+    if (sftp_file_fd[index]) {
+        (void)zx_file_close(sftp_file_fd[index]);
+        sftp_file_fd[index] = 0;
+    }
     sftp_file_open[index] = sftp_dir_open[index] = 0;
+    sftp_file_readable[index] = sftp_file_writable[index] = 0;
+    sftp_file_append[index] = 0;
+    sftp_file_flags[index] = 0;
+    sftp_file_metadata_flags[index] = 0;
     secure_wipe(channel_pending[index], sizeof(channel_pending[index]));
     secure_wipe(command_line[index], sizeof(command_line[index]));
     secure_wipe(session_cwd[index], sizeof(session_cwd[index]));
@@ -364,7 +375,6 @@ static void release_channel(unsigned int index)
     secure_wipe(session_env_value[index], sizeof(session_env_value[index]));
     secure_wipe(sftp_rx[index], sizeof(sftp_rx[index]));
     secure_wipe(sftp_file_path[index], sizeof(sftp_file_path[index]));
-    secure_wipe(sftp_file_buffer[index], sizeof(sftp_file_buffer[index]));
     secure_wipe(sftp_directory[index], sizeof(sftp_directory[index]));
     secure_wipe(direct_tcp_receive[index], sizeof(direct_tcp_receive[index]));
     secure_wipe(sftp_scratch, sizeof(sftp_scratch));
@@ -1113,12 +1123,15 @@ static int sftp_get_attributes(const char *path,
                                unsigned int *size,
                                int *is_directory)
 {
-    int file_size = zx_read_file(path, (char *)sftp_scratch,
-                                 ZX_SYS_FILE_MAX);
-    if (file_size >= 0) {
-        *size = (unsigned int)file_size;
-        *is_directory = 0;
-        return 1;
+    int fd = zx_file_open(path, ZX_O_READ);
+    if (fd >= 0) {
+        long long file_size = zx_file_seek(fd, 0, ZX_SEEK_END);
+        (void)zx_file_close(fd);
+        if (file_size >= 0 && (unsigned long long)file_size <= 0xffffffffULL) {
+            *size = (unsigned int)file_size;
+            *is_directory = 0;
+            return 1;
+        }
     }
     zx_dir_entry entry;
     if (zx_list_directory(path, &entry, 1) >= 0) {
@@ -1127,6 +1140,29 @@ static int sftp_get_attributes(const char *path,
         return 1;
     }
     return 0;
+}
+
+static int sftp_write_all(int fd, const unsigned char *data,
+                          unsigned int length)
+{
+    unsigned int done = 0;
+    while (done < length) {
+        int written = zx_file_write(fd, data + done, length - done);
+        if (written <= 0) return 0;
+        done += (unsigned int)written;
+    }
+    return 1;
+}
+
+static int sftp_write_zeros(int fd, unsigned int length)
+{
+    static const unsigned char zeros[512] = {0};
+    while (length) {
+        unsigned int chunk = length < sizeof(zeros) ? length : (unsigned int)sizeof(zeros);
+        if (!sftp_write_all(fd, zeros, chunk)) return 0;
+        length -= chunk;
+    }
+    return 1;
 }
 
 static void sftp_handle_request(unsigned int slot, const unsigned char *packet,
@@ -1152,7 +1188,7 @@ static void sftp_handle_request(unsigned int slot, const unsigned char *packet,
     offset = 5;
     const unsigned char *value;
     unsigned int value_length;
-    char path[64];
+    char path[64] = {0};
 
     if (type == 16 || type == 17 || type == 7 || type == 11) {
         if (!take_string(packet, length, &offset, &value, &value_length) ||
@@ -1232,39 +1268,53 @@ static void sftp_handle_request(unsigned int slot, const unsigned char *packet,
                              output_length, random);
             return;
         }
-        for (unsigned int i = 0; i < ZX_SYS_FILE_MAX; ++i)
-            sftp_file_buffer[channel_index(slot)][i] = 0;
-        int file_size = zx_read_file(path, (char *)sftp_file_buffer[channel_index(slot)],
-                                     ZX_SYS_FILE_MAX);
-        if (file_size < 0 && (!can_create || exclusive)) {
-            sftp_send_status(slot, id, 2, "No such file", output,
-                             output_length, random);
-            return;
-        }
-        if (file_size >= 0 && can_create && exclusive) {
+        int probe = zx_file_open(path, ZX_O_READ);
+        int exists = probe >= 0;
+        if (probe >= 0) (void)zx_file_close(probe);
+        if (exists && exclusive) {
             sftp_send_status(slot, id, 4, "File already exists", output,
                              output_length, random);
             return;
         }
-        if (file_size < 0) file_size = 0;
-        if ((flags & 16u) && want_write) {
-            file_size = 0;
-            for (unsigned int i = 0; i < ZX_SYS_FILE_MAX; ++i)
-                sftp_file_buffer[channel_index(slot)][i] = 0;
-            sftp_file_dirty[channel_index(slot)] = 1;
-        } else {
-            sftp_file_dirty[channel_index(slot)] = file_size == 0 && can_create;
+        if (!exists && !can_create) {
+            sftp_send_status(slot, id, 2, "No such file", output,
+                             output_length, random);
+            return;
         }
-        sftp_file_metadata_flags[channel_index(slot)] = 0;
-        sftp_file_mode[channel_index(slot)] = sftp_file_atime[channel_index(slot)] = sftp_file_mtime[channel_index(slot)] = 0;
-        sftp_file_open[channel_index(slot)] = 1;
-        sftp_file_readable[channel_index(slot)] = (unsigned char)want_read;
-        sftp_file_writable[channel_index(slot)] = (unsigned char)want_write;
-        sftp_file_append[channel_index(slot)] = (unsigned char)((flags & 4u) != 0);
-        sftp_file_size[channel_index(slot)] = (unsigned int)file_size;
+        unsigned int open_flags = 0;
+        if (want_read) open_flags |= ZX_O_READ;
+        if (want_write) open_flags |= ZX_O_WRITE;
+        if (can_create) open_flags |= ZX_O_CREATE;
+        if (flags & 16u) open_flags |= ZX_O_TRUNC;
+        if (flags & 4u) open_flags |= ZX_O_APPEND;
+        int fd = zx_file_open(path, open_flags);
+        if (fd < 0) {
+            sftp_send_status(slot, id, exists ? 3 : 2,
+                             exists ? "Permission denied" : "No such file",
+                             output, output_length, random);
+            return;
+        }
+        long long opened_size = zx_file_seek(fd, 0, ZX_SEEK_END);
+        if (opened_size < 0 || (unsigned long long)opened_size > 0xffffffffULL) {
+            (void)zx_file_close(fd);
+            sftp_send_status(slot, id, 4, "Could not determine file size",
+                             output, output_length, random);
+            return;
+        }
+        unsigned int channel = channel_index(slot);
+        sftp_file_fd[channel] = fd;
+        sftp_file_flags[channel] = open_flags &
+            (unsigned int)(ZX_O_READ | ZX_O_WRITE | ZX_O_APPEND);
+        sftp_file_metadata_flags[channel] = 0;
+        sftp_file_mode[channel] = sftp_file_atime[channel] = sftp_file_mtime[channel] = 0;
+        sftp_file_open[channel] = 1;
+        sftp_file_readable[channel] = (unsigned char)want_read;
+        sftp_file_writable[channel] = (unsigned char)want_write;
+        sftp_file_append[channel] = (unsigned char)((flags & 4u) != 0);
+        sftp_file_size[channel] = (unsigned int)opened_size;
         unsigned int path_length = bounded_length(path, sizeof(path));
         for (unsigned int i = 0; i <= path_length; ++i)
-            sftp_file_path[channel_index(slot)][i] = path[i];
+            sftp_file_path[channel][i] = path[i];
         unsigned char handle[4] = {0, 0, 0, 1};
         response[0] = 102; put_u32(response + 1, id); response_length = 5;
         if (sftp_put_string(response, &response_length, sizeof(response),
@@ -1328,21 +1378,40 @@ static void sftp_handle_request(unsigned int slot, const unsigned char *packet,
                              output_length, random);
             return;
         }
-        if (sftp_file_append[channel_index(slot)]) file_offset = sftp_file_size[channel_index(slot)];
-        if (file_offset > ZX_SYS_FILE_MAX ||
-            value_length > ZX_SYS_FILE_MAX - (unsigned int)file_offset) {
-            sftp_send_status(slot, id, 4, "File exceeds 32 KiB limit", output,
+        unsigned int channel = channel_index(slot);
+        if (sftp_file_append[channel]) file_offset = sftp_file_size[channel];
+        if (file_offset > 0xffffffffULL ||
+            value_length > 0xffffffffULL - file_offset) {
+            sftp_send_status(slot, id, 4, "File too large", output,
                              output_length, random);
             return;
         }
-        if (file_offset > sftp_file_size[channel_index(slot)])
-            for (unsigned int i = sftp_file_size[channel_index(slot)]; i < file_offset; ++i)
-                sftp_file_buffer[channel_index(slot)][i] = 0;
-        for (unsigned int i = 0; i < value_length; ++i)
-            sftp_file_buffer[channel_index(slot)][(unsigned int)file_offset + i] = value[i];
-        unsigned int new_size = (unsigned int)file_offset + value_length;
-        if (new_size > sftp_file_size[channel_index(slot)]) sftp_file_size[channel_index(slot)] = new_size;
-        sftp_file_dirty[channel_index(slot)] = 1;
+        unsigned int write_offset = (unsigned int)file_offset;
+        int fd = sftp_file_fd[channel];
+        if (!fd) {
+            sftp_send_status(slot, id, 3, "Invalid file handle", output,
+                             output_length, random);
+            return;
+        }
+        if (write_offset > sftp_file_size[channel]) {
+            unsigned int fill = write_offset - sftp_file_size[channel];
+            if (zx_file_seek(fd, (long long)sftp_file_size[channel],
+                             ZX_SEEK_SET) < 0 ||
+                !sftp_write_zeros(fd, fill)) {
+                sftp_send_status(slot, id, 4, "Could not extend file", output,
+                                 output_length, random);
+                return;
+            }
+            sftp_file_size[channel] = write_offset;
+        }
+        if (zx_file_seek(fd, (long long)write_offset, ZX_SEEK_SET) < 0 ||
+            !sftp_write_all(fd, value, value_length)) {
+            sftp_send_status(slot, id, 4, "Could not write file", output,
+                             output_length, random);
+            return;
+        }
+        unsigned int new_size = write_offset + value_length;
+        if (new_size > sftp_file_size[channel]) sftp_file_size[channel] = new_size;
         sftp_send_status(slot, id, 0, "", output, output_length, random);
         return;
     }
@@ -1369,19 +1438,50 @@ static void sftp_handle_request(unsigned int slot, const unsigned char *packet,
                 ((unsigned long long)read_u32(packet + offset) << 32) |
                 read_u32(packet + offset + 4);
             offset += 8;
-            if (new_size > ZX_SYS_FILE_MAX) {
-                sftp_send_status(slot, id, 4, "File exceeds 32 KiB limit",
-                                 output, output_length, random);
-                return;
+            unsigned int channel = channel_index(slot);
+            if (new_size != sftp_file_size[channel]) {
+                if (new_size > ZX_SYS_FILE_MAX ||
+                    sftp_file_size[channel] > ZX_SYS_FILE_MAX) {
+                    sftp_send_status(slot, id, 4, "File exceeds 32 KiB limit",
+                                     output, output_length, random);
+                    return;
+                }
+                int current = zx_read_file(path, (char *)sftp_scratch,
+                                           ZX_SYS_FILE_MAX);
+                if (current < 0 || (unsigned int)current != sftp_file_size[channel]) {
+                    sftp_send_status(slot, id, 4, "Could not resize file",
+                                     output, output_length, random);
+                    return;
+                }
+                for (unsigned int i = (unsigned int)current;
+                     i < (unsigned int)new_size; ++i)
+                    sftp_scratch[i] = 0;
+                int fd = sftp_file_fd[channel];
+                if (fd && zx_file_close(fd) != 0) {
+                    sftp_file_fd[channel] = 0;
+                    sftp_file_open[channel] = 0;
+                    sftp_send_status(slot, id, 4, "Could not resize file",
+                                     output, output_length, random);
+                    return;
+                }
+                sftp_file_fd[channel] = 0;
+                if (zx_replace_file(path, (const char *)sftp_scratch,
+                                    (unsigned int)new_size) != 0) {
+                    sftp_file_open[channel] = 0;
+                    sftp_send_status(slot, id, 4, "Could not resize file",
+                                     output, output_length, random);
+                    return;
+                }
+                int reopened = zx_file_open(path, sftp_file_flags[channel]);
+                if (reopened < 0) {
+                    sftp_file_open[channel] = 0;
+                    sftp_send_status(slot, id, 4, "Could not reopen resized file",
+                                     output, output_length, random);
+                    return;
+                }
+                sftp_file_fd[channel] = reopened;
+                sftp_file_size[channel] = (unsigned int)new_size;
             }
-            for (unsigned int i = (unsigned int)new_size;
-                 i < sftp_file_size[channel_index(slot)]; ++i)
-                sftp_file_buffer[channel_index(slot)][i] = 0;
-            for (unsigned int i = sftp_file_size[channel_index(slot)];
-                 i < (unsigned int)new_size; ++i)
-                sftp_file_buffer[channel_index(slot)][i] = 0;
-            if (new_size != sftp_file_size[channel_index(slot)]) sftp_file_dirty[channel_index(slot)] = 1;
-            sftp_file_size[channel_index(slot)] = (unsigned int)new_size;
         }
         if (flags & 2u) {
             if (length - offset < 8) goto malformed_fsetstat;
@@ -1446,14 +1546,36 @@ malformed_fsetstat:
                              output_length, random);
             return;
         }
-        unsigned int available = sftp_file_size[channel_index(slot)] - (unsigned int)file_offset;
+        unsigned int channel = channel_index(slot);
+        unsigned int available = sftp_file_size[channel] - (unsigned int)file_offset;
         unsigned int data_length = requested;
         if (data_length > available) data_length = available;
         if (data_length > SFTP_READ_MAX) data_length = SFTP_READ_MAX;
+        if (!data_length) {
+            sftp_send_status(slot, id, 1, "End of file", output,
+                             output_length, random);
+            return;
+        }
+        int fd = sftp_file_fd[channel];
+        if (!fd || zx_file_seek(fd, (long long)file_offset, ZX_SEEK_SET) < 0) {
+            sftp_send_status(slot, id, 4, "Could not read file", output,
+                             output_length, random);
+            return;
+        }
+        unsigned int got = 0;
+        while (got < data_length) {
+            int count = zx_file_read(fd, sftp_scratch + got, data_length - got);
+            if (count <= 0) break;
+            got += (unsigned int)count;
+        }
+        if (!got) {
+            sftp_send_status(slot, id, 1, "End of file", output,
+                             output_length, random);
+            return;
+        }
         response[0] = 103; put_u32(response + 1, id); response_length = 5;
         if (!sftp_put_string(response, &response_length, sizeof(response),
-                             sftp_file_buffer[channel_index(slot)] + (unsigned int)file_offset,
-                             data_length)) return;
+                             sftp_scratch, got)) return;
         (void)sftp_send_packet(slot, response, response_length,
                                output, output_length, random);
         return;
@@ -1467,26 +1589,26 @@ malformed_fsetstat:
             return;
         }
         if (value[3] == 1 && sftp_file_open[channel_index(slot)]) {
-            if (sftp_file_dirty[channel_index(slot)] &&
-                zx_replace_file(sftp_file_path[channel_index(slot)],
-                    (const char *)sftp_file_buffer[channel_index(slot)], sftp_file_size[channel_index(slot)]) != 0) {
-                sftp_send_status(slot, id, 4, "Could not commit file", output,
+            unsigned int channel = channel_index(slot);
+            int failed = 0;
+            if (sftp_file_fd[channel] &&
+                zx_file_close(sftp_file_fd[channel]) != 0) failed = 1;
+            sftp_file_fd[channel] = 0;
+            unsigned int times[2] = {sftp_file_atime[channel], sftp_file_mtime[channel]};
+            if (sftp_file_metadata_flags[channel] &&
+                zx_set_file_metadata(sftp_file_path[channel],
+                    sftp_file_metadata_flags[channel], sftp_file_mode[channel],
+                    times) != 0) failed = 1;
+            sftp_file_open[channel] = 0;
+            sftp_file_readable[channel] = sftp_file_writable[channel] = 0;
+            sftp_file_append[channel] = 0;
+            sftp_file_flags[channel] = 0;
+            sftp_file_metadata_flags[channel] = 0;
+            if (failed) {
+                sftp_send_status(slot, id, 4, "Could not finish file", output,
                                  output_length, random);
                 return;
             }
-            unsigned int times[2] = {sftp_file_atime[channel_index(slot)], sftp_file_mtime[channel_index(slot)]};
-            if (sftp_file_metadata_flags[channel_index(slot)] &&
-                zx_set_file_metadata(sftp_file_path[channel_index(slot)],
-                    sftp_file_metadata_flags[channel_index(slot)], sftp_file_mode[channel_index(slot)],
-                    times) != 0) {
-                sftp_send_status(slot, id, 4, "Could not set file metadata",
-                                 output, output_length, random);
-                return;
-            }
-            sftp_file_open[channel_index(slot)] = 0;
-            sftp_file_readable[channel_index(slot)] = sftp_file_writable[channel_index(slot)] = 0;
-            sftp_file_append[channel_index(slot)] = sftp_file_dirty[channel_index(slot)] = 0;
-            sftp_file_metadata_flags[channel_index(slot)] = 0;
         } else if (value[3] == 2 && sftp_dir_open[channel_index(slot)]) sftp_dir_open[channel_index(slot)] = 0;
         else {
             sftp_send_status(slot, id, 4, "Unknown handle", output,
@@ -2758,7 +2880,9 @@ static void handle_encrypted_payload(unsigned int slot,
                 sftp_rx_length[channel_index(slot)] = 0;
                 sftp_file_open[channel_index(slot)] = sftp_dir_open[channel_index(slot)] = 0;
                 sftp_file_readable[channel_index(slot)] = sftp_file_writable[channel_index(slot)] = 0;
-                sftp_file_append[channel_index(slot)] = sftp_file_dirty[channel_index(slot)] = 0;
+                sftp_file_append[channel_index(slot)] = 0;
+                sftp_file_fd[channel_index(slot)] = 0;
+                sftp_file_flags[channel_index(slot)] = 0;
                 sftp_file_metadata_flags[channel_index(slot)] = 0;
                 sftp_dir_count[channel_index(slot)] = sftp_dir_offset[channel_index(slot)] = 0;
                 write_text("SSH SFTP SUBSYSTEM REQUESTED");

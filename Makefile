@@ -650,7 +650,10 @@ $(BUILD_DIR)/file-io-user.o: src/user/file_io.c src/user/include/zxos.h src/abi/
 .PHONY: test-vfs-storage
 test-vfs-storage:
 	@mkdir -p $(BUILD_DIR)
-	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror tests/vfs-storage.c src/kernel/vfs.c src/kernel/fat16.c -o $(BUILD_DIR)/test-vfs-storage
+	python3 scripts/gen-unicode-fold.py $(BUILD_DIR)/unicode-fold.c
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/kernel -Isrc/abi \
+		tests/vfs-storage.c src/kernel/vfs.c src/kernel/fat16.c $(BUILD_DIR)/unicode-fold.c \
+		-o $(BUILD_DIR)/test-vfs-storage
 	bash scripts/test-vfs-storage.sh $(BUILD_DIR)/test-vfs-storage
 
 .PHONY: file-io-app

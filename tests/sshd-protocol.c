@@ -146,6 +146,31 @@ int zx_replace_file(const char *path, const char *buffer, zx_size_t length) {
     return -1;
 }
 
+int zx_file_open(const char *path, unsigned int flags) {
+    (void)path; (void)flags;
+    return -1;
+}
+
+int zx_file_read(int fd, void *buffer, unsigned int length) {
+    (void)fd; (void)buffer; (void)length;
+    return -1;
+}
+
+int zx_file_write(int fd, const void *buffer, unsigned int length) {
+    (void)fd; (void)buffer; (void)length;
+    return -1;
+}
+
+long long zx_file_seek(int fd, long long offset, unsigned int whence) {
+    (void)fd; (void)offset; (void)whence;
+    return -1;
+}
+
+int zx_file_close(int fd) {
+    (void)fd;
+    return -1;
+}
+
 int zx_set_file_metadata(const char *path, unsigned int flags,
                          unsigned int mode, const unsigned int times[2]) {
     (void)path; (void)flags; (void)mode;
