@@ -50,12 +50,14 @@ USER_SHA512_OBJ := $(BUILD_DIR)/sha512-user.o
 USER_ED25519_OBJ := $(BUILD_DIR)/ed25519-user.o
 USER_CHACHAPOLY_OBJ := $(BUILD_DIR)/ssh-chachapoly-user.o
 
-.PHONY: all image run crypto test-crypto test-sshd test-basic-numeric test-basic-snake test-basic-space test-zx48-interrupts test-zx48-timing test-z80-reference test-z80-memory-wait test-z80-block-repeat-wait test-z80-io-wait test-fat16-app-read test-fat16-lfn-fold test-ay-mixer test-ay-stream test-beeper-mixer test-zx48-audio test-stc-player fpu-context-app clean
+.PHONY: all image run crypto test-crypto test-sshd test-basic-numeric test-basic-snake test-basic-space test-zx48-interrupts test-zx48-timing test-zx48-plus3 test-zx48-floating-bus test-z80-reference test-z80-memory-wait test-z80-block-repeat-wait test-z80-io-wait test-fat16-app-read test-fat16-lfn-fold test-ay-mixer test-ay-stream test-beeper-mixer test-zx48-audio test-stc-player fpu-context-app clean
 
 all: image
 
 image: crypto $(EFI_APP) $(KERNEL_BIN) $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_SSHD) $(APP_ZX48) $(APP_PLAYWAV)
 	python3 scripts/make-z80-demo.py
+	python3 scripts/make-zx48-plus3-demo.py
+	python3 scripts/make-zx48-16k-demo.py
 	./scripts/build-image.sh
 
 # Build the freestanding SSH crypto and transport components for user-space apps.
@@ -201,6 +203,20 @@ test-zx48-timing:
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user \
 		tests/zx48-timing.c -o $(BUILD_DIR)/test-zx48-timing
 	$(BUILD_DIR)/test-zx48-timing
+
+test-zx48-plus3:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror \
+		tests/zx48-plus3.c -o $(BUILD_DIR)/test-zx48-plus3
+	$(BUILD_DIR)/test-zx48-plus3
+
+test-zx48-floating-bus:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+		-Isrc/user -Isrc/user/include tests/zx48-floating-bus.c \
+		src/user/spectrum_input.c src/user/ay_mixer.c -Wl,--gc-sections \
+		-o $(BUILD_DIR)/test-zx48-floating-bus
+	$(BUILD_DIR)/test-zx48-floating-bus
 
 test-z80-reference:
 	@mkdir -p $(BUILD_DIR)

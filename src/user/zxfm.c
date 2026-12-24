@@ -479,7 +479,7 @@ static void show_file(const mc_panel *panel) {
         const char *description = is_screen_file(entry) ?
             "BINARY ZX SPECTRUM 6912-BYTE SCREEN" :
             is_snapshot_file(entry) ? "BINARY ZX SPECTRUM SNA/Z80 SNAPSHOT" :
-            is_rom_file(entry) ? "BINARY ZX SPECTRUM 48K/128K ROM" :
+            is_rom_file(entry) ? "BINARY ZX SPECTRUM 48K/128K/+2/+3 ROM" :
             is_audio_file(entry) ? "PCM AUDIO FILE (WAV/OGG)" :
             is_stc_file(entry) ? "AY MUSIC MODULE (STC)" :
             "BINARY ZX SPECTRUM CASSETTE IMAGE";
@@ -707,8 +707,9 @@ static void open_spectrum_file(const mc_panel *panel) {
     }
     if (is_rom_file(&panel->entries[panel->selected]) &&
         panel->entries[panel->selected].size != 16384 &&
-        panel->entries[panel->selected].size != 32768) {
-        set_status("ROM MUST BE 16384 OR 32768 BYTES");
+        panel->entries[panel->selected].size != 32768 &&
+        panel->entries[panel->selected].size != 65536) {
+        set_status("ROM MUST BE 16384, 32768 OR 65536 BYTES");
         return;
     }
     if (!is_tap_file(&panel->entries[panel->selected]) &&

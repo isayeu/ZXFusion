@@ -199,6 +199,76 @@ static void compressed_roundtrip(void) {
     }
 }
 
+static void plus3_snapshot_roundtrip(void) {
+    static unsigned char expected[8][16384];
+    z80 cpu;
+    unsigned char border = 0;
+    unsigned char paging = 0x35, port1ffd = 0x05;
+    unsigned char paging_out = 0, port1ffd_out = 0;
+    unsigned char selected = 9;
+    reset(&cpu, 1);
+    for (unsigned int i = 0; i < sizeof(expected); ++i) {
+        unsigned char value = (unsigned char)(i * 29u + 7u);
+        ((unsigned char *)banks)[i] = value;
+        ((unsigned char *)expected)[i] = value;
+    }
+    for (unsigned int i = 0; i < 16u; ++i) ay[i] = (unsigned char)(i * 11u + 3u);
+    unsigned int size = zx48_save_z80_mode(snapshot, sizeof(snapshot), ram,
+        banks, &cpu, border, 1, 0, 0, 1, port1ffd, 1, 0, paging,
+        selected, ay);
+    assert(size && size <= 131183u);
+    assert(snapshot[30] == 55 && snapshot[31] == 0);
+    assert(snapshot[34] == 7);
+    assert(snapshot[35] == (paging & 0x3fu));
+    assert(snapshot[86] == port1ffd);
+    assert(snapshot[38] == selected);
+    for (unsigned int i = 0; i < 16u; ++i)
+        assert(snapshot[39 + i] == ay[i]);
+    assert(zx48_z80_has_ay(snapshot, size));
+    assert(zx48_z80_is_128(snapshot, size));
+    assert(zx48_z80_is_plus3(snapshot, size));
+    assert(!zx48_z80_is_plus2(snapshot, size));
+    memset(banks, 0, sizeof(banks));
+    assert(zx48_load_z80_128_mode(snapshot, size, banks, &cpu, &border,
+                                  &paging_out, &port1ffd_out) == ZX48_Z80_OK);
+    assert(paging_out == (paging & 0x3fu));
+    assert(port1ffd_out == port1ffd);
+    assert(!memcmp(banks, expected, sizeof(expected)));
+
+    /* XZX-Pro-style +3 hardware mode 8 and +2A mode 13 also belong here. */
+    snapshot[34] = 8;
+    assert(zx48_z80_is_plus3(snapshot, size));
+    assert(!zx48_z80_is_plus2(snapshot, size));
+    snapshot[34] = 13;
+    assert(zx48_z80_is_plus3(snapshot, size));
+    assert(!zx48_z80_is_plus2(snapshot, size));
+}
+
+static void sixteen_k_snapshot(void) {
+    z80 cpu;
+    unsigned char border = 2;
+    reset(&cpu, 0);
+    cpu.pc = 0x6000;
+    cpu.sp = 0x7ffe;
+    ram[0x4000] = 0x5a;
+    ram[0x6000] = 0x76;
+    unsigned int size = zx48_save_z80_mode(snapshot, sizeof(snapshot), ram,
+        banks, &cpu, border, 0, 0, 1, 0, 0, 0, 0, 0, 0, ay);
+    assert(size);
+    assert(snapshot[30] == 54 && snapshot[31] == 0);
+    assert(snapshot[34] == 0 && (snapshot[37] & 0x80u));
+    assert(zx48_z80_is_16k(snapshot, size));
+    assert(!zx48_z80_is_128(snapshot, size));
+    assert(!zx48_z80_is_plus2(snapshot, size));
+    assert(!zx48_z80_is_plus3(snapshot, size));
+    z80 loaded;
+    reset(&loaded, 0);
+    assert(zx48_load_z80(snapshot, size, ram, &loaded, &border) ==
+           ZX48_Z80_OK);
+    assert(loaded.pc == 0x6000 && loaded.sp == 0x7ffe && border == 2);
+    assert(ram[0x4000] == 0x5a && ram[0x6000] == 0x76);
+}
+
 static void fuller_flags(void) {
     z80 cpu;
     unsigned char border, paging;
@@ -271,8 +341,10 @@ int main(void) {
     nmi_priority();
     restored_phase();
     compressed_roundtrip();
+    plus3_snapshot_roundtrip();
+    sixteen_k_snapshot();
     fuller_flags();
     ay_roundtrip();
-    puts("ZX48 interrupt checks passed: pulse edges, EI/DI, HALT, IM0/1/2, NMI, snapshot phase, compressed/raw RAM, Fuller flags and AY register/selection roundtrip");
+    puts("ZX48 interrupt checks passed: pulse edges, EI/DI, HALT, IM0/1/2, NMI, snapshot phase, compressed/raw RAM, Fuller flags, +2A/+3 .Z80 snapshots, 16K hardware modifier and AY register/selection roundtrip");
     return 0;
 }

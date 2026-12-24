@@ -45,6 +45,41 @@ int main(void) {
                (line + 1u < ZX48_VISIBLE_LINES ? 6 : 0));
     }
 
-    puts("ZX48 raster contention: frame and scanline boundaries passed");
+    const unsigned long start3 = ZX128_CONTENTION_START;
+    const unsigned long visible3 = ZX128_LINE_TSTATES * ZX128_VISIBLE_LINES;
+    static const unsigned char pattern3[8] = {1, 0, 7, 6, 5, 4, 3, 2};
+    assert(zx48_plus3_frame_int_active(0));
+    assert(zx48_plus3_frame_int_active(31));
+    assert(!zx48_plus3_frame_int_active(32));
+    assert(zx48_plus3_frame_int_active(ZX128_FRAME_TSTATES));
+    assert(!zx48_plus3_frame_int_active(ZX128_FRAME_TSTATES + 32u));
+    assert(zx48_plus3_contention_delay(start3 - 1u) == 0);
+    assert(zx48_plus3_contention_delay(start3) == 1);
+    assert(zx48_plus3_contention_delay(start3 + 1u) == 0);
+    assert(zx48_plus3_contention_delay(start3 + 2u) == 7);
+    assert(zx48_plus3_contention_delay(start3 + 7u) == 2);
+    assert(zx48_plus3_contention_delay(start3 + 8u) == 1);
+    assert(zx48_plus3_contention_delay(start3 + 127u) == 2);
+    assert(zx48_plus3_contention_delay(start3 + 128u) == 1);
+    assert(zx48_plus3_contention_delay(start3 + 129u) == 0);
+    assert(zx48_plus3_contention_delay(start3 + ZX128_LINE_TSTATES - 1u) == 0);
+    assert(zx48_plus3_contention_delay(start3 + ZX128_LINE_TSTATES) == 1);
+    assert(zx48_plus3_contention_delay(start3 + visible3 - 1u) == 0);
+    assert(zx48_plus3_contention_delay(start3 + visible3) == 0);
+    assert(zx48_plus3_contention_delay(ZX128_FRAME_TSTATES + start3) == 1);
+
+    for (unsigned int line = 0; line < ZX128_VISIBLE_LINES; ++line) {
+        unsigned long line_start = start3 + (unsigned long)line * ZX128_LINE_TSTATES;
+        for (unsigned int phase = 0; phase < ZX48_PLUS3_CONTENTION_WINDOW;
+             ++phase)
+            assert(zx48_plus3_contention_delay(line_start + phase) ==
+                   pattern3[phase & 7u]);
+        assert(zx48_plus3_contention_delay(line_start + 129u) == 0);
+        assert(zx48_plus3_contention_delay(line_start + ZX128_LINE_TSTATES - 1u) == 0);
+        assert(zx48_plus3_contention_delay(line_start + ZX128_LINE_TSTATES) ==
+               (line + 1u < ZX128_VISIBLE_LINES ? 1 : 0));
+    }
+
+    puts("ZX48 raster contention: 48K/128K/+3 frame and scanline boundaries passed");
     return 0;
 }

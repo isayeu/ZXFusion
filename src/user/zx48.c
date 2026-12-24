@@ -6,6 +6,7 @@
 #include "zx48_tzx.h"
 #include "zx48_z80.h"
 #include "zx48_timing.h"
+#include "zx48_paging.h"
 #include "zx48_log.h"
 #include "ay_mixer.h"
 #include "beeper_mixer.h"
@@ -24,7 +25,7 @@ typedef struct {
     z80 cpu;
     unsigned char memory[65536];
     unsigned char ram128[8][16384];
-    unsigned char rom128[2][16384];
+    unsigned char rom128[4][16384];
     unsigned char file[ZX48_FILE_MAX];
     unsigned char snapshot[ZX48_SNA128_DUP_SIZE];
     zx48_tap_stream tape_stream;
@@ -58,8 +59,13 @@ typedef struct {
     unsigned long beeper_sample_span;
     unsigned char rom_present;
     unsigned char mode128;
+    unsigned char mode16k;
     unsigned char mode_plus2;
+    unsigned char mode_plus3;
     unsigned char paging;
+    unsigned char port1ffd;
+    unsigned char bus_value;
+    unsigned long bus_time;
     unsigned char ay_present;
     unsigned char ay_fuller;
     unsigned char ay_selected;
@@ -151,6 +157,20 @@ static void say_unsigned(const char *label, unsigned int value) {
     say(message);
 }
 
+/* Path prompts and ZXFM launches are submitted with Enter. A snapshot can
+ * resume in the very next frame, so do not let that still-held submit key become
+ * Spectrum keyboard input. Wait briefly for all host keys to be released. */
+static void wait_for_key_release(void) {
+    unsigned char state[ZX_KEYBOARD_STATE_BYTES];
+    for (unsigned int attempt = 0; attempt < 50u; ++attempt) {
+        if (zx_keyboard_state(state) < 0) return;
+        unsigned int pressed = 0;
+        for (unsigned int i = 0; i < sizeof(state); ++i) pressed |= state[i];
+        if (!pressed) return;
+        zx_sleep(1);
+    }
+}
+
 static uint16_t word_at(const unsigned char *data, unsigned int offset) {
     return (uint16_t)(data[offset] | ((uint16_t)data[offset + 1] << 8));
 }
@@ -158,30 +178,123 @@ static uint16_t word_at(const unsigned char *data, unsigned int offset) {
 static bool interrupt_line(z80 *cpu) {
     const zx48_machine *m = (const zx48_machine *)cpu->userdata;
     cpu->int_data = 0xffu;
+    if (m->mode_plus3)
+        return zx48_plus3_frame_int_active(cpu->cyc);
     return zx48_frame_int_active(cpu->cyc, m->mode128);
+}
+
+static int plus3_special(const zx48_machine *m) {
+    return m->mode_plus3 && zx48_plus3_special_paging(m->port1ffd);
+}
+
+static unsigned int ram_bank_for_slot(const zx48_machine *m, unsigned int slot) {
+    if (plus3_special(m))
+        return zx48_plus3_special_bank(m->port1ffd, slot);
+    if (slot == 1) return 5;
+    if (slot == 2) return 2;
+    return m->paging & 7u;
+}
+
+static unsigned int rom_bank_for_machine(const zx48_machine *m) {
+    if (m->mode_plus3)
+        return zx48_plus3_rom_bank(m->paging, m->port1ffd);
+    return (m->paging >> 4) & 1u;
+}
+
+/* +2A/+3 retains the last value on the ULA/video bus. CPU accesses to home
+ * RAM banks 4-7 update that latch, as do display fetches; only qualified low
+ * mirror ports expose it, and only while paging is unlocked. This is the
+ * gate-array behavior documented by Fuse's +3 bus model. */
+static void plus3_bus_transfer(zx48_machine *m, unsigned long cycle,
+                               unsigned char value) {
+    m->bus_value = value;
+    m->bus_time = cycle;
+}
+
+static unsigned char plus3_screen_byte(const zx48_machine *m,
+                                       unsigned int line,
+                                       unsigned int slot) {
+    unsigned int column = ((slot >> 3) << 1) | ((slot & 7u) >> 1);
+    unsigned int offset;
+    if (slot & 1u)
+        offset = 6144u + (line >> 3) * 32u + column;
+    else
+        offset = ((line & 0xc0u) << 5) | ((line & 7u) << 8) |
+                 ((line & 0x38u) << 2) | column;
+    return m->ram128[(m->paging & 8u) ? 7 : 5][offset];
+}
+
+static void plus3_bus_sync(zx48_machine *m, unsigned long cycles) {
+    unsigned long frame = ZX128_FRAME_TSTATES;
+    unsigned long first = ZXPLUS3_BUS_FIRST_FETCH;
+    unsigned long line_length = ZX128_LINE_TSTATES;
+    unsigned long frame_number = cycles / frame;
+    unsigned long local = cycles % frame;
+    unsigned int line, slot;
+    if (local < first) {
+        if (frame_number == 0) return;
+        --frame_number;
+        line = ZX128_VISIBLE_LINES - 1u;
+        slot = 123u;
+    } else {
+        local -= first;
+        line = (unsigned int)(local / line_length);
+        slot = (unsigned int)(local % line_length);
+        if (line >= ZX128_VISIBLE_LINES) {
+            line = ZX128_VISIBLE_LINES - 1u;
+            slot = 123u;
+        } else if (slot > 123u) {
+            slot = 123u;
+        } else if ((slot & 7u) > 3u) {
+            slot = (slot & ~7u) + 3u;
+        }
+    }
+    unsigned long fetch = frame_number * frame + first +
+                          (unsigned long)line * line_length + slot;
+    if (fetch <= m->bus_time) return;
+    m->bus_value = plus3_screen_byte(m, line, slot);
+    m->bus_time = fetch;
 }
 
 static unsigned char memory_read(void *context, uint16_t address) {
     zx48_machine *m = (zx48_machine *)context;
+    unsigned char value;
     if (m->mode128) {
         unsigned int offset = address & 0x3fffu;
-        if (address < 0x4000u) return m->rom128[(m->paging >> 4) & 1u][offset];
-        if (address < 0x8000u) return m->ram128[5][offset];
-        if (address < 0xc000u) return m->ram128[2][offset];
-        return m->ram128[m->paging & 7u][offset];
+        if (address < 0x4000u) {
+            value = plus3_special(m) ?
+                m->ram128[zx48_plus3_special_bank(m->port1ffd, 0u)][offset] :
+                m->rom128[rom_bank_for_machine(m)][offset];
+        } else {
+            value = m->ram128[ram_bank_for_slot(m, address >> 14)][offset];
+        }
+    } else if (m->mode16k && address >= 0x8000u) {
+        value = 0xffu; /* Upper 32K is not fitted; reads idle open bus. */
+    } else {
+        value = m->memory[address];
     }
-    return m->memory[address];
+    if (m->mode_plus3 &&
+        zx48_plus3_address_contended(m->paging, m->port1ffd, address))
+        plus3_bus_transfer(m, m->cpu.bus_cyc, value);
+    return value;
 }
 
 static void memory_write(void *context, uint16_t address, unsigned char value) {
     zx48_machine *m = (zx48_machine *)context;
-    if (address < ZX48_RAM_START) return;
+    if (address < ZX48_RAM_START && !plus3_special(m)) return;
     if (m->mode128) {
         unsigned int offset = address & 0x3fffu;
-        if (address < 0x8000u) m->ram128[5][offset] = value;
-        else if (address < 0xc000u) m->ram128[2][offset] = value;
-        else m->ram128[m->paging & 7u][offset] = value;
-    } else m->memory[address] = value;
+        if (address < 0x4000u) {
+            m->ram128[zx48_plus3_special_bank(m->port1ffd, 0u)][offset] = value;
+        } else {
+            m->ram128[ram_bank_for_slot(m, address >> 14)][offset] = value;
+        }
+    } else if (!(m->mode16k && address >= 0x8000u)) {
+        m->memory[address] = value;
+    }
+    if (m->mode_plus3 &&
+        zx48_plus3_address_contended(m->paging, m->port1ffd, address))
+        plus3_bus_transfer(m, m->cpu.bus_cyc, value);
 }
 
 /* On 48K/128K machines an unattached odd I/O port sees the byte currently
@@ -306,13 +419,20 @@ static void beeper_sample_until(zx48_machine *m, unsigned long target) {
     }
 }
 
-/* ULA contention for the standard Spectrum memory map. The ULA steals the
- * contended RAM bus during the 192 visible lines; each eight-T-state group
- * uses the NMOS delay pattern 6,5,4,3,2,1,0,0. The callback is optional in
- * the generic Z80 core, so host reference tests retain an uncontended model. */
+/* ULA contention for the standard Spectrum memory map. The Ferranti ULA
+ * steals the contended RAM bus during the 192 visible lines; each
+ * eight-T-state group uses the NMOS delay pattern 6,5,4,3,2,1,0,0. The
+ * Amstrad gate array contends high banks 4-7 with the 1,0,7,6,5,4,3,2
+ * pattern and a 129-T-state window. The callback is optional in the generic
+ * Z80 core, so host reference tests retain an uncontended model. */
 static unsigned int memory_contention(z80 *cpu, uint16_t address, bool write) {
     (void)write;
     zx48_machine *m = (zx48_machine *)cpu->userdata;
+    if (m->mode_plus3) {
+        if (!zx48_plus3_address_contended(m->paging, m->port1ffd, address))
+            return 0;
+        return zx48_plus3_contention_delay(cpu->bus_cyc);
+    }
     unsigned int contended = address >= 0x4000u && address < 0x8000u;
     if (m->mode128 && address >= 0xc000u)
         contended = (m->paging & 7u) & 1u;
@@ -326,6 +446,7 @@ static unsigned int memory_contention(z80 *cpu, uint16_t address, bool write) {
 static unsigned int io_contention(z80 *cpu, uint16_t port, bool write) {
     (void)write;
     zx48_machine *m = (zx48_machine *)cpu->userdata;
+    if (m->mode_plus3) return 0; /* Gate array contends MREQ, not IORQ. */
     if (port & 1u) return 0;
     return zx48_ula_contention_delay(cpu->bus_cyc, m->mode128);
 }
@@ -361,8 +482,19 @@ static unsigned char port_read(z80 *cpu, uint16_t port) {
         if (m->ay_fuller && (port & 0xffu) == 0x7fu)
             return fuller_joystick(m);
     }
-    if ((port & 1u) && (port & 0xe0u))
-        return floating_bus(m, cpu->cyc);
+    /* The +3 FDC is not emulated yet, but its ports must not fall through to
+     * the floating bus. Return the idle/no-device value so the ROM's probe is
+     * deterministic; full WD1772 behavior remains pending. */
+    if (m->mode_plus3 && zx48_plus3_fdc_port(port)) return 0xffu;
+    if (m->mode_plus3) {
+        if (zx48_plus3_bus_port(port)) {
+            if (m->paging & 0x20u) return 0xffu;
+            plus3_bus_sync(m, cpu->bus_cyc);
+            return (unsigned char)(m->bus_value | 1u);
+        }
+    } else if ((port & 1u) && (port & 0xe0u)) {
+        return floating_bus(m, cpu->bus_cyc);
+    }
     int value = zx_spectrum_input_read(&m->input, port);
     unsigned char input = value < 0 ? 0xffu : (unsigned char)value;
     if (m->pulse_mode && (port & 1u) == 0) {
@@ -387,8 +519,16 @@ static void port_write(z80 *cpu, uint16_t port, unsigned char value) {
             if (reg == 13) m->ay_envelope_start_cyc = cpu->cyc;
         }
     }
-    if (m->mode128 && (port & 0x8002u) == 0 && !(m->paging & 0x20u))
+    if (m->mode_plus3 && zx48_plus3_1ffd_port(port) &&
+        !(m->paging & 0x20u)) {
+        m->port1ffd = value;
+    } else if (m->mode128 && (port & 0x8002u) == 0 &&
+               (!m->mode_plus3 || zx48_plus3_7ffd_port(port)) &&
+               !(m->paging & 0x20u)) {
+        if (m->mode_plus3 && ((m->paging ^ value) & 8u))
+            plus3_bus_sync(m, cpu->bus_cyc ? cpu->bus_cyc - 1u : 0u);
         m->paging = value & 0x3fu;
+    }
     if ((port & 1u) != 0) return;
     unsigned char level = (value >> 4) & 1u;
     if (level != m->beeper_level) {
@@ -616,11 +756,17 @@ static void snapshot_notice(zx48_machine *m, const char *message) {
 }
 
 static void save_snapshot(zx48_machine *m, int z80_format) {
+    if (!z80_format && (m->mode_plus3 || m->mode16k)) {
+        snapshot_notice(m, m->mode16k ? "SAVE FAILED: 16K SNA UNSUPPORTED" :
+                        "SAVE FAILED: +3 SNA SNAPSHOT UNSUPPORTED");
+        return;
+    }
     unsigned int length = z80_format ?
-        zx48_save_z80(m->snapshot, sizeof(m->snapshot), m->memory,
-                      m->ram128, &m->cpu, m->border, m->mode128,
-                      m->mode_plus2, m->ay_present, m->ay_fuller,
-                      m->paging, m->ay_selected, m->ay_registers) :
+        zx48_save_z80_mode(m->snapshot, sizeof(m->snapshot), m->memory,
+                           m->ram128, &m->cpu, m->border, m->mode128,
+                           m->mode_plus2, m->mode16k, m->mode_plus3,
+                           m->port1ffd, m->ay_present, m->ay_fuller,
+                           m->paging, m->ay_selected, m->ay_registers) :
         serialize_sna(m);
     if (!length) {
         snapshot_notice(m, z80_format ? "SAVE FAILED: Z80 FORMAT" :
@@ -776,6 +922,13 @@ static void store_rom128(zx48_machine *m) {
     m->rom_present = 1;
 }
 
+static void store_rom_plus3(zx48_machine *m) {
+    for (unsigned int bank = 0; bank < 4; ++bank)
+        for (unsigned int i = 0; i < 16384; ++i)
+            m->rom128[bank][i] = m->file[bank * 16384 + i];
+    m->rom_present = 1;
+}
+
 static int load_rom_path(zx48_machine *m, const char *path) {
     /* Read one byte past the ROM size so an oversized file is not silently
      * accepted as a valid 16 KiB image. */
@@ -799,9 +952,16 @@ static int load_rom128_path(zx48_machine *m, const char *path) {
     return 1;
 }
 
+static int load_rom_plus3_path(zx48_machine *m, const char *path) {
+    int size = zx_read_file(path, (char *)m->file, 65537);
+    if (size != 65536) return 0;
+    store_rom_plus3(m);
+    return 1;
+}
+
 /* A direct .ROM path identifies the Spectrum model by its exact image size. */
 static int load_rom_auto_path(zx48_machine *m, const char *path) {
-    int size = zx_read_file(path, (char *)m->file, 32769);
+    int size = zx_read_file(path, (char *)m->file, 65537);
     if (size == 16384) {
         store_rom48(m);
         return 48;
@@ -809,6 +969,10 @@ static int load_rom_auto_path(zx48_machine *m, const char *path) {
     if (size == 32768) {
         store_rom128(m);
         return 128;
+    }
+    if (size == 65536) {
+        store_rom_plus3(m);
+        return 3;
     }
     return 0;
 }
@@ -824,6 +988,13 @@ static int load_optional_rom_plus2(zx48_machine *m) {
     static const char *paths[] = {"/HOME/PLUS2.ROM", "/MNT/VDISK/PLUS2.ROM"};
     for (unsigned int path = 0; path < 2; ++path)
         if (load_rom128_path(m, paths[path])) return 1;
+    return 0;
+}
+
+static int load_optional_rom_plus3(zx48_machine *m) {
+    static const char *paths[] = {"/HOME/PLUS3.ROM", "/MNT/VDISK/PLUS3.ROM"};
+    for (unsigned int path = 0; path < 2; ++path)
+        if (load_rom_plus3_path(m, paths[path])) return 1;
     return 0;
 }
 
@@ -884,9 +1055,13 @@ static void autoload_tape(zx48_machine *m) {
 static int fast_load_tape(zx48_machine *m) {
     if (m->pulse_mode || !m->tape_size ||
         m->cpu.pc != 0x0556u) return 0;
+    if (plus3_special(m)) return 0;
     /* In 128K/+2 mode this address belongs to LD-BYTES only in ROM 1.
-     * Never consume a file block while executing the editor ROM (bank 0). */
-    if (m->mode128 && !(m->paging & 0x10u)) return 0;
+     * On +3 it belongs to the 48K BASIC page, ROM 3.  Never consume a file
+     * block while executing the +3 editor or +3 BASIC pages. */
+    if (m->mode128 &&
+        (m->mode_plus3 ? rom_bank_for_machine(m) != 3u :
+                         !(m->paging & 0x10u))) return 0;
     /* Entry bytes shared by the bundled 48K, 128K ROM 1 and +2 ROM 1.
      * A replacement ROM must expose the same entry before it can be trapped. */
     static const unsigned char entry[] = {
@@ -1122,12 +1297,18 @@ static void run_machine(void) {
     say("ZX48: SPECTRUM RUNTIME (SNA, Z80, SCR, ROM)\n");
     machine.full_frame = 0;
     machine.f4_held = 0;
+    machine.mode16k = 0;
+    machine.mode_plus2 = 0;
+    machine.mode_plus3 = 0;
+    machine.paging = 0;
+    machine.port1ffd = 0;
     if (length < 0) {
         say("CANNOT RECEIVE SPECTRUM FILE PATH\n");
         return;
     }
     if (length == 0) {
-        say("ENTER: DEMO; ROM/ROM128/ROMPLUS2; TAPE/TAPE128/TAPEPLUS2;\n");
+        say("ENTER: DEMO; ROM/ROM16/ROM128/ROMPLUS2/ROMPLUS3;\n");
+        say("TAPE/TAPE128/TAPEPLUS2/TAPEPLUS3;\n");
         say("PULSE/TZX (WAVEFORM LOADING)\n");
         say("FILE PATH OR COMMAND> ");
         length = zx_readline(path, sizeof(path));
@@ -1148,26 +1329,36 @@ static void run_machine(void) {
     int pulse_mode = command_is(path, "PULSE") || tzx_mode;
     int tape128 = command_is(path, "TAPE128");
     int tape_plus2 = command_is(path, "TAPEPLUS2");
+    int tape_plus3 = command_is(path, "TAPEPLUS3");
     int mount_tape = command_is(path, "TAPE") || tape128 || tape_plus2 ||
+                     tape_plus3 ||
                      pulse_mode || direct_tape;
+    int boot16 = command_is(path, "ROM16");
     int boot128 = command_is(path, "ROM128") || tape128;
     int boot_plus2 = command_is(path, "ROMPLUS2") || tape_plus2;
+    int boot_plus3 = command_is(path, "ROMPLUS3") || tape_plus3;
     int direct_rom = has_extension(path, "ROM");
-    int boot_rom = command_is(path, "ROM") || boot128 || boot_plus2 || mount_tape || direct_rom;
+    int boot_rom = command_is(path, "ROM") || boot16 || boot128 || boot_plus2 ||
+                   boot_plus3 || mount_tape || direct_rom;
     if (boot_rom) {
         int loaded;
-        if (boot_plus2) loaded = load_optional_rom_plus2(&machine);
+        if (boot16) loaded = load_optional_rom(&machine);
+        else if (boot_plus2) loaded = load_optional_rom_plus2(&machine);
+        else if (boot_plus3) loaded = load_optional_rom_plus3(&machine);
         else if (boot128) loaded = load_optional_rom128(&machine);
         else if (direct_rom) {
             int model = load_rom_auto_path(&machine, path);
             loaded = model != 0;
             boot128 = model == 128;
+            boot_plus3 = model == 3;
             /* The named bundled +2 image retains its model on direct open. */
             boot_plus2 = boot128 && plus2_rom_path(path);
         } else loaded = load_optional_rom(&machine);
         if (!loaded) {
             say(direct_rom ?
-                "ROM MISSING OR INVALID (NEED 16384 OR 32768 BYTES)\n" :
+                "ROM MISSING OR INVALID (NEED 16384, 32768 OR 65536 BYTES)\n" :
+                boot_plus3 ?
+                "+3 ROM MISSING OR INVALID (NEED EXACTLY 65536 BYTES)\n" :
                 boot_plus2 ?
                 "+2 ROM MISSING OR INVALID (NEED EXACTLY 32768 BYTES)\n" :
                 boot128 ?
@@ -1175,8 +1366,10 @@ static void run_machine(void) {
                 "48K ROM MISSING OR INVALID (NEED EXACTLY 16384 BYTES)\n");
             return;
         }
-        machine.mode128 = (unsigned char)(boot128 || boot_plus2);
+        machine.mode128 = (unsigned char)(boot128 || boot_plus2 || boot_plus3);
+        machine.mode16k = (unsigned char)boot16;
         machine.mode_plus2 = (unsigned char)boot_plus2;
+        machine.mode_plus3 = (unsigned char)boot_plus3;
         machine.ay_present = machine.mode128;
         machine.ay_fuller = 0;
         machine.input_mode = direct_tape ? ZX_INPUT_CURSOR : ZX_INPUT_ROM_CURSOR;
@@ -1238,8 +1431,10 @@ static void run_machine(void) {
             else
                 say("TAP AUTOLOAD: DIRECT FILE BLOCKS\n");
         }
-        say(boot_plus2 ? "+2 ROM BOOT; STARTING SPECTRUM BASIC\n" :
+        say(boot_plus3 ? "+3 ROM BOOT; STARTING SPECTRUM BASIC\n" :
+              boot_plus2 ? "+2 ROM BOOT; STARTING SPECTRUM BASIC\n" :
               boot128 ? "128K ROM BOOT; STARTING SPECTRUM BASIC\n" :
+              boot16 ? "16K ROM BOOT; STARTING SPECTRUM BASIC\n" :
               "48K ROM BOOT; STARTING SPECTRUM BASIC\n");
     } else {
         int size = zx_read_file(path, (char *)machine.file, sizeof(machine.file));
@@ -1263,11 +1458,14 @@ static void run_machine(void) {
         } else if (has_extension(path, "Z80")) {
             init_cpu(&machine);
             machine.mode128 = zx48_z80_is_128(machine.file, (unsigned int)size);
+            machine.mode16k = zx48_z80_is_16k(machine.file, (unsigned int)size);
             machine.mode_plus2 = zx48_z80_is_plus2(machine.file, (unsigned int)size);
+            machine.mode_plus3 = zx48_z80_is_plus3(machine.file, (unsigned int)size);
             int status = machine.mode128 ?
-                zx48_load_z80_128(machine.file, (unsigned int)size,
-                                  machine.ram128, &machine.cpu,
-                                  &machine.border, &machine.paging) :
+                zx48_load_z80_128_mode(machine.file, (unsigned int)size,
+                                       machine.ram128, &machine.cpu,
+                                       &machine.border, &machine.paging,
+                                       &machine.port1ffd) :
                 zx48_load_z80(machine.file, (unsigned int)size,
                                machine.memory, &machine.cpu, &machine.border);
             if (status != ZX48_Z80_OK) {
@@ -1296,11 +1494,15 @@ static void run_machine(void) {
             say("USE A SNA, Z80, SCR, TAP OR ROM FILE\n");
             return;
         }
-        if (!(machine.mode_plus2 ? load_optional_rom_plus2(&machine) :
+        if (!(machine.mode_plus3 ? load_optional_rom_plus3(&machine) :
+              machine.mode_plus2 ? load_optional_rom_plus2(&machine) :
               machine.mode128 ? load_optional_rom128(&machine) :
                                 load_optional_rom(&machine)))
             say("ROM MISSING; RAM-ONLY SNAPSHOTS CAN STILL RUN\n");
     }
+    wait_for_key_release();
+    machine.bus_value = 0xffu;
+    machine.bus_time = machine.cpu.cyc;
     if (zx_gfx_mode(1) < 0) {
         say("ZX BITMAP DISPLAY UNAVAILABLE\n");
         return;

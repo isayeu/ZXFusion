@@ -17,7 +17,14 @@ enum {
     ZX48_CONTENTION_START = 14335,
     ZX128_CONTENTION_START = 14361,
     ZX48_DISPLAY_FETCH_START = 14338,
-    ZX128_DISPLAY_FETCH_START = 14364
+    ZX128_DISPLAY_FETCH_START = 14364,
+    /* The +2A/+3 gate array presents a retained ULA bus byte through the
+     * WD1772-adjacent floating-bus control; its first fetch is three T-states
+     * after the 128K fetch point (Fuse's +3 bus model uses 14367). */
+    ZXPLUS3_BUS_FIRST_FETCH = 14367,
+    /* The Amstrad gate array holds /WAIT for one extra T-state at the end of
+     * a display line compared with the Ferranti 128 T window. */
+    ZX48_PLUS3_CONTENTION_WINDOW = 129
 };
 
 /* ULA /INT is a level, active for the opening 32 T-states on 48K and
@@ -26,6 +33,12 @@ static inline int zx48_frame_int_active(unsigned long cycles, int mode128) {
     unsigned long frame = mode128 ? ZX128_FRAME_TSTATES : ZX48_FRAME_TSTATES;
     unsigned int length = mode128 ? 36u : 32u;
     return cycles % frame < length;
+}
+
+/* The +2A/+3 Amstrad ASIC keeps the 32-T-state interrupt pulse, unlike the
+ * 36-T-state Ferranti 128K/+2 timing. */
+static inline int zx48_plus3_frame_int_active(unsigned long cycles) {
+    return cycles % ZX128_FRAME_TSTATES < 32ul;
 }
 
 /* ULA contention delay for one contended bus access. The visible display
@@ -50,6 +63,22 @@ static inline unsigned int zx48_ula_contention_delay(unsigned long cycles,
      * line's remainder into the next one. */
     unsigned long line_phase = relative % line;
     if (line_phase >= 128ul) return 0;
+    return delay[line_phase & 7u];
+}
+
+/* +2A/+3 gate-array delay. The geometry is the 128K one (70,908 T-state
+ * frame, 228 T-state lines, 192 visible lines, onset T=14,361) but the
+ * Amstrad ASIC uses 1,0,7,6,5,4,3,2 and a 129-T-state window. It pulls WAIT
+ * only on MREQ cycles: internal cycles and I/O are not contended. */
+static inline unsigned int zx48_plus3_contention_delay(unsigned long cycles) {
+    unsigned long position = cycles % ZX128_FRAME_TSTATES;
+    unsigned long visible = ZX128_LINE_TSTATES * ZX128_VISIBLE_LINES;
+    static const unsigned char delay[8] = {1, 0, 7, 6, 5, 4, 3, 2};
+    if (position < ZX128_CONTENTION_START) return 0;
+    unsigned long relative = position - ZX128_CONTENTION_START;
+    if (relative >= visible) return 0;
+    unsigned long line_phase = relative % ZX128_LINE_TSTATES;
+    if (line_phase >= ZX48_PLUS3_CONTENTION_WINDOW) return 0;
     return delay[line_phase & 7u];
 }
 

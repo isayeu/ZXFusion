@@ -111,12 +111,15 @@ static void prepare_rom(int model, int verify) {
     machine.tape_size = image_size;
     machine.mode128 = model != 0;
     machine.mode_plus2 = model == 2;
+    machine.mode_plus3 = model == 3;
     machine.paging = 0x13; /* ROM 1 and RAM bank 3. */
-    const char *path = model == 2 ? "vdisk/PLUS2.ROM" :
+    machine.port1ffd = model == 3 ? 0x04 : 0; /* ROM 3 on +3. */
+    const char *path = model == 3 ? "vdisk/PLUS3.ROM" :
+                       model == 2 ? "vdisk/PLUS2.ROM" :
                        model == 1 ? "vdisk/128.ROM" : "vdisk/48.ROM";
     FILE *rom = fopen(path, "rb");
     assert(rom);
-    size_t size = model ? sizeof(machine.rom128) : 16384;
+    size_t size = model == 3 ? 4 * 16384 : model ? 2 * 16384 : 16384;
     void *destination = model ? (void *)machine.rom128 : machine.memory;
     assert(fread(destination, 1, size, rom) == size);
     fclose(rom);
@@ -131,13 +134,15 @@ static void prepare_rom(int model, int verify) {
 }
 
 static void runtime_cases(void) {
-    for (int model = 0; model < 3; ++model) {
+    for (int model = 0; model < 4; ++model) {
         prepare_rom(model, 0);
         if (model) {
             machine.paging = 3; /* Same PC in ROM 0 must not consume TAP. */
+            machine.port1ffd = 0;
             assert(fast_load_tape(&machine) == 0);
             assert(machine.tape_stream.position == 0);
             machine.paging = 0x13;
+            machine.port1ffd = model == 3 ? 0x04 : 0;
         }
         assert(fast_load_tape(&machine) == 1 && machine.cpu.cf);
         assert(machine.cpu.pc == 0x1234 && machine.cpu.sp == 0x8002);
@@ -171,6 +176,6 @@ static void runtime_cases(void) {
 int main(void) {
     stream_cases();
     runtime_cases();
-    puts("ZX48 streaming TAP: large files, short reads, errors, rewind, 48K/128K/+2 LOAD/VERIFY passed");
+    puts("ZX48 streaming TAP: large files, short reads, errors, rewind, 48K/128K/+2/+3 LOAD/VERIFY passed");
     return 0;
 }

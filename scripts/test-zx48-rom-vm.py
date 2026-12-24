@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """VM boot-screen conformance test for the bundled ZX48 ROMs.
 
-Boots 48.ROM, 128.ROM and PLUS2.ROM without loading a program, waits until the
+Boots 48.ROM, 128.ROM, PLUS2.ROM and PLUS3.ROM without loading a program,
+and also boots 48.ROM in 16K mode via the ROM16 command. It waits until the
 picture is stable, normalizes the 256x192 Spectrum display and compares it with
-the golden PPM for that model.  Use --update-golden to regenerate the three
+the golden PPM for that model. Use --update-golden to regenerate the four
 references after a reviewed renderer or ROM-set change.
 """
 
@@ -24,8 +25,10 @@ BASE_OUT = ROOT / "build" / "zx48-rom-vm-test"
 GOLDEN_DIR = ROOT / "tests" / "fixtures" / "zx48-golden"
 CASES = {
     "rom48": {"fixture": "48.ROM", "golden": "ROM48.PPM"},
+    "rom16": {"fixture": "48.ROM", "golden": "ROM48.PPM", "command": "ROM16"},
     "rom128": {"fixture": "128.ROM", "golden": "ROM128.PPM"},
     "romplus2": {"fixture": "PLUS2.ROM", "golden": "ROMPLUS2.PPM"},
+    "romplus3": {"fixture": "PLUS3.ROM", "golden": "ROMPLUS3.PPM"},
 }
 QCODES = {" ": "spc", "\n": "ret", "/": "slash", ".": "dot", "-": "minus"}
 
@@ -218,7 +221,8 @@ def run_case(name: str) -> dict:
         if launch_count(debug_log) <= count:
             raise TimeoutError("ZX48 did not launch")
         time.sleep(0.5)
-        type_text(command, "/mnt/vdisk/" + fixture.lower() + "\n")
+        entry = case.get("command") or "/mnt/vdisk/" + fixture.lower()
+        type_text(command, entry + "\n")
 
         frame_path = out / "boot.ppm"
         previous = None

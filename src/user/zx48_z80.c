@@ -131,13 +131,27 @@ int zx48_z80_is_128(const unsigned char *file, unsigned int size) {
     if (!extra) return 0;
     if (extra == 23) return file[34] == 3 || file[34] == 12;
     if (extra == 54 || extra == 55)
-        return file[34] == 4 || file[34] == 12;
+        return file[34] == 4 || file[34] == 12 ||
+               file[34] == 7 || file[34] == 8 || file[34] == 13;
     return 0;
 }
 
 int zx48_z80_is_plus2(const unsigned char *file, unsigned int size) {
-    if (!zx48_z80_is_128(file, size) || size < 38) return 0;
+    if (!zx48_z80_is_128(file, size) || zx48_z80_is_plus3(file, size) ||
+        size < 38) return 0;
     return file[34] == 12 || (file[37] & 0x80u) != 0;
+}
+
+int zx48_z80_is_plus3(const unsigned char *file, unsigned int size) {
+    unsigned int extra = extended_header(file, size);
+    if (extra != 54 && extra != 55) return 0;
+    return file[34] == 7 || file[34] == 8 || file[34] == 13;
+}
+
+int zx48_z80_is_16k(const unsigned char *file, unsigned int size) {
+    unsigned int extra = extended_header(file, size);
+    if (!extra || zx48_z80_is_128(file, size)) return 0;
+    return file[34] == 0u && (file[37] & 0x80u) != 0;
 }
 
 static void restore_registers(const unsigned char *file, z80 *cpu,
@@ -197,9 +211,9 @@ int zx48_load_z80(const unsigned char *file, unsigned int size,
     } else {
         unsigned int extra = extended_header(file, size);
         if (!extra) return ZX48_Z80_BAD_FILE;
-        /* Bit 7 turns the 48K model into 16K, not a regular 48K machine. */
-        if (file[34] != 0 || (file[37] & 0x80u) ||
-            peripheral_rom_paged(file, extra))
+        /* Bit 7 turns the 48K model into 16K; the runtime selects that model
+         * separately before resuming the loaded CPU. */
+        if (file[34] != 0 || peripheral_rom_paged(file, extra))
             return ZX48_Z80_UNSUPPORTED_MACHINE;
         pc = word_at(file, 32);
         if (!load_pages(file, size, 32 + extra, memory))
@@ -211,16 +225,21 @@ int zx48_load_z80(const unsigned char *file, unsigned int size,
     return ZX48_Z80_OK;
 }
 
-int zx48_load_z80_128(const unsigned char *file, unsigned int size,
-                      unsigned char banks[8][16384], z80 *cpu,
-                      unsigned char *border, unsigned char *paging) {
+int zx48_load_z80_128_mode(const unsigned char *file, unsigned int size,
+                           unsigned char banks[8][16384], z80 *cpu,
+                           unsigned char *border, unsigned char *paging,
+                           unsigned char *port1ffd) {
     if (!file || !banks || !cpu || !border || !paging)
         return ZX48_Z80_BAD_FILE;
+    if (!port1ffd) return ZX48_Z80_BAD_FILE;
     unsigned int extra = extended_header(file, size);
     if (!extra || (file[29] & 3u) == 3u) return ZX48_Z80_BAD_FILE;
     if (!zx48_z80_is_128(file, size) || peripheral_rom_paged(file, extra) ||
         fuller_audio(file))
         return ZX48_Z80_UNSUPPORTED_MACHINE;
+    *port1ffd = 0;
+    if (zx48_z80_is_plus3(file, size) && extra == 55)
+        *port1ffd = file[86];
     unsigned int pc = word_at(file, 32);
     if (!load_pages_128(file, size, 32 + extra, banks))
         return ZX48_Z80_BAD_FILE;
@@ -228,6 +247,14 @@ int zx48_load_z80_128(const unsigned char *file, unsigned int size,
     restore_registers(file, cpu, border, pc);
     cpu->cyc = zx48_z80_frame_phase(file, size, 1);
     return ZX48_Z80_OK;
+}
+
+int zx48_load_z80_128(const unsigned char *file, unsigned int size,
+                      unsigned char banks[8][16384], z80 *cpu,
+                      unsigned char *border, unsigned char *paging) {
+    unsigned char port1ffd;
+    return zx48_load_z80_128_mode(file, size, banks, cpu, border, paging,
+                                  &port1ffd);
 }
 
 unsigned int zx48_z80_frame_phase(const unsigned char *file, unsigned int size,
@@ -295,18 +322,24 @@ static unsigned int write_page(unsigned char *file, unsigned int offset,
     return offset + 3 + PAGE_SIZE;
 }
 
-unsigned int zx48_save_z80(unsigned char *file, unsigned int capacity,
-                           const unsigned char memory[65536],
-                           const unsigned char banks[8][16384],
-                           const z80 *cpu, unsigned char border, int mode128,
-                           int mode_plus2, int ay_present, int ay_fuller,
-                           unsigned char paging, unsigned char ay_selected,
-                           const unsigned char ay_registers[16]) {
+unsigned int zx48_save_z80_mode(unsigned char *file, unsigned int capacity,
+                                const unsigned char memory[65536],
+                                const unsigned char banks[8][16384],
+                                const z80 *cpu, unsigned char border,
+                                int mode128, int mode_plus2, int mode16k,
+                                int mode_plus3, unsigned char port1ffd,
+                                int ay_present, int ay_fuller,
+                                unsigned char paging,
+                                unsigned char ay_selected,
+                                const unsigned char ay_registers[16]) {
     unsigned int pages = mode128 ? 8u : 3u;
-    unsigned int length = 86u + pages * (3u + PAGE_SIZE);
+    unsigned int extra = mode_plus3 ? 55u : 54u;
+    unsigned int header = 32u + extra;
+    unsigned int length = header + pages * (3u + PAGE_SIZE);
     if (!file || !memory || !banks || !cpu || !ay_registers ||
         capacity < length) return 0;
-    for (unsigned int i = 0; i < 86u; ++i) file[i] = 0;
+    if (mode16k && (mode128 || mode_plus2 || mode_plus3)) return 0;
+    for (unsigned int i = 0; i < header; ++i) file[i] = 0;
     file[0] = cpu->a;
     file[1] = flags_byte(cpu);
     file[2] = cpu->c; file[3] = cpu->b;
@@ -326,15 +359,17 @@ unsigned int zx48_save_z80(unsigned char *file, unsigned int capacity,
     file[27] = cpu->iff1 ? 1u : 0u;
     file[28] = cpu->iff2 ? 1u : 0u;
     file[29] = cpu->interrupt_mode & 3u;
-    put_word(file, 30, 54u); /* Version 3 extended header. */
+    put_word(file, 30, extra); /* Version 3 extended header. */
     put_word(file, 32, cpu->pc);
-    file[34] = mode_plus2 ? 12u : mode128 ? 4u : 0u;
+    file[34] = mode_plus3 ? 7u : mode_plus2 ? 12u : mode128 ? 4u : 0u;
     file[37] = 1u; /* Emulate all bits of the R register. */
+    if (mode16k) file[37] |= 0x80u;
     unsigned int quarter = mode128 ? 17727u : 17472u;
     unsigned int phase = (unsigned int)(cpu->cyc % (4u * quarter));
     put_word(file, 55, quarter - 1u - phase % quarter);
     file[57] = (unsigned char)(((phase / quarter) + 3u) & 3u);
     if (mode128) file[35] = paging & 0x3fu;
+    if (mode_plus3) file[86] = port1ffd;
     if (mode128 || ay_present || ay_fuller) {
         file[37] |= 4u;
         file[38] = ay_selected & 15u;
@@ -342,7 +377,7 @@ unsigned int zx48_save_z80(unsigned char *file, unsigned int capacity,
             file[39 + i] = ay_registers[i];
     }
     if (ay_fuller) file[37] |= 0x40u;
-    unsigned int offset = 86u;
+    unsigned int offset = header;
     if (mode128) {
         for (unsigned int bank = 0; bank < 8u; ++bank)
             offset = write_page(file, offset, bank + 3u, banks[bank]);
@@ -352,4 +387,16 @@ unsigned int zx48_save_z80(unsigned char *file, unsigned int capacity,
         offset = write_page(file, offset, 5u, memory + 0xc000u);
     }
     return offset;
+}
+
+unsigned int zx48_save_z80(unsigned char *file, unsigned int capacity,
+                           const unsigned char memory[65536],
+                           const unsigned char banks[8][16384],
+                           const z80 *cpu, unsigned char border, int mode128,
+                           int mode_plus2, int ay_present, int ay_fuller,
+                           unsigned char paging, unsigned char ay_selected,
+                           const unsigned char ay_registers[16]) {
+    return zx48_save_z80_mode(file, capacity, memory, banks, cpu, border,
+                              mode128, mode_plus2, 0, 0, 0, ay_present,
+                              ay_fuller, paging, ay_selected, ay_registers);
 }
