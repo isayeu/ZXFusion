@@ -89,6 +89,8 @@ else
   CPU="max"
 fi
 
+NET_EXTRA="${ZXFUSION_NET_EXTRA:-}"
+
 QEMU_ARGS=(
   -machine "q35,accel=$ACCEL,pcspk-audiodev=pcspk"
   -cpu "$CPU"
@@ -96,7 +98,7 @@ QEMU_ARGS=(
   -m 2048
   -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
   -drive "if=pflash,format=raw,file=$OVMF_VARS"
-  -nic "user,model=e1000,hostfwd=udp:127.0.0.1:${NET_HOST_PORT}-:2307,hostfwd=tcp:127.0.0.1:${NET_HOST_PORT}-:2307,hostfwd=tcp:127.0.0.1:${SSH_HOST_PORT}-:2322,hostfwd=tcp:127.0.0.1:${SSH_REMOTE_HOST_PORT}-:24443,hostfwd=tcp:127.0.0.1:${SSH_REMOTE_DYNAMIC_HOST_PORT}-:30000"
+  -nic "user,model=e1000${NET_EXTRA},hostfwd=udp:127.0.0.1:${NET_HOST_PORT}-:2307,hostfwd=tcp:127.0.0.1:${NET_HOST_PORT}-:2307,hostfwd=tcp:127.0.0.1:${SSH_HOST_PORT}-:2322,hostfwd=tcp:127.0.0.1:${SSH_REMOTE_HOST_PORT}-:24443,hostfwd=tcp:127.0.0.1:${SSH_REMOTE_DYNAMIC_HOST_PORT}-:30000"
   -serial "file:$SERIAL_LOG"
   -debugcon "file:$DEBUG_LOG"
   -global isa-debugcon.iobase=0xe9
