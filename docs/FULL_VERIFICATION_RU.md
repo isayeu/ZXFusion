@@ -58,11 +58,12 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img ./scripts/run-qemu.sh
   `build/ZXFusion-verify.img`, `build/KERNEL.BIN`, `build/BASIC.ELF`,
   `build/ZXFM.ELF`, `build/ZX48.ELF` и `build/SSHD.ELF`.
 - [ ] **H-02 — криптография.** `make test-crypto` завершает все проверки с
-  кодом 0.
+  кодом 0, включая NIST-векторы AES-GCM.
 - [ ] **H-03 — протокол SSH.** `make test-sshd` завершается с кодом 0.
 - [ ] **H-04 — BASIC.** `make test-basic-numeric test-basic-snake
   test-basic-space` завершается с кодом 0. `test-basic-numeric` также
-  проверяет, что `BEEP 0.125,0` преобразуется в 125000 мкс. Для двух последних
+  проверяет, что `BEEP 0.125,0` преобразуется в 125000 мкс, и покрывает
+  вывод `CAT` и разбор `MOVE`. Для двух последних
   нужны исходные `vdisk/SNAKE10.TAP` и `vdisk/SPACE10.TAP`; их происхождение
   описано в `vdisk/TAP_SOURCES.TXT`. При отсутствии файла ставьте «пропущено»,
   а не «пройдено».
@@ -71,7 +72,8 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img ./scripts/run-qemu.sh
 - [ ] **H-06 — диагностическое приложение FPU.** При проверке сохранения
   регистров выполните `make fpu-context-app` и
   `cp build/FPUTEST.ELF vdisk/FPUTEST.ELF` до запуска ВМ. Файл из прежней
-  сборки не подтверждает текущий код.
+  сборки не подтверждает текущий код. Приложение также проверяет, что
+  CPUID.1:ECX.OSXSAVE сброшен, то есть AVX/XSAVE не входит в ABI.
 - [ ] **H-07 — аудио ZX48 на хосте.** `make test-ay-mixer test-ay-stream
   test-beeper-mixer test-zx48-audio` завершается с кодом 0.
 - [ ] **H-08 — waveform ZX48 на хосте.** `make test-zx48-pulse
@@ -146,8 +148,50 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img ./scripts/run-qemu.sh
   личными данными.
 - [ ] **K-07 — контекст FPU.** Со свежим `FPUTEST.ELF` в VDisk выполните
   `RUN /MNT/VDISK/FPUTEST.ELF` при работающем SSHD. Ожидается `FPU CONTEXT
-  PASS: LAZY FAULT, IRQ, SYSCALL, SLEEP`, а не `FPU CONTEXT FAIL` или
-  исключение ядра.
+  PASS: LAZY FAULT, IRQ, SYSCALL, SLEEP, AVX OFF`, а не `FPU CONTEXT FAIL`
+  или исключение ядра; тест также проверяет OSXSAVE=0.
+- [ ] **K-08 — ACPI shutdown/reboot и HPET.** В локальной оболочке выполните
+  `reboot`: ВМ должна перезагрузиться и снова дойти до `ZX>`. Затем выполните
+  `shutdown` (или `poweroff`): QEMU должен завершиться. Автоматически:
+  `python3 scripts/test-acpi-vm.py` — ожидается
+  `{"case": "acpi-power", "reboot": true, "poweroff": true, "boots": 2, "hpet": true}`
+  и `ACPI power VM: 1 case passed`; в debug-журнале должно быть
+  `ZX Fusion: ACPI tables found; poweroff ready; reset register ready; HPET ready`
+  и `ZX Fusion: HPET timer active at 100 Hz`.
+- [ ] **K-09 — SMEP/SMAP и доступ к памяти пользователя.** Автоматически:
+  `python3 scripts/test-security-vm.py` — ожидается
+  `{"case": "security", "smep": true, "smap": true, "user_syscalls": true}`
+  и `Security VM: 1 case passed`; в debug-журнале должны быть
+  `ZX Fusion: SMEP enabled in CR4` и `ZX Fusion: SMAP enabled in CR4`, а
+  `HELLO.ELF` должен завершиться штатно (`user application pages released`),
+  без `user fault recovered`. На CPU без SMEP/SMAP это проверяется только
+  документированием ограничения; `scripts/test-security-vm.py` рассчитан на
+  QEMU/OVMF с `-cpu max`.
+- [ ] **K-10 — argv/env процессов.** Автоматически:
+  `python3 scripts/test-args-vm.py` — ожидается
+  `{"case": "argv-env", "argv": ["/usr/bin/args.elf", "alpha", "beta"],
+  "env": ["HOME=/HOME", "PATH=/USR/BIN", "USER=zx"]}` и
+  `Process argv/env VM: 1 case passed`. Приложение `ARGS.ELF` должно записать
+  `/HOME/ARGS.TXT` с `ARGV:` и `ENV:`. В полном OpenSSH-прогоне
+  `scripts/sshd-check.py` дополнительно проверяет
+  `run /USR/BIN/ARGS.ELF alpha beta`.
+- [ ] **K-11 — восемь process slots.** Автоматически:
+  `python3 scripts/test-process-slots-vm.py` — ожидается
+  `{"case": "process-slots", "spawned": 7, "slots": 8}` и
+  `Process slots VM: 1 case passed`. Приложение `SLOTS.ELF` должно записать
+  `/HOME/SLOTS.TXT` со строкой `SPAWNED 7`.
+- [ ] **K-12 — wait/join, exit status и kill.** Автоматически:
+  `python3 scripts/test-wait-vm.py` — ожидается
+  `{"case": "wait-kill", "exit7": true, "any": true, "killed": true,
+  "badwait": true}` и `Process wait/kill VM: 1 case passed`. Приложение
+  `WAITTEST.ELF` должно записать `/HOME/WAIT.TXT` с `EXIT7=1`, `ANY=1`,
+  `KILL=1`, `KILLSTATUS=1`, `BADWAIT=1`.
+- [ ] **K-13 — приоритеты процессов.** Автоматически:
+  `python3 scripts/test-priority-vm.py` — ожидается
+  `{"case": "priority", "default": true, "self": true, "inherit": true,
+  "child": true, "invalid": true}` и `Process priority VM: 1 case passed`.
+  Приложение `PRIOTEST.ELF` должно записать `/HOME/PRIO.TXT` с `DEFAULT=1`,
+  `SELF=1`, `INHERIT=1`, `CHILD=1`, `INVALID=1`.
 
 Журналы хоста: `build/qemu-serial.log` и `build/qemu-debug.log`; путь можно
 изменить через `ZXFUSION_SERIAL_LOG` и `ZXFUSION_DEBUG_LOG`. QMP-сокет
@@ -171,11 +215,17 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img ./scripts/run-qemu.sh
 ```text
 mkdir /HOME/VERIFY
 cp /MNT/VDISK/README.TXT /HOME/VERIFY/README.TXT
+cp /MNT/VDISK/README.TXT /HOME/VERIFY/README.TXT
 mv /HOME/VERIFY/README.TXT /HOME/VERIFY/MOVED.TXT
 cat /HOME/VERIFY/MOVED.TXT
 rm /HOME/VERIFY/MOVED.TXT
 rm /HOME/VERIFY
 ```
+
+`cp` и `mv` должны успешно заменять существующий файл назначения; каталоги и
+копирование файла на себя отклоняются. Автоматически это проверяет
+`python3 scripts/test-shell-overwrite-vm.py` — ожидается
+`{"case": "shell-overwrite", "cp": "overwritten", "mv": "overwritten"}`.
 - [ ] **F-05 — защита тома.** Попытка создать или удалить файл в
   `/MNT/VDISK` завершается отказом; исходные файлы доступны после отказа.
 - [ ] **F-06 — границы формата.** Проверяйте только имена FAT 8.3; длинные
@@ -190,16 +240,30 @@ rm /HOME/VERIFY
   Enter открывает каталог; Backspace переходит к родителю; R обновляет список.
 - [ ] **M-02 — просмотр и сведения.** F3 показывает текстовый файл; F9
   показывает тип и размер, а для каталога — суммарный размер вложенных файлов;
-  прокрутка работает в каталоге длиннее видимой области. Автоматически:
+  прокрутка работает в каталоге длиннее видимой области. F3 должен открывать
+  текстовый файл больше 256 KiB и показывать его первые 19 строк через
+  потоковое чтение. Автоматически:
   `python3 scripts/test-zxfm-size-vm.py` — ожидается
   `{"case": "zxfm-size", "directory": "DIR", "bytes": 600, "golden": "SIZE.PPM"}`
   и `ZXFM aggregate directory size VM: 1 case passed`.
+  `python3 scripts/test-zxfm-view-vm.py` — ожидается
+  `{"case": "zxfm-view", "file": "LARGE.TXT", "bytes": 324000, "golden": "VIEW.PPM"}`
+  и `ZXFM large-file viewer VM: 1 case passed`.
 - [ ] **M-03 — изменение файлов.** F2 переименовывает, F5 копирует, F6
   перемещает, F7 создаёт каталог, F8 удаляет после подтверждения. Проверяйте
-  фактические имена в `ls` после выхода. Проверяйте отказ при существующем
-  имени назначения и при записи в `/MNT/VDISK`.
-- [ ] **M-04 — групповые операции.** Space отмечает файл, A отмечает все,
-  I инвертирует, U снимает отметки; F5/F6 действуют на отмеченные файлы.
+  фактические имена в `ls` после выхода. При существующем имени назначения
+  проверяйте запрос `OVERWRITE EXISTING FILE?`: Y перезаписывает, N/ESC
+  пропускает файл; каталоги не перезаписываются. Запись в `/MNT/VDISK`
+  по-прежнему отклоняется. Автоматически:
+  `python3 scripts/test-zxfm-overwrite-vm.py` — ожидается
+  `{"case": "zxfm-overwrite", "copy": "confirmed", "keep": "declined", "move": "confirmed"}`.
+- [ ] **M-04 — групповые операции и сохранение отметок.** Space отмечает файл,
+  A отмечает все, I инвертирует, U снимает отметки; F5/F6 действуют на
+  отмеченные файлы. После выхода и повторного запуска ZXFM пути панелей,
+  выбор и отметки должны восстановиться из `/HOME/ZXFM.STA`; автоматически:
+  `python3 scripts/test-zxfm-marks-vm.py` — ожидается
+  `{"case": "zxfm-marks", "mark": "MARK1.TXT", "state": "ZXFM.STA"}`
+  и `ZXFM marks persistence VM: 1 case passed`.
 - [ ] **M-05 — возврат из BASIC.** Откройте `.BAS` через Enter, затем
   введите `EXIT` в BASIC. ZXFM должен восстановить оба пути и выбранный файл.
 - [ ] **M-06 — предохранители и рекурсивное удаление.** В
@@ -220,8 +284,46 @@ rm /HOME/VERIFY
 - [ ] **M-09 — редактор F4.** В `/HOME` откройте текстовый файл через F4,
   измените текст, сохраните через F2 и выйдите через Esc; проверьте файл.
   Проверьте также запрос при несохранённых изменениях, отказ сохранения в
-  `/MNT/VDISK` и отклонение бинарного/не-ASCII файла. Автоматически:
+  `/MNT/VDISK` и отклонение бинарного/не-ASCII файла. F8 должен сохранить
+  копию под новым 8.3 именем, переключить активный путь и не менять исходный
+  файл; при существующем имени назначения появляется подтверждение. Ctrl+Z
+  должен отменять, а Ctrl+Y повторять вставку, удаление и замену символа.
+  Shift+стрелки должны выделять текст, Ctrl+Insert — копировать, Shift+Insert —
+  вставлять, Shift+Delete — вырезать; ввод поверх выделения заменяет его. Для
+  файла `.BAS` ключевые слова должны быть жёлтыми, строки в кавычках — голубыми,
+  а комментарии `REM`/апостроф — зелёными.
+  Автоматически:
   `python3 scripts/test-zxfm-editor-vm.py` — ожидается 1 case passed.
+  `python3 scripts/test-zxfm-saveas-vm.py` — ожидается
+  `{"case": "zxfm-saveas", "source": "EDIT.TXT", "copy": "COPY.TXT", "bytes": 12}`
+  и `ZXFM editor Save As VM: 1 case passed`.
+  `python3 scripts/test-zxfm-undo-vm.py` — ожидается
+  `{"case": "zxfm-undo", "file": "EDIT.TXT", "bytes": 11, "undo": true, "redo": true}`
+  и `ZXFM editor undo/redo VM: 1 case passed`.
+  `python3 scripts/test-zxfm-selection-vm.py` — ожидается
+  `{"case": "zxfm-selection", "file": "EDIT.TXT", "bytes": 7, "clipboard": true}`
+  и `ZXFM editor selection/clipboard VM: 1 case passed`.
+  `python3 scripts/test-zxfm-syntax-vm.py` — ожидается
+  `{"case": "zxfm-syntax", "file": "SYNTAX.BAS", "golden": "SYNTAX.PPM"}`
+  и `ZXFM BASIC syntax highlighting VM: 1 case passed`.
+- [ ] **M-10 — меню действий.** F10 открывает `ACTIONS`; стрелки меняют
+  подсветку, Enter запускает выбранное действие, Esc закрывает меню. Выбор
+  INFO для каталога должен показать тот же модал, что и F9. Автоматически:
+  `python3 scripts/test-zxfm-menu-vm.py` — ожидается
+  `{"case": "zxfm-menu", "menu": "MENU.PPM", "info": "SIZE.PPM"}` и
+  `ZXFM action menu VM: 1 case passed`.
+- [ ] **M-11 — PLAYWAV OGG: rates и каналы.** Автоматически:
+  `python3 scripts/test-playwav-ogg-vm.py` — ожидаются кейсы
+  `ogg-44k-mono`, `ogg-48k-stereo`, `ogg-8k-stereo`, `ogg-44k-6ch`,
+  `ogg-44k-chained` и `zxfm-ogg`; у `ogg-8k-stereo` должно быть
+  `channels=2`, `rate=8000`, у `ogg-44k-6ch` — `channels=6`, `rate=44100`,
+  у `ogg-44k-chained` — `frames=88200`, у всех `mismatches=0`, итог —
+  `PLAYWAV OGG VM: shell playback and ZXFM launch passed`.
+- [ ] **M-12 — F4-редактор файлов больше 256 KiB.** Автоматически:
+  `python3 scripts/test-zxfm-large-editor-vm.py` — ожидается
+  `{"case": "large-edit", "file": "LARGE.TXT", "bytes": 327681,
+  "saved": true}` и `ZXFM large editor VM: 1 cases passed`. Файл 320 KiB
+  редактируется через F4 с буфером 2 MiB и сохраняется через F2.
 
 ## 6. BASIC: язык, экран, звук и TAP
 
@@ -437,11 +539,24 @@ ssh -p 2322 zx@127.0.0.1
 команды, аутентификацию, SFTP/SCP, несколько каналов и переустановку ключей;
 для проверки входа по ключу передайте `--identity` с соответствующим ключом.
 
-- [ ] **N-01 — Ethernet.** `net` сообщает MAC, `ping 10.0.2.2` получает
-  ответ, TCP и UDP статус отвечают через 2307.
+- [ ] **N-01 — Ethernet.** `net` сообщает MAC, текущие IP/MASK/GATEWAY/DNS и
+  источник адреса (`DHCP` или `STATIC`), `ip -c a` показывает link/address,
+  `ip route` — default/on-link, `ping 10.0.2.2` получает ответ, TCP и UDP
+  статус отвечают через 2307. `ping ya.ru` должен разрешить DNS-имя и получить
+  ответ. Автоматически DHCP и маршрутизацию проверяет
+  `python3 scripts/test-net-dhcp-vm.py` — ожидается
+  `{"case": "net-dhcp", "lease": "192.168.77.90", "routing": "on-link/default"}`
+  и `Network DHCP VM: 1 case passed`.
+  Конфигурацию `/ETC/NETWORK.CFG`, фоновое продление и истечение аренды
+  проверяет `python3 scripts/test-net-config-vm.py` — ожидается
+  `{"case": "net-config", "static": "192.168.80.90", "dhcp": "192.168.80.90", "dns_override": "192.168.80.53", "renew_seconds": 3, "lease_expiry": true}`
+  и `Network config VM: 4 cases passed`.
 - [ ] **N-02 — SSH в фоне.** Сервис доступен сразу после загрузки,
   локальная оболочка остаётся интерактивной, `sshd status` отражает состояние.
-- [ ] **N-03 — OpenSSH.** `sshd-check.py` проходит все применимые проверки;
+- [ ] **N-03 — OpenSSH.** `sshd-check.py` проходит все применимые проверки,
+  включая сеансы AES-128-GCM/AES-256-GCM и rekey на 16 KiB, потоковый `cat`
+  текстового файла больше 32 KiB, `FSETSTAT` resize, перезапись существующих
+  файлов командами `cp`/`mv`, файловые и рекурсивные передачи `scp -O`;
   ручной SSH-вход открывает `zx>` без ошибки протокола.
 - [ ] **N-04 — удалённая оболочка.** Через SSH проверьте `help`, `pwd`,
   `cd /`, `ls /USR/BIN`, `cat /MNT/VDISK/README.TXT`, `HELLO`, `BASIC`,
@@ -450,7 +565,9 @@ ssh -p 2322 zx@127.0.0.1
 - [ ] **N-05 — файловые операции.** В гостевой `/HOME` проверьте создание,
   чтение, переименование и удаление тестового файла через SSH/SFTP; убедитесь,
   что `/MNT/VDISK` остаётся read-only. Скрипт проверяет также побайтовый
-  обмен SFTP, включая файл >32 KiB, и `scp`.
+  обмен SFTP, включая файл >32 KiB, изменение размера через `FSETSTAT`, `scp`
+  и legacy `scp -O` (в том числе загрузку в существующий `/HOME` и рекурсивную
+  передачу каталога с вложенным подкаталогом).
 - [ ] **N-06 — защита учётных данных.** Попытки прочитать
   `/ETC/SSH/HOSTKEY` и `/ETC/SSH/PASSWORD` через SSH завершаются отказом;
   после отказа сервис продолжает работать.

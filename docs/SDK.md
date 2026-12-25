@@ -25,16 +25,35 @@ void zx_main(void) {
 }
 ```
 
-Applications are freestanding: there is no hosted C library, heap, command-line
-argument vector, or process environment yet. Apps execute at CPL3 in a private CR3;
+Applications are freestanding: there is no hosted C library or heap yet. Apps
+execute at CPL3 in a private CR3;
 their ELF and stack pages are user-accessible, while kernel mappings are
-supervisor-only. A 100 Hz PIT scheduler preempts user processes in round-robin
+supervisor-only. A 100 Hz HPET/PIT scheduler preempts user processes in round-robin
 order. `zx_spawn` loads another ELF app into an independent address space;
 `zx_yield` and `zx_sleep` let an app cooperate with the scheduler. The system
-currently supports four processes total. Process output and input share the
-single system console, and there is no priority, wait/join, or kill API yet. A
+currently supports eight processes total. Process output and input share the
+single system console. `zx_wait` waits for a child and returns its exit status;
+`zx_kill` terminates a direct child. Process priorities are available. A
 CPU exception from CPL3 terminates that process and reclaims its pages. The
 shell resumes after the last process exits or faults.
+
+Every process has a double-NUL-terminated argv vector (`argv[0]` is the
+application path) and a double-NUL-terminated environment vector. The default
+environment is `HOME=/HOME`, `PATH=/USR/BIN`, `USER=zx`; a null environment on
+spawn inherits the caller's vector. `zx_spawn_args` and the shell/SSHD `run`
+commands pass additional arguments. The `ARGS.ELF` demo writes both vectors to
+`/HOME/ARGS.TXT`.
+
+Children are associated with the process that spawned them. Exit results are
+queued in the parent, so a child may finish before the parent calls `zx_wait`.
+`zx_process_status.kind` is `ZX_PROCESS_STATUS_EXITED`, `KILLED`, or `FAULTED`;
+`value` carries the exit code or fault vector. `zx_kill` accepts only a direct
+child.
+
+Process priorities range from 0 to `ZX_PRIORITY_MAX` (7); higher values run
+first, with round-robin ordering among equal priorities. Children inherit the
+parent's priority. `zx_set_priority`/`zx_get_priority` accept pid 0 for the
+caller, or the caller's own PID/direct-child PID.
 
 ## Current calls
 
@@ -57,19 +76,31 @@ consumer when every short press matters.
 | Function | Syscall | Behavior |
 | --- | ---: | --- |
 | `int zx_write(const char *text, zx_size_t length)` | 1 | Writes one console record, up to 95 bytes. Returns `0` on success or `-1` for an invalid range/length. |
-| `void zx_exit(void)` | 2 | Terminates the current process; the shell resumes when all processes from the launch have ended. |
+| `void zx_exit(void)` | 2 | Terminates the current process with exit code 0; the shell resumes when all processes from the launch have ended. |
+| `void zx_exit_status(int status)` | 2 | Terminates the current process with a supplied exit status. |
 | `int zx_get_key(void)` | 3 | Non-blocking key read. Returns ASCII, `\n`, `\b`, `ZX_KEY_*` editing/arrow/function constants, or `0` when the queue is empty. |
 | `int zx_inkey(void)` | 27 | Returns a held printable key without consuming it only when exactly one non-modifier key is down; returns `0` when none, a non-printing key, or multiple keys are held. PC arrows are represented by Spectrum cursor digits `5`–`8`. |
 | `int zx_check_break(void)` | 28 | Consumes pending keyboard scans and reports whether Ctrl+C was pressed. |
-| `int zx_beep(unsigned int frequency_hz, unsigned int ticks)` | 26 | Plays a blocking PC-speaker tone; time is measured in 100 Hz PIT ticks. |
-| `int zx_beep_us(unsigned int frequency_hz, unsigned int microseconds)` | 91 | Plays a blocking PC-speaker tone with a rounded-up microsecond duration; uses the PIT sub-tick counter. |
+| `int zx_beep(unsigned int frequency_hz, unsigned int ticks)` | 26 | Plays a blocking PC-speaker tone; time is measured in 100 Hz system ticks. |
+| `int zx_beep_us(unsigned int frequency_hz, unsigned int microseconds)` | 91 | Plays a blocking PC-speaker tone with a rounded-up microsecond duration; uses the HPET/PIT sub-tick clock. |
 | `int zx_tone(unsigned int frequency_hz)` | 77 | Sets a nonblocking 20–20,000 Hz PC-speaker tone; `0` stops the caller's tone. Another process cannot take over an active tone. Exit or fault releases it. |
 | `int zx_gfx_read_byte(unsigned int address)` | 70 | Reads one byte from the virtual Spectrum bitmap (16384–22527), attribute (22528–23295), or UDG (65368–65535) region. Returns `-1` outside those ranges. |
 | `void zx_yield(void)` | 38 | Gives up the current time slice at the next 100 Hz timer tick. |
-| `int zx_sleep(unsigned long ticks)` | 39 | Sleeps for up to 360,000 PIT ticks (one hour); returns after a timer wakeup. |
-| `int zx_spawn(const char *path)` | 40 | Starts an ELF app from a FAT16 path in a separate address space. Returns its PID or `-1`; four processes total including the shell-launched app. |
+| `int zx_sleep(unsigned long ticks)` | 39 | Sleeps for up to 360,000 system ticks (one hour); returns after a timer wakeup. |
+| `int zx_spawn(const char *path)` | 40 | Starts an ELF app from a FAT16 path in a separate address space. Returns its PID or `-1`; eight processes total including the shell-launched app. |
+| `int zx_spawn_args(const char *path, const char *arguments, const char *environment)` | 101 | Spawns an app with an extra double-NUL-terminated argv vector and optional environment; a null environment inherits the caller's. |
+| `int zx_spawn_pty_args(const char *path, unsigned int terminal, const char *arguments, const char *environment)` | 102 | SSHD-only PTY variant of `zx_spawn_args`; attaches the child to an owned SSH terminal. |
+| `int zx_wait(int pid, zx_process_status *status)` | 103 | Blocks until a direct child (or any child for `pid == 0`) exits, then returns its PID and fills `kind` (`EXITED`, `KILLED`, `FAULTED`) and `value`. Returns `-1` if no such child exists. |
+| `int zx_kill(int pid)` | 104 | Terminates a direct child. Returns `0` on success or `-1` for a non-child, already-exited, or current process. |
+| `int zx_set_priority(int pid, int priority)` | 105 | Sets a priority in 0..7 for the caller or a direct child. Returns `0` or `-1`. |
+| `int zx_get_priority(int pid)` | 106 | Returns the priority of the caller or a direct child, or `-1`. |
+| `int zx_get_argv(char *buffer, zx_size_t capacity)` | 99 | Copies this process's double-NUL-terminated argv vector (including `argv[0]`) and returns its byte count, or `-1` if the buffer is too small. |
+| `int zx_get_env(char *buffer, zx_size_t capacity)` | 100 | Copies this process's double-NUL-terminated environment vector and returns its byte count, or `-1` if the buffer is too small. |
 | `int zx_get_pid(void)` | 41 | Returns the current process identifier. |
 | `int zx_net_poll(void)` | 42 | Processes up to four queued network frames; cooperative network apps should call this while waiting for I/O. `zx_yield()` also polls before giving up its time slice. |
+| `int zx_dns_resolve(const unsigned char *hostname, unsigned int hostname_length, unsigned char address[4])` | 62 | Resolves a length-delimited DNS hostname to IPv4; names are limited to 253 bytes. |
+| `int zx_ping(const unsigned char address[4])` | 63 | Sends one ICMP echo request and returns the round-trip time in system ticks, or `-1`. |
+| `int zx_net_get_config(zx_net_config *config)` | 98 | Copies the current IPv4 address, netmask, gateway, DNS, MAC, prefix length and DHCP-source flag into a caller-provided `zx_net_config`. |
 | `int zx_tcp_listen(unsigned short port)` | 43 | Starts one nonblocking TCP listener owned by the calling process. Port 2307 is reserved for the read-only status service. |
 | `int zx_tcp_accept(void)` | 44 | Legacy API: returns `1` for a new connection, `0` while waiting, or `-1` on error. Use the handle API for multiple clients. |
 | `int zx_tcp_receive(unsigned char *buffer, unsigned int capacity)` | 45 | Legacy receive from the first accepted connection; returns `0` when empty and `-2` at peer EOF. |
@@ -81,6 +112,10 @@ consumer when every short press matters.
 | `int zx_tcp_close_connection(unsigned int handle)` | 51 | Starts graceful FIN shutdown after queued data is acknowledged. The handle stops accepting sends immediately; the kernel keeps the slot through FIN acknowledgment and a two-second TIME_WAIT. The listener remains active. |
 | `int zx_random(unsigned char *buffer, unsigned int length)` | 52 | Fills 1–256 writable bytes from CPU RDRAND. Returns `0` or `-1`; fails when unsupported or after ten unsuccessful instruction retries, with no predictable fallback. |
 
+`zx_net_config` is a packed 30-byte structure declared in `src/abi/syscall.h`;
+`prefix` is the IPv4 prefix length and `dhcp` is 1 when the address came from
+the boot-time DHCP lease, 0 for the static fallback.
+
 The optional HMAC-DRBG in `src/user/crypto/hmac_drbg.h` seeds from `zx_random`,
 limits generated output to 64 KiB per call, and reseeds after 1 MiB. Add both
 `sha256-user.o` and `hmac-drbg-user.o` when linking an application that uses it.
@@ -90,9 +125,9 @@ default. Set `ZXFUSION_AUDIO_DRIVER=pipewire` (or `alsa`, `sdl`) to select a
 different host backend; `none` disables host audio output. For diagnostics,
 `ZXFUSION_AUDIO_DRIVER=wav` records QEMU output to `build/qemu-audio.wav`;
 `ZXFUSION_AUDIO_WAV` overrides that path.
-| `unsigned long zx_ticks(void)` | 13 | Returns the 100 Hz PIT tick counter. |
+| `unsigned long zx_ticks(void)` | 13 | Returns the 100 Hz system tick counter. |
 | `int zx_put_char(int character)` | 4 | Echoes one printable character, Backspace, or Enter in the app console. |
-| `int zx_read_file(const char *path, char *buffer, zx_size_t capacity)` | SDK over 81–85; legacy ABI 5 | Reads a complete file, up to 256 KiB; link `file-io-user.o`. |
+| `int zx_read_file(const char *path, char *buffer, zx_size_t capacity)` | SDK over 81–85; legacy ABI 5 | Reads a complete file, up to 2 MiB; link `file-io-user.o`. |
 | `int zx_write_file(const char *path, const char *buffer, zx_size_t length)` | 6 | Replaces an existing, equally sized `.BAS` or `.DAT` file in `/HOME`. |
 | `int zx_gfx_mode(int enabled)` | 7 | Enters the ZX graphics screen or returns to the shell display. |
 | `int zx_gfx_clear(void)` | 8 | Clears the ZX screen using the current ink and paper colors. |
@@ -108,8 +143,12 @@ returned length excludes the null terminator. The current implementation waits
 by polling, so apps should call it only while they own the foreground console.
 
 The syscall number is passed in `RAX`; arguments use the x86-64 System V
-registers (`RDI`, `RSI`). Apps enter the kernel with `int 0x80`. ABI constants
+registers (`RDI`, `RSI`, `RDX`, `RCX`, up to four arguments). Apps enter the
+kernel with `int 0x80`. ABI constants
 and the version marker are shared through `src/abi/syscall.h`.
+The argv/env calls, wait/kill/exit-status and priority support, plus the
+eight-process table, are ABI v2 additions; `ZXOS_ABI_VERSION` remains 1 until
+the shared heap is complete.
 
 `BASIC.ELF` implements a compact ZX-style BASIC with numbered program lines.
 Lines can contain `LET A=expression`, `INPUT A`, `PRINT expression`,
@@ -151,8 +190,12 @@ It returns up to 32 entries with 8.3 display names and a directory flag. The
 on a writable VFS volume; a source file may come from `/MNT/VDISK`. `zx_move_file`
 moves an existing entry between directories on the same volume without copying
 the data, or copies then deletes for a move between writable volumes. A failed
-cross-volume deletion can leave both copies; this operation is not atomic. Both calls fail if the destination name already exists. The VDisk is
-read-only. Full-screen text applications can call `zx_console_clear` to clear
+cross-volume deletion can leave both copies; this operation is not atomic. Both calls fail if the destination name already exists. The VDisk is read-only.
+`zx_copy_file_overwrite` (syscall 95) and `zx_move_file_overwrite` (syscall 96)
+replace an existing destination file and are used by shell `cp`/`mv`; they reject
+directory destinations and copies/moves onto the same path. Same-volume
+overwrite moves delete the old destination before moving, so they are not atomic
+either. Full-screen text applications can call `zx_console_clear` to clear
 the app display area, `zx_console_rows` to query the usable row count, and
 `zx_console_draw_at` to paint colored text spans at checked cell coordinates.
 The row count excludes the system header and shell prompt, so text apps can
@@ -169,8 +212,10 @@ screen is enlarged with nearest-neighbor pixels and centered in the framebuffer.
 The SDK provides the same screen to native apps. `zx_get_key` also returns
 `ZX_KEY_UP`, `ZX_KEY_DOWN`, `ZX_KEY_LEFT`, `ZX_KEY_RIGHT`, `ZX_KEY_HOME`,
 `ZX_KEY_END`, `ZX_KEY_PAGEUP`, `ZX_KEY_PAGEDOWN`, `ZX_KEY_DELETE`,
-`ZX_KEY_INSERT`, `ZX_KEY_ESCAPE`, `ZX_KEY_F2` through `ZX_KEY_F9`, and
-`ZX_KEY_BREAK`.
+`ZX_KEY_INSERT`, `ZX_KEY_ESCAPE`, `ZX_KEY_F2` through `ZX_KEY_F10`, and
+`ZX_KEY_BREAK`. Shifted arrows return `ZX_KEY_SHIFT_UP/DOWN/LEFT/RIGHT`;
+Ctrl+Insert, Shift+Delete and Shift+Insert return `ZX_KEY_COPY`, `ZX_KEY_CUT`
+and `ZX_KEY_PASTE`.
 For raster border effects, `zx_gfx_border_raster(lines, right, first_line,
 total_lines)` (syscall 91) submits one border colour per Spectrum scanline and
 a separate right-border colour for each of the 192 visible lines; the kernel
@@ -227,7 +272,7 @@ queues a normalized `.WAV`, `.OGG` or `.STC` path for the next PLAYWAV launch
 and `zx_playwav_take_path()` (syscall 90) consumes it once. The shell's
 `PLAYWAV [PATH]` command sets that startup path directly and otherwise selects
 `/MNT/VDISK/PCMTEST.WAV`. PLAYWAV decodes Ogg Vorbis with the bundled fixed-point
-Tremor decoder (mono/stereo, 22.05/44.1/48 kHz, seekable single-stream files),
+Tremor decoder (1-8 channels, 8-192 kHz, same-format chained seekable files),
 plays integer PCM 8/16/24/32-bit and 32-bit IEEE-float WAV files (including
 `WAVE_FORMAT_EXTENSIBLE`), plays STC Sound Tracker modules through a native
 50 Hz AY engine ported from ReVerieTracker, and sends the same mono 44.1 kHz
@@ -258,6 +303,9 @@ and SSHD use handles through `zx_read_file`; atomic replacement remains separate
   even after seek. A call transfers at most `ZX_FILE_IO_MAX` (65536) bytes.
 - `zx_file_seek(fd, offset, whence)` (84): new signed 64-bit position or -1.
   Whence is `ZX_SEEK_SET`, `ZX_SEEK_CUR`, `ZX_SEEK_END`; no seeking past EOF.
+- `zx_file_resize(fd, size)` (97): zero or -1. Changes the file length, growing
+  with zero bytes or truncating; requires a writable handle and no other open
+  handle to the same file. Resize is not transactional.
 - `zx_file_close(fd)` (85): zero or -1. Handles belong to the calling process;
   there are 8 per process and 32 globally, automatically reclaimed on exit.
 

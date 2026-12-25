@@ -367,6 +367,52 @@
       файлы в подкаталогах; при достижении лимита 512 записей показывается
       `SIZE: UNAVAILABLE`. Добавлен `scripts/test-zxfm-size-vm.py` с
       golden-фрагментом модального окна `SIZE.PPM`.
+- [x] Native BASIC: `CAT` выводит текущий VFS-каталог с размерами файлов и
+      `DIR`, `MOVE "OLD" TO "NEW"` перемещает файл через VFS; добавлены
+      stub-проверки в `make test-basic-numeric`, help и документация.
+- [x] SSH shell: `cat` читает файл через VFS handles и потоково отдаёт текст
+      в канал без лимита 1400 байт; для больших файлов состояние потока
+      обслуживается главным циклом, бинарные файлы по-прежнему отвергаются.
+      `sshd-check.py` проверяет потоковый `cat` файла >32 KiB.
+- [x] ZXFM: F5/F6 при существующем файле назначения показывают
+      `OVERWRITE EXISTING FILE?`; Y заменяет файл, N/ESC пропускает его без
+      изменений, каталоги не перезаписываются. Статус считает skipped;
+      добавлен `scripts/test-zxfm-overwrite-vm.py`.
+- [x] Shell `cp`/`mv` перезаписывают существующий файл назначения через
+      `ZX_SYS_COPY_FILE_OVERWRITE`/`ZX_SYS_MOVE_FILE_OVERWRITE`; каталоги и
+      копирование/перемещение файла на себя отклоняются. Добавлены проверки в
+      `make test-vfs-storage`, `scripts/test-shell-overwrite-vm.py` и
+      `scripts/sshd-check.py`.
+- [x] SFTP FSETSTAT: добавлены `zx_file_resize` (syscall 97), `vfs_resize` и
+      `fat16_resize_file`; рост заполняет новые байты нулями, усечение
+      освобождает кластеры, read-only и второй открытый handle отклоняются.
+      Host-тест VFS проверяет рост до 40000 байт и усечение до 2 байт;
+      `sshd-check.py` отправляет raw SFTP FSETSTAT 50000 -> 20000 байт.
+- [x] ZXFM: F10 открывает меню `ACTIONS` (VIEW, EDIT, COPY, MOVE, RENAME,
+      NEW DIR, DELETE, INFO, REFRESH, QUIT); стрелки меняют выбор, Enter
+      запускает действие, Esc отменяет. Добавлены `ZX_KEY_F10` в keyboard ABI,
+      `scripts/test-zxfm-menu-vm.py` и golden `MENU.PPM`.
+- [x] ZXFM F3: текстовый предпросмотр читает файл через
+      `zx_file_open`/`zx_file_read` порциями и показывает первые 19 строк без
+      загрузки всего файла; лимит 256 KiB для просмотра снят. Добавлены
+      `scripts/test-zxfm-view-vm.py` и golden `VIEW.PPM`.
+- [x] ZXFM editor: F8 Save As запрашивает 8.3-имя в том же каталоге, после
+      записи переключает активный путь и спрашивает подтверждение при
+      замене другого существующего файла. Добавлен
+      `scripts/test-zxfm-saveas-vm.py`.
+- [x] ZXFM editor: Ctrl+Z/Ctrl+Y отменяют и повторяют до 256 операций
+      вставки, удаления и замены символа; история ведётся на уровне
+      символов, курсор и строка пересчитываются после каждой операции.
+      Добавлен `scripts/test-zxfm-undo-vm.py`.
+- [x] ZXFM editor: Shift+стрелки выделяют текст с жёлтой подсветкой;
+      Ctrl+Insert/Shift+Insert/Shift+Delete копируют, вставляют и вырезают
+      через буфер до 64 KiB; ввод, Enter, Backspace и Delete заменяют или
+      удаляют выделение. Добавлены `ZX_KEY_SHIFT_*`/`ZX_KEY_COPY/CUT/PASTE` и
+      `scripts/test-zxfm-selection-vm.py`.
+- [x] ZXFM editor: файлы `.BAS` подсвечиваются — ключевые слова жёлтым,
+      строки в кавычках голубым, комментарии `REM`/апостроф зелёным; подсветка
+      включается по расширению и обновляется после Save As. Добавлены
+      `scripts/test-zxfm-syntax-vm.py` и golden `SYNTAX.PPM`.
 
 - [x] BASIC BEEP/PAUSE timing: PIT channel 0 переведён в режим 2, добавлен
       latched sub-tick счётчик и системный вызов `zx_beep_us` (91). `BEEP`
@@ -380,6 +426,100 @@
       (`make test-vfs-storage` на 320 KiB), поэтому устаревшие ограничения из
       документации удалены. Заодно исправлены устаревшие маркеры `Commands: help` в SSH-
       интеграции.
+- [x] Сеть: DHCP-клиент на этапе загрузки (DISCOVER/OFFER/REQUEST/ACK)
+      получает IPv4-адрес, маску, шлюз и DNS; при отсутствии DHCP используется
+      статический fallback QEMU `10.0.2.15/24`. Добавлена таблица маршрутов
+      on-link/default и выбор next hop для ping/TCP/DNS; shell `net` и
+      диагностический статус показывают фактические адреса. Добавлен
+      `scripts/test-net-dhcp-vm.py` с пользовательской QEMU-сетью
+      `192.168.77.0/24` и проверкой TCP-статуса через hostfwd.
+- [x] Shell: Linux-style `ip [-C] a|l|r` и `ping HOST|IPv4` в локальной и SSH
+      оболочках. `ip` показывает link/address/route из текущей DHCP/статической
+      конфигурации, `ping` разрешает DNS-имена и печатает полученный адрес;
+      `-c` принимается и игнорируется. Добавлен syscall `zx_net_get_config`
+      (98) и проверки `ip -c a`/`ping` в `scripts/sshd-check.py`.
+- [x] Сеть: `/ETC/NETWORK.CFG` (исходник `etc/NETWORK.CFG`) с режимами
+      `dhcp`/`static`, полями `address`/`netmask`/`gateway`/`dns`; `static`
+      пропускает DHCP, а `dns=` в DHCP-режиме переопределяет только DNS.
+      Конфигурация читается после монтирования VFS и до запуска SSH. Добавлен
+      `scripts/test-net-config-vm.py` с загрузками static без DHCP и DHCP с
+      DNS override.
+- [x] Сеть: фоновое продление DHCP-аренды по T1/T2, unicast renew и broadcast
+      rebind с повторами, истечение аренды очищает адрес и запускает фоновый
+      поиск нового lease. Добавлены `renew_seconds`/`lease_seconds` debug
+      overrides; тест покрывает renewal и expiry/reacquire (4 случая).
+- [x] SSH: поддержка legacy `scp -O` для файловых и рекурсивных
+      upload/download, включая загрузку в существующий каталог, приём `C`/`T`
+      control records и потоковую передачу через channel window. Глубина
+      каталогов ограничена 16 уровнями, листинг — 512 записями.
+      `scripts/sshd-check.py` проверяет файл >32 KiB, загрузку в `/HOME` и
+      рекурсивный каталог с вложенным подкаталогом.
+- [x] ABI CPU: явно запрещён AVX/XSAVE — при загрузке сбрасывается
+      CR4.OSXSAVE, контекст остаётся FXSAVE64 для x87/SSE. `FPUTEST.ELF`
+      проверяет CPUID OSXSAVE=0 и печатает `... AVX OFF`; обновлены
+      `docs/ARCHITECTURE.md` и `docs/FULL_VERIFICATION_RU.md`.
+- [x] ZXFM: сохранение сессии и отметок в `/HOME/ZXFM.STA` — пути панелей,
+      выбранные файлы и отметки по именам файлов; загрузка при новом запуске,
+      сохранение при нормальном выходе и перед запуском программы. Добавлен
+      `scripts/test-zxfm-marks-vm.py`.
+- [x] SSH: AES-128/256-GCM — GHASH, AES-GCM primitives, SSH packet framing
+      для `aes128-gcm@openssh.com` и `aes256-gcm@openssh.com`; KEXINIT-буферы
+      увеличены до 1024 байт. `tests/crypto-ssh-aesgcm.c` проверяет NIST-векторы
+      и round trip, `scripts/sshd-check.py` — OpenSSH-сеансы и rekey 16 KiB с
+      обоими GCM-ключами. Остаются agent forwarding, дополнительные ключи и
+      аргументы `exec`/shell.
+- [x] ACPI: разбор RSDP/FADT/DSDT и `_S5`, чтение PM1a/PM1b control blocks
+      и reset register; локальные shell-команды `shutdown`/`poweroff` и
+      `reboot`. `scripts/test-acpi-vm.py` проверяет перезагрузку через QEMU,
+      вторую загрузку и выход QEMU по `shutdown`. Остаются suspend/resume,
+      APIC timer, модель устройств и остальные ACPI-таблицы.
+- [x] ACPI HPET: разбор HPET table и запуск timer 0 в legacy replacement
+      mode как 100 Гц системного тика; при отсутствии HPET остаётся PIT
+      fallback. HPET main counter используется для sub-tick PC-speaker/BASIC
+      BEEP. `scripts/test-acpi-vm.py` требует `HPET ready` и активный HPET,
+      `scripts/test-basic-beep-vm.py` и `scripts/test-zx48-audio-vm.py`
+      проходят.
+- [x] Security: SMEP/SMAP и W^X. SMEP/SMAP включаются при поддержке CPUID;
+      SMAP AC поднимается только на окно `syscall_dispatch`, IRQ/exception
+      entry его сбрасывает. W+X ELF-сегменты отклоняются. Добавлен
+      `scripts/test-security-vm.py` (CR4-маркеры и пользовательский HELLO
+      под SMAP). Остаются ASLR/KASLR/guard pages, capability/least-privilege
+      политика syscall, аудит и stack protection.
+- [x] Media/PLAYWAV: OGG Vorbis расширен до 1-8 каналов и 8-192 кГц;
+      многоканальный звук усредняется в моно. Временные массивы codebook в
+      Tremor перенесены с `alloca` в heap, чтобы 6-канальные файлы не
+      переполняли 32-КиБ стек пользователя. Добавлены `vdisk/OGG8K.OGG` и
+      `vdisk/OGG6CH.OGG`, `scripts/test-playwav-ogg-vm.py` проверяет 8-кГц
+      stereo и 6-канальный 44.1-кГц звук. Поддержан same-format chained OGG
+      (`OGGCHAIN.OGG`) с перемоткой на первый link. Остаются streaming,
+      не-seekable, chained с разными форматами и metadata.
+- [x] Process/SDK: argv/env. Каждый процесс получает double-NUL argv (включая
+      argv[0]) и окружение; `run` в локальной оболочке разбирает аргументы с
+      кавычками, SSHD `run` передаёт argv через PTY. Добавлены syscall
+      `ZX_SYS_GET_ARGS`/`GET_ENV`/`SPAWN_ARGS`/`SPAWN_PTY_ARGS`, SDK-функции
+      `zx_get_argv`/`zx_get_env`/`zx_spawn_args`/`zx_spawn_pty_args` и
+      `ARGS.ELF`; `scripts/test-args-vm.py` проверяет argv и default env.
+      Остаются heap и фиксация ABI v2.
+- [x] Process slots: таблица увеличена с 4 до 8 слотов. `SLOTS.ELF`
+      запускает семь `HELLO.ELF`-детей, `scripts/test-process-slots-vm.py`
+      проверяет `/HOME/SLOTS.TXT` со значением `SPAWNED 7`.
+- [x] Process control: `wait/join`, `kill` и exit status. Добавлены
+      `parent_pid`, очередь результатов дочерних процессов, `zx_exit_status`,
+      syscall `ZX_SYS_WAIT`/`ZX_SYS_KILL` и блокирующая SDK-оболочка
+      `zx_wait`; `kill` разрешён только прямому родителю. `WAITTEST.ELF`
+      проверяет exit status 7/9, ожидание любого ребёнка, kill спящего
+      ребёнка и ошибочный wait; `scripts/test-wait-vm.py` проходит.
+- [x] Process priority: приоритеты 0..7, наследование детьми, изменение
+      приоритета себя/прямого ребёнка через `ZX_SYS_SET_PRIORITY`/
+      `ZX_SYS_GET_PRIORITY`; планировщик выбирает готовый процесс с наибольшим
+      приоритетом, равные приоритеты обслуживаются round-robin. `PRIOTEST.ELF`
+      проверяет default/self/inheritance/child/invalid; `scripts/test-priority-vm.py`
+      проходит.
+- [x] ZXFM F4 и legacy SDK: лимит whole-file вырос с 256 KiB до 2 MiB.
+      F4-редактор использует буфер 2 MiB, `zx_read_file`/`zx_replace_file`
+      принимают до 2 MiB, FAT16 staging-chain вынесена в static. Добавлен
+      `scripts/test-zxfm-large-editor-vm.py` с файлом 320 KiB. Для файлов
+      больше 2 MiB остаётся настоящий streaming-редактор.
 - [x] Реализовать +3 uPD765A FDC и `.DSK`: стандартные и расширенные CPC-образы,
       чтение/запись (включая multi-sector), FORMAT TRACK для существующей
       геометрии образа, seek/recalibrate, sense interrupt/drive status, read
@@ -492,43 +632,63 @@ ZX Fusion развивается одновременно как совреме�
       формату/точности Spectrum и точному math-округлению; уменьшить
       расхождения `LN/EXP` и дробных степеней (`docs/BASIC_COMPATIBILITY.md`).
 - [ ] **Недостающие команды, каналы и принтер.** Реализовать `OUT`, числовой
-      `USR`, `LOAD/SAVE CODE`, `CAT`, `OPEN#/CLOSE#`, `FORMAT`, `MOVE`,
-      `COPY`; добавить динамические каналы и отдельный принтер (сейчас
-      `LPRINT`/`PRINT #` делят консоль) (`docs/BASIC_COMPATIBILITY.md`).
+      `USR`, `LOAD/SAVE CODE`, `OPEN#/CLOSE#`, `FORMAT`, `COPY`; добавить
+      динамические каналы и отдельный принтер (сейчас `LPRINT`/`PRINT #`
+      делят консоль) (`docs/BASIC_COMPATIBILITY.md`).
 - [ ] **Клавиатура и управление.** Точный Spectrum matrix/rollover/scan timing
       для `INKEY$`/`IN` (общий декодер ZX48/BASIC) и оставшиеся edge cases
       `GOSUB`/`RETURN` (`docs/BASIC_COMPATIBILITY.md`, `docs/ZX48_RUNTIME.md`).
 
 ### 3. Современная ОС: процессный ABI, приложения и файлы
 
-- [ ] **Process/SDK ABI v2.** Добавить argv/env, wait/join/kill/priority,
-      больше четырёх process slots и минимальный общий heap/allocator;
-      обновить shell/ZXFM/SSH для передачи аргументов и зафиксировать ABI v2
+- [ ] **Process/SDK ABI v2.** argv/env, wait/join/kill, priority и восемь
+      process slots уже добавлены (см. «Сделано»); остаются минимальный общий
+      heap/allocator, передача аргументов из ZXFM и фиксация ABI v2
       (`docs/SDK.md`, `docs/NETWORKING.md`).
 - [ ] **IPC.** Добавить базовые механизмы межпроцессного взаимодействия:
       pipes/очереди сообщений и/или shared memory, а также наследование
       handles между процессами; сейчас взаимодействие ограничено файлами и
       сетевыми сокетами, а handles не наследуются при `zx_spawn`
       (`docs/SDK.md`, `docs/NETWORKING.md`).
-- [ ] **ZXFM, shell и SFTP: оставшиеся ограничения больших файлов и перезапись.**
-      Снять ограничение `cat` в 1400 байт, 256 KiB для whole-file операций и
-      `FSETSTAT` size >32 KiB; добавить overwrite confirmation для ZXFM и
-      расширить VFS/VM-тесты. SFTP read/write/stat уже переведены на
-      `zx_file_*` handles, reassembly пакетов поднят до 64 KiB, а copy/move
-      проверяются потоковым VFS-тестом на 320 KiB (`README.md`, `docs/ZXFM.md`,
-      `docs/SDK.md`, `docs/NETWORKING.md`).
-- [ ] **ZXFM: большие каталоги и UI.** Снять лимит 512 записей, добавить
-      сохранение отметок между сессиями и action menu.
-- [ ] **ZXFM: расширенный редактор.** Добавить undo/redo, выделение и
-      cut/copy/paste, Save As, поддержку UTF-8/кириллического шрифта и
-      подсветку синтаксиса; текущий F4-редактор работает с ASCII, tab/LF/CRLF
-      и read-only предупреждениями (`docs/ZXFM.md`).
+- [ ] **TTY и виртуальные консоли.** Ввести переиспользуемый TTY/console
+      object: отдельные экранные ячейки, атрибуты, курсор, scrollback, очередь
+      ввода и foreground-владелец. Привязать процесс к консоли и обобщить
+      текущий SSHD PTY вместо дублирования. Затем добавить несколько текстовых
+      виртуальных консолей и переключение `Ctrl+Alt+F1..F3`; shell на каждой
+      консоли сначала kernel-side, позже user-space. Графические консоли —
+      отдельный этап. Зависит от Process ABI v2 и users/permissions для
+      локального логина (`docs/TERMINAL.md`).
+- [ ] **Нативный терминальный мультиплексор (zxmux).** Не портировать tmux
+      сейчас. Сделать нативный полноэкранный мультиплексор на console/PTY API:
+      окна/панели, status line, prefix-клавиша, запуск и завершение дочерних
+      процессов. Для панелей нужен либо ANSI-эмулятор поверх PTY, либо
+      per-pane console/TTY (предпочтительно, чтобы работали ZXFM/BASIC/ZX48).
+      Зависит от TTY/VT; wait/join/kill/priority уже есть, остаётся
+      TTY-часть. Upstream tmux — долгосрочно, только после POSIX-слоя
+      (`docs/TERMINAL.md`).
+- [ ] **ZXFM, shell и SFTP: оставшиеся ограничения больших файлов.**
+      F4 editor и legacy SDK API подняты с 256 KiB до 2 MiB (см. «Сделано»);
+      остаётся настоящий streaming для файлов больше 2 MiB. ZXFM F3,
+      shell `cat`/`cp`/`mv` и SFTP уже читают и передают файлы потоково; ZXFM,
+      shell и SFTP поддерживают перезапись существующих файлов. SFTP
+      read/write/stat и FSETSTAT resize переведены на `zx_file_*` handles,
+      reassembly пакетов поднят до 64 KiB, а copy/move проверяются потоковым
+      VFS-тестом на 320 KiB (`README.md`, `docs/ZXFM.md`, `docs/SDK.md`,
+      `docs/NETWORKING.md`).
+- [ ] **ZXFM: большие каталоги.** Снять лимит 512 записей в ZXFM и
+      kernel/syscall listings; F10 action menu и сохранение отметок между
+      сессиями уже реализованы.
+- [ ] **ZXFM: расширенный редактор.** Добавить поддержку UTF-8/кириллического
+      шрифта; текущий F4-редактор работает с ASCII, tab/LF/CRLF, F8 Save As,
+      Ctrl+Z/Ctrl+Y undo/redo, выделением, cut/copy/paste, подсветкой
+      BASIC-синтаксиса и read-only предупреждениями (`docs/ZXFM.md`).
 - [ ] **LFN и длинные пути.** Реализовать создание/переименование/копирование
       длинных имён, а не только lookup; увеличить лимит пути с 64 байт;
       обновить VFS, shell, ZXFM и SSH (`docs/FILESYSTEM.md`).
-- [ ] **Медиа/PLAYWAV.** Расширить OGG за пределы seekable single-stream
-      mono/stereo 22.05/44.1/48 kHz (streaming/chained, не-seekable,
-      дополнительные rates/channels); WAV PCM 8/16/24/32-bit, 32-bit float и
+- [ ] **Медиа/PLAYWAV.** Расширить OGG за пределы seekable single-stream:
+      streaming, не-seekable, chained с разными форматами и metadata; 1-8
+      каналов, 8-192 кГц и same-format chained уже поддержаны (см. «Сделано»).
+      WAV PCM 8/16/24/32-bit, 32-bit float и
       `WAVE_FORMAT_EXTENSIBLE` уже поддержаны и проверены
       `make test-playwav` (`docs/ZXFM.md`, `docs/SDK.md`).
 
@@ -536,14 +696,12 @@ ZX Fusion развивается одновременно как совреме�
 
 - [ ] **Надёжный TCP.** Добавить production retransmission и congestion
       control, сохранив bounded API и backpressure (`docs/NETWORKING.md`).
-- [ ] **DHCP и маршрутизация.** DHCP client, routing table и настраиваемая
-      адресация вместо жёсткой QEMU user-mode сети (`docs/NETWORKING.md`).
 - [ ] **E1000 и другие NIC.** Перевести RX/TX на прерывания и добавить
       дополнительные модели NIC; сейчас драйвер синхронно опрашивает кольца
       (`docs/NETWORKING.md`).
-- [ ] **SSH-функции.** Agent forwarding, `scp -O` и дополнительные семейства
-      алгоритмов/ключей; аргументы `exec`/shell появятся после Process ABI v2
-      (`docs/NETWORKING.md`).
+- [ ] **SSH-функции.** Agent forwarding и дополнительные семейства
+      алгоритмов/ключей (AES-GCM уже добавлен, см. «Сделано»); аргументы
+      `exec`/shell появятся после Process ABI v2 (`docs/NETWORKING.md`).
 - [ ] **Удалённая графика для PTY/SSH.** Сейчас ZX bitmap и ZXFM graphics
       calls fail for PTY-attached apps (`docs/NETWORKING.md`,
       `docs/FULL_VERIFICATION_RU.md`, G-02). Добавить удалённый
@@ -555,22 +713,19 @@ ZX Fusion развивается одновременно как совреме�
 - [ ] **SMP и потоки.** Per-CPU scheduler/interrupt state, kernel spinlocks,
       ACPI MADT/local APIC, запуск secondary CPUs, process-shared address spaces
       и thread lifecycle API (`docs/ARCHITECTURE.md`).
-- [ ] **AVX/XSAVE.** Расширить контекст прерываний/процессов с FXSAVE64 до
-      XSAVE/AVX или явно запретить AVX в ABI (`docs/ARCHITECTURE.md`).
 - [ ] **Пользователи и права.** Multi-user accounts, ownership/permissions,
       per-user HOME и ограничение SSH/SFTP; сейчас единственный аккаунт `zx` —
       администратор, а FAT16 не хранит права
       (`docs/NETWORKING.md`, `docs/FILESYSTEM.md`).
-- [ ] **Усиление безопасности.** Расширить текущую модель защиты (ring 3,
-      приватные адресные пространства, NX, read-only kernel) до современного
-      уровня: SMEP/SMAP, W^X, ASLR/KASLR/guard pages, capability/least-privilege
-      политика syscall и аудит; добавить тесты и явно задокументировать
-      ограничения, если функция CPU недоступна.
-- [ ] **ACPI, питание и модель устройств.** Разобрать ACPI-таблицы, добавить
-      управление питанием (выключение/перезагрузка/suspend/resume), таймеры
-      HPET/APIC timer и общую модель устройств/драйверов; сейчас есть
-      UEFI/PCI-обнаружение и встроенные AHCI/AC'97/E1000, но ACPI/PM/HPET не
-      реализованы. MADT/local APIC остаётся частью пункта SMP.
+- [ ] **Усиление безопасности.** SMEP/SMAP и W^X уже включены (см. «Сделано»).
+      Остаётся ASLR/KASLR/guard pages, capability/least-privilege политика
+      syscall, аудит и stack protection; добавить тесты и явно
+      задокументировать ограничения, если функция CPU недоступна.
+- [ ] **ACPI, питание и модель устройств.** ACPI RSDP/FADT/DSDT, `_S5`,
+      PM1a/PM1b и reset register уже реализованы (см. «Сделано»). Остаётся
+      suspend/resume, APIC timer, общая модель устройств/драйверов
+      и разбор остальных ACPI-таблиц; сейчас есть UEFI/PCI-обнаружение и
+      встроенные AHCI/AC'97/E1000. MADT/local APIC остаётся частью пункта SMP.
 - [ ] **Новый файловый движок.** FAT32/ext4/Btrfs, generic block cache, async
       disk I/O, journaling, sparse files, symbolic links, mount namespaces и
       SMP-safe VFS; сейчас FAT16, синхронный I/O и один CPU

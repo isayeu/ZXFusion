@@ -1,0 +1,112 @@
+# Local terminals, virtual consoles and multiplexing
+
+Status: design note. No implementation is scheduled by this document alone.
+
+## Decision
+
+The project will not attempt to compile or lightly patch upstream tmux in the
+near term. tmux is a POSIX application that needs libc, libevent, ncurses/
+terminfo, `fork`/`exec`/`wait`, signals, job control, termios, PTYs, Unix
+sockets and a terminal emulator. Those layers do not exist in ZX Fusion yet.
+
+The near-term target is a native terminal layer: TTY/console objects with
+per-process ownership, optionally followed by text virtual consoles and a
+native multiplexer (`zxmux`). Upstream tmux remains a long-term possibility
+after a POSIX compatibility layer exists.
+
+## Current foundations
+
+- The kernel shell is kernel-side and owns one global text console.
+- The local console is line-oriented (`zx_write` plus native full-screen
+  drawing calls); it does not interpret general ANSI/terminal escape streams.
+- SSHD already has per-session PTY objects, input/output rings, terminal
+  ownership and `zx_spawn_pty`.
+- Processes have independent address spaces, argv, environment, eight slots and
+  a preemptive scheduler.
+- Full-screen native applications use the console/graphics APIs. PTY-attached
+  applications deliberately cannot use those APIs.
+
+## Gaps
+
+- No reusable TTY/console object: screen cells, attributes, cursor, scrollback,
+  input queue and foreground owner are not per-session state.
+- Console, keyboard and graphics APIs are global rather than scoped to the
+  current process's console.
+- PTY creation is restricted to SSHD and has no local multiplexer owner.
+- Wait/join/kill, exit status and priorities are available; a process-group/
+  job-control model is not.
+- No ANSI/terminal emulation on the local console.
+- No user-space shell; the local shell is part of the kernel.
+- No users, permissions or local login/getty model.
+
+## Target user experience
+
+- More than one local interactive session, switchable from the keyboard.
+- Optional Linux-like text virtual consoles on `Ctrl+Alt+F1` onward.
+- A native full-screen multiplexer with windows/panes, a status line and a
+  prefix key (for example `Ctrl+B`).
+- Long-running local applications continue while their console is not active.
+- A future local login path on each console, isolated by users/permissions.
+
+## Options
+
+### Kernel virtual consoles
+
+Text virtual consoles are the most direct match for `Ctrl+Alt+F1..F3`. Each
+console has its own screen buffer, input queue and foreground process. A global
+keyboard switcher selects the active console. Graphics applications need a
+separate decision: per-console framebuffer, pause-and-restore, or an exclusive
+graphics console.
+
+### Native multiplexer (`zxmux`)
+
+A user-space multiplexer can provide tmux-like windows and panes inside one
+console. It draws through the existing full-screen API, owns local PTYs and
+spawns child applications. For native full-screen applications, panes should
+prefer a per-pane console/TTY object over raw ANSI output; otherwise a terminal
+emulator is required and ZXFM/BASIC/ZX48 still cannot render into the pane.
+
+### Upstream tmux
+
+This is deferred. It would require, at minimum:
+
+- a C library or a large compatibility shim;
+- `fork`, `execvp`, `waitpid`, process groups and signals;
+- termios, `openpty`, `ioctl`/window size and controlling TTY setup;
+- Unix sockets and a poll/select-compatible event loop;
+- libevent and ncurses/terminfo;
+- an ANSI/VT terminal emulator on the local console;
+- a shell and a job-control-ready process ABI.
+
+Porting tmux would therefore be a POSIX-compatibility project, not a small
+application port.
+
+## Recommended staged plan
+
+1. Introduce a reusable TTY/console object and per-process console ownership;
+   generalize the existing SSHD PTY state instead of duplicating it.
+2. Allow a local multiplexer to own PTYs and attach spawned processes.
+3. Add text virtual consoles with keyboard switching, or the native `zxmux`
+   screen and key bindings, on top of the console object.
+4. Move or clone the shell per console. A user-space shell per console is the
+   cleaner long-term model and depends on Process ABI v2.
+5. Use the available `wait`/`join`/`kill`/priority support and enough process
+   slots for local shells, SSH sessions and applications.
+6. Add users, permissions and local login/getty before treating consoles as
+   security boundaries.
+7. Add ANSI/terminal emulation or a per-pane console/TTY so native full-screen
+   apps work in panes; then revisit graphical virtual consoles.
+8. Only after the POSIX layer exists, consider porting upstream tmux.
+
+## Constraints
+
+- QEMU's graphical display may consume `Ctrl+Alt` as its host grab key. Tests can
+  inject the combination through QMP; an alternative switch chord or shell
+  command is useful on real hardware.
+- Eight process slots are tight if every console runs a user-space shell while
+  SSHD, SSH sessions and applications remain active; the process table may need
+  further growth.
+- Virtual consoles are not a security boundary until users/permissions and
+  per-console login exist.
+- The first milestone should preserve the current SSHD PTY behavior and the
+  existing local console API for applications.

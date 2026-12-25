@@ -6,23 +6,73 @@ ZX Fusion currently targets QEMU's emulated Intel 82540EM (`e1000`) adapter.
 The kernel finds it on PCI, configures bus mastering and MMIO, initializes
 transmit and receive descriptor rings, and reads the adapter MAC address.
 The QEMU launcher attaches it to QEMU user-mode networking.
-Networking is part of the modern general-purpose OS track; DHCP/routing,
-production TCP reliability and interrupt-driven NIC support are on the roadmap.
+Networking is part of the modern general-purpose OS track; production TCP
+reliability, interrupt-driven NIC support and additional NIC models are on the
+roadmap.
 
-The first IP configuration is fixed to QEMU's default user-mode network:
-guest `10.0.2.15/24`, gateway `10.0.2.2`. The shell commands are:
+After the FAT16 system volume is mounted, the kernel reads `/ETC/NETWORK.CFG`
+(the repository source is `etc/NETWORK.CFG`; `make image` copies it). The default
+`mode=dhcp` runs a DHCP client over the E1000 (DISCOVER/OFFER/REQUEST/ACK) and
+applies the leased IPv4 address, subnet mask, default gateway and DNS server. If
+no server answers within the short retry window, it falls back to QEMU's static
+user-mode defaults: guest `10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`.
+`mode=static` uses explicit `address`, `netmask`, `gateway` and `dns` values and
+skips DHCP; in DHCP mode an optional `dns=` line overrides only the DNS server.
+The kernel keeps an on-link network route and a default gateway route; `ping`,
+TCP connect and DNS resolution choose the next hop by longest-prefix match.
+After a DHCP lease, the client renews at T1 (option 58 or half the lease),
+rebinds by broadcast at T2 (option 59 or 7/8 of the lease), retries once per
+second, and on expiry clears the address and starts a fresh background discovery.
+The shell commands are:
 
 ```text
+ip -c a
+ip route
 net
 ping 10.0.2.2
+ping ya.ru
 ```
 
-`net` prints the E1000 MAC address. `ping` uses ARP to resolve the local target
-or gateway and sends an IPv4 ICMP echo request. The SSH shell exposes the same
-connectivity check as `ping A.B.C.D` and reports the reply time in milliseconds. The current implementation does
-not provide DHCP or a general routing table. A basic IPv4 DNS resolver is
-available for SSH forwarding. The TCP API supports one
-listener with up to four simultaneous clients and bounded nonblocking I/O.
+`net` prints the E1000 MAC address, the live IP/mask/gateway/DNS values and
+whether they came from `DHCP` or the static fallback. `ip -c a` prints the
+Linux-style link and address view (`a`/`addr`/`address`, `l`/`link`,
+`r`/`route`); the `-c` colour option is accepted and ignored. `ip route` shows
+the default and on-link routes. `ping` accepts an IPv4 literal or a DNS hostname,
+resolves the name first, prints the resolved address, and reports the reply time
+in milliseconds. The local and SSH shells expose the same `ip` and `ping`
+commands. A basic IPv4 DNS resolver is also available for SSH forwarding. The TCP
+API supports one listener with up to four simultaneous clients and bounded
+nonblocking I/O.
+
+### Network configuration file
+
+`/ETC/NETWORK.CFG` uses one `key=value` per line; blank lines and lines
+beginning with `#` are ignored. `mode` is `dhcp` (the default) or `static`.
+In `static` mode, `address` and `netmask` are required while `gateway` and
+`dns` may be omitted and become `0.0.0.0`. In `dhcp` mode a `dns=` line
+overrides only the leased DNS server. The shipped file is:
+
+```text
+mode=dhcp
+# mode=static
+# address=10.0.2.15
+# netmask=255.255.255.0
+# gateway=10.0.2.2
+# dns=10.0.2.3
+```
+
+The repository copy is `etc/NETWORK.CFG`; `make image` copies it to the image.
+Runtime edits in `/ETC/NETWORK.CFG` persist on that image until it is rebuilt.
+Inside the guest, edit it through SFTP or copy a prepared file from `/HOME`;
+the ZXFM F4 editor intentionally saves only under `/HOME`. There is no separate
+`/etc/resolv.conf`: DNS is the DHCP value or the configured `dns=`.
+
+Two optional test/debug overrides are accepted: `renew_seconds=N` overrides T1,
+and `lease_seconds=N` overrides the effective lease duration. When
+`renew_seconds` is not less than the lease, renewal/rebind is skipped so the
+expiry path can be tested. The tests use `python3
+scripts/test-net-config-vm.py` for static, DHCP DNS override, renewal and
+expiry cases.
 
 For screenshot-free, read-only VM diagnostics, the launcher forwards TCP and
 UDP port 2307 from `127.0.0.1` on the host to the guest. The TCP listener
@@ -59,14 +109,16 @@ disk is ready. The kernel time-slices it with the local shell's idle context, so
 SSH does not consume local keyboard input. Use `sshd status`, `sshd stop`,
 `sshd start`, or `sshd restart` in the local shell. SSHD supports SSH-2.0 with
 `curve25519-sha256` and its `@libssh.org` alias, Ed25519 host keys,
-`chacha20-poly1305@openssh.com`, `aes128-ctr`, `aes192-ctr`, and
-`aes256-ctr`, plus
+`chacha20-poly1305@openssh.com`, `aes128-gcm@openssh.com`,
+`aes256-gcm@openssh.com`, `aes128-ctr`, `aes192-ctr`, and `aes256-ctr`, plus
 `hmac-sha2-256`, `hmac-sha2-512`, and the OpenSSH encrypt-then-MAC variants;
 the persistent host seed is stored in
 `/ETC/SSH/HOSTKEY`.
-ChaCha20-Poly1305 packet primitives, short control packets, and the 64-byte
-SSH key expansion are vector-tested. Live OpenSSH checks exercise strict-KEX
-rekey at 16 KiB with both ChaCha20-Poly1305 and AES-256-CTR/HMAC-SHA-512.
+AES-GCM NIST vectors, ChaCha20-Poly1305 packet primitives, short control
+packets, and the 64-byte SSH key expansion are vector-tested. Live OpenSSH
+checks exercise AES-128-GCM and AES-256-GCM sessions and strict-KEX rekey at
+16 KiB with ChaCha20-Poly1305, AES-256-CTR/HMAC-SHA-512, and both AES-GCM key
+sizes.
 Only `SSHD.ELF` can retrieve the private seed through the kernel syscall. The
 password for account `zx` is stored in `/ETC/SSH/PASSWORD`; a fresh image uses
 the development password `zx`. To change it when rebuilding, run
@@ -92,20 +144,24 @@ still has a fixed layout. The account `zx` has administrator access to the
 filesystem through SSH shell and SFTP. Its initial working directory is
 `/HOME`; `cd /` exposes the full system tree. The shell provides `help`,
 `clear`, `pwd`, `ls`, `cd`, `cat`, `mkdir`, `rm`, `cp`, `mv`, `df`, `hostname`,
-`uptime`, `basic`, `run`, `ping`, `env`, `status`, `echo`, and `exit`. ELF
+`uptime`, `basic`, `run`, `ping`, `env`, `status`, `echo`, and `exit`. `cp` and
+`mv` replace an existing destination file; directories and copies/moves onto the
+same path are rejected. ELF
 applications in `/USR/BIN` can also be started by name (for example, `HELLO` or
 `BASIC`) or by path, with interactive text I/O attached to the SSH channel;
-application arguments are not supported yet. `cat` is limited
-to text files up to 1400 bytes; SFTP handles larger files and binary transfers.
-The kernel continues to protect the SSH private host key and password from file
-reads. `basic` and `run ELF` start native processes attached to a kernel-managed SSH
+application arguments are not supported yet. `cat` streams text files through
+VFS handles without the old 1400-byte limit and still rejects binary content;
+large streams are paced by the SSH channel window. Typed-ahead command lines are
+not queued while a large `cat` is streaming, so wait for the next `zx>` prompt.
+SFTP handles binary transfers. The kernel continues to protect the SSH private
+host key and password from file reads. `basic` and `run ELF` start native processes attached to a kernel-managed SSH
 PTY, so text input/output, line editing, Ctrl+C, and Ctrl+D travel through the
 SSH channel. ANSI clear-screen and cursor-editing sequences are used for text
 apps. ZX bitmap graphics and ZXFM's full-screen drawing API are not streamed to
 a text terminal; those calls fail for PTY-attached apps instead of changing the
 local VM display. Arbitrary POSIX commands and pipelines are not implemented.
-The kernel currently has four process slots, one occupied by SSHD while it is
-running, so at most three children can run alongside it. The server supports
+The kernel currently has eight process slots, one occupied by SSHD while it is
+running, so at most seven children can run alongside it. The server supports
 up to four simultaneous clients. The QEMU
 launcher forwards to host `127.0.0.1:2322` by default; host ports can be
 overridden with `ZXFUSION_SSH_HOST_PORT` and `ZXFUSION_NET_HOST_PORT`.
@@ -126,6 +182,11 @@ If the default host ports are already in use, `ZXFUSION_SSH_HOST_PORT` and
 `ZXFUSION_NET_HOST_PORT` select alternate loopback-only ports for the QEMU
 forwarding rules.
 
+The QEMU user-mode network can be extended for tests with `ZXFUSION_NET_EXTRA`,
+which is appended to the `-nic` user-network options.
+`scripts/test-net-dhcp-vm.py` uses that to boot on a non-default subnet and checks
+both the DHCP lease and the TCP status endpoint.
+
 The legacy text diagnostic protocol remains available on the same port for
 `nc`-style probes. It accepts one command per line:
 
@@ -138,7 +199,7 @@ QUIT       return BYE and close this client
 ```
 
 SSHD protocol milestones are persisted in `/VAR/LOG/SSHD.LOG` (the newest
-roughly 4 KiB are retained); each line begins with uptime in PIT ticks. SSHD
+roughly 4 KiB are retained); each line begins with uptime in 100 Hz system ticks. SSHD
 messages are no longer printed over the local console. View the log with
 `cat /VAR/LOG/SSHD.LOG`. Diagnostic commands are matched without regard to
 case. Non-text and overlong
@@ -180,8 +241,9 @@ unknown command returns 127. The interactive shell keeps its own banner and
 prompt.
 
 Current SSH limitations: the only account is `zx`; the shell supports a fixed
-set of ZX Fusion commands rather than POSIX shell syntax; ELF applications do
-not yet receive command-line arguments. Each SSH transport supports up to four
+set of ZX Fusion commands rather than POSIX shell syntax. The SSH `run` command
+forwards argv to ELF apps through a PTY, and a null environment inherits the
+SSHD environment. Each SSH transport supports up to four
 simultaneous channels with isolated session and SFTP state. The kernel maps a
 4 MiB user region from 8 to 12 MiB and reserves the top 32 KiB for the user
 stack; SSHD's larger per-channel state fits below that stack. OpenSSH local `-L`
@@ -196,7 +258,9 @@ remote-forward listeners are reachable on that interface regardless of the
 requested bind-address spelling. The QEMU launcher maps host loopback port
 24443 to guest port 24443 and 24444 to guest port 30000 for the fixed-port and
 port-zero remote-forward integration tests; change the host sides with
-`ZXFUSION_SSH_REMOTE_HOST_PORT` and `ZXFUSION_SSH_REMOTE_DYNAMIC_HOST_PORT`. The integration
+`ZXFUSION_SSH_REMOTE_HOST_PORT` and `ZXFUSION_SSH_REMOTE_DYNAMIC_HOST_PORT`. SSHD compacts unsent encrypted output after each TCP send and pauses
+terminal/cat/SCP channel services while the per-client output buffer is nearly
+full, so sustained SFTP/SCP transfers drain without stalling. The integration
 check keeps three PTY channels open while a
 fourth OpenSSH ControlMaster channel runs an `exec` command, and verifies a 4 KiB
 bidirectional TCP echo through `ssh -L`, including encrypted-output backpressure.
@@ -211,11 +275,16 @@ account is an administrator; only the root directory itself cannot be replaced
 or removed, and the SSH host key and login password remain protected from file
 reads. File content is read, written and measured through kernel `zx_file_*`
 handles, so transfers are not limited to 32 KiB; SFTP packets are reassembled up
-to 64 KiB. `FSETSTAT` size changes above 32 KiB are not supported yet. Metadata
-is applied on handle close. OpenSSH's current `scp` client is verified in its
+to 64 KiB. `FSETSTAT` size changes use the handle-based resize call and are not
+limited to 32 KiB. Metadata is applied on handle close. OpenSSH's current `scp` client is verified in its
 default SFTP mode, including `scp -p` metadata preservation. The legacy SCP
-protocol selected by `scp -O` and additional algorithm families are not
-implemented. OpenSSH tests
+protocol selected by `scp -O` is supported for regular-file uploads/downloads,
+upload into an existing target directory, and recursive directory
+upload/download. Directory traversal is bounded to 16 levels and to the
+512-entry kernel listing limit per directory; a directory that reaches that
+limit is reported as an error rather than silently truncated. Upload accepts
+`scp -p` T timestamp records; download does not emit timestamps. Additional
+algorithm families are not implemented. OpenSSH tests
 force ChaCha20-Poly1305 and AES-128/192/256-CTR sessions with standard and
 encrypt-then-MAC SHA-2 tags; ChaCha20-Poly1305 and AES-256 are also forced
 through client-initiated rekey.

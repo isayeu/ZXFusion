@@ -1,5 +1,242 @@
 # Changelog
 
+## 2026-12-25 — Process priorities
+
+- Add process priorities 0..7 with inheritance and direct-child updates through `zx_set_priority`/`zx_get_priority`.
+- Make the scheduler pick the highest-priority ready process, preserving round-robin order among equal priorities.
+- Add `PRIOTEST.ELF` and `scripts/test-priority-vm.py` for default, self, inherited, child and invalid priority cases.
+
+## 2026-12-25 — Process wait, exit status and kill
+
+- Track each child's parent PID and queue exit results in the parent, so children can be reaped while the parent still collects their status.
+- Add `ZX_SYS_WAIT` (103) and `ZX_SYS_KILL` (104), the blocking `zx_wait` SDK wrapper, `zx_kill`, `zx_exit_status`, and the `zx_process_status` ABI structure.
+- Add `WAITTEST.ELF` and `scripts/test-wait-vm.py` covering exit statuses, wait-any, direct-child kill and invalid wait.
+
+## 2026-12-25 — Eight process slots
+
+- Increase the scheduler process table from four to eight slots; each slot keeps an independent address space, kernel stack, argv and environment.
+- Add the `SLOTS.ELF` demo and `scripts/test-process-slots-vm.py`, which verifies one parent plus seven children and the `SPAWNED 7` result.
+
+## 2026-12-25 — Larger F4 editor and whole-file SDK limit
+
+- Raise the F4 editor and legacy whole-file read/replace limit from 256 KiB to 2 MiB; ZXFM uses a 2 MiB edit buffer while BASIC/ZX48 keep their 256 KiB buffers.
+- Move the FAT16 replace staging chain to static storage for the larger limit.
+- Add `scripts/test-zxfm-large-editor-vm.py`, which edits and saves a 320 KiB file through F4.
+
+## 2026-12-25 — Process argv and environment vectors
+
+- Add per-process double-NUL-terminated argv and environment vectors; `argv[0]` is the application path and a null environment on spawn inherits the parent vector.
+- Add syscalls `ZX_SYS_GET_ARGS`, `ZX_SYS_GET_ENV`, `ZX_SYS_SPAWN_ARGS`, and `ZX_SYS_SPAWN_PTY_ARGS`, plus SDK wrappers `zx_get_argv`, `zx_get_env`, `zx_spawn_args`, and `zx_spawn_pty_args`.
+- Local shell `run` now parses quoted arguments; SSHD `run` forwards argv through the PTY. Add the `ARGS.ELF` demo and `scripts/test-args-vm.py`.
+
+## 2026-12-25 — OGG rates and multi-channel downmix
+
+- Accept Ogg Vorbis files with 1-8 channels and 8-192 kHz; average all channels to mono for PLAYWAV.
+- Move Tremor codebook temporary arrays from `alloca` to the OGG heap so multi-channel codebooks do not overflow the 32 KiB user stack.
+- Add synthetic `OGG8K.OGG` and `OGG6CH.OGG` fixtures and extend `scripts/test-playwav-ogg-vm.py` with 8 kHz stereo and 6-channel cases.
+- Accept same-format chained Ogg Vorbis links and rewind to the first link after open; add an `OGGCHAIN.OGG` fixture and a chained playback case.
+
+## 2026-12-25 — SMEP/SMAP and syscall user-access window
+
+- Enable CR4.SMEP and CR4.SMAP when CPUID reports support; clear AC in interrupt/exception entry and raise it only around syscall dispatch. ELF validation continues to reject W+X segments.
+- Add `scripts/test-security-vm.py`, which checks the CR4 markers and a user-mode HELLO write syscall under SMAP.
+
+## 2026-12-25 — ACPI HPET system timer
+
+- Parse the ACPI HPET table and start HPET timer 0 in legacy replacement mode as the 100 Hz system tick, with PIT channel 0 as fallback.
+- Use the HPET main counter for sub-tick PC-speaker/BASIC BEEP timing while keeping PIT channel 2 for tone generation.
+- Extend `scripts/test-acpi-vm.py` to require HPET readiness and the 100 Hz HPET tick; BASIC BEEP/PAUSE and ZX48 audio VM tests pass.
+
+## 2026-12-25 — SSH AES-GCM
+
+- Add GHASH/AES-GCM primitives and SSH packet framing for
+  `aes128-gcm@openssh.com` and `aes256-gcm@openssh.com`.
+- Add NIST-vector and packet round-trip tests, offer both AES-GCM ciphers in
+  KEXINIT, and enlarge the server KEXINIT buffers for the longer algorithm
+  lists. OpenSSH sessions and 16 KiB rekey tests pass with both GCM key sizes.
+
+## 2026-12-25 — ACPI table parsing, shutdown and reboot
+
+- Discover the ACPI RSDP through the UEFI configuration table, parse RSDT/XSDT
+  and FADT, read the DSDT `_S5` sleep type, and use the PM1a/PM1b control
+  blocks and the FADT reset register.
+- Add local shell `shutdown`/`poweroff` and `reboot`, plus
+  `scripts/test-acpi-vm.py` covering a reboot followed by ACPI poweroff.
+
+## 2026-12-25 — ZXFM marks and session persistence
+
+- Persist ZXFM panel paths, selected filenames, and marked filenames in
+  `/HOME/ZXFM.STA`. The state is written on normal exit and before launching a
+  program, then restored on a fresh launch with selections/marks resolved by
+  filename.
+- Add `scripts/test-zxfm-marks-vm.py`, which runs two ZXFM sessions and checks
+  the restored mark in the saved state.
+
+## 2026-12-25 — SSHD encrypted TX backpressure
+
+- Compact unsent encrypted bytes after each TCP send and pause terminal/cat/SCP
+  services while the per-client output buffer is nearly full. Expected
+  output-buffer backpressure is no longer reported as a TX failure; this keeps
+  sustained SFTP/SCP transfers from stalling.
+
+## 2026-12-25 — AVX/XSAVE explicitly outside the ABI
+
+- Clear CR4.OSXSAVE during kernel startup, keeping the FXSAVE64 context format
+  for x87/SSE and making AVX/XSAVE instructions fault.
+- Extend `FPUTEST.ELF` with a CPUID OSXSAVE check; it now reports
+  `FPU CONTEXT PASS: LAZY FAULT, IRQ, SYSCALL, SLEEP, AVX OFF`.
+
+## 2026-12-24 — Legacy scp -O transfers
+
+- Implement legacy SCP upload/download for regular files and recursive
+  directories, including upload into an existing target directory, upload-side
+  `C`/`T` control records (download does not emit timestamps), channel-window
+  paced streaming, and SCP error records. Recursive traversal is bounded to 16
+  levels and the 512-entry directory-listing limit.
+- Extend `scripts/sshd-check.py` with >32 KiB file, directory-target, and
+  recursive `scp -O` checks.
+
+## 2026-12-24 — DHCP lease renewal and expiry
+
+- Add a non-blocking DHCP state machine that renews at T1 with a unicast request,
+  rebinds by broadcast at T2, retries once per second, and on lease expiry clears
+  the address and reacquires in the background. Preserve DNS overrides across
+  renewals.
+- Support optional `renew_seconds`/`lease_seconds` debug overrides and extend
+  `scripts/test-net-config-vm.py` with renewal and expiry/reacquisition cases
+  (4 boots total). Increase the network config read buffer to 2048 bytes so the
+  shipped commented `/ETC/NETWORK.CFG` is processed.
+
+## 2026-12-24 — /ETC/NETWORK.CFG network configuration
+
+- Read `/ETC/NETWORK.CFG` after the system volume is mounted, before SSH starts.
+  Add `mode=dhcp`/`mode=static` and explicit `address`, `netmask`, `gateway` and
+  `dns` settings; static mode skips DHCP, while DHCP mode can override only DNS.
+  Add the repository source `etc/NETWORK.CFG` and copy it into the image.
+- Add `scripts/test-net-config-vm.py`, covering static configuration with no
+  DHCP traffic and DHCP with a DNS override against a temporary image copy.
+
+## 2026-12-24 — Linux-style ip and hostname ping
+
+- Add Linux-style `ip [-c] a|addr|address|l|link|r|route` to the local and SSH
+  shells, showing the live link, address and route information. `-c` is accepted
+  and ignored.
+- Let `ping` accept a DNS hostname as well as an IPv4 literal, resolve it before
+  sending ICMP, and print the resolved address. Add `zx_net_get_config` (98) for
+  user-space network configuration and extend `scripts/sshd-check.py` with
+  `ip -c a` and hostname `ping` checks.
+
+## 2026-12-24 — DHCP client and route table
+
+- Run a DHCP client at boot on the E1000, applying the lease's address, subnet
+  mask, gateway and DNS server; retain the static QEMU `10.0.2.15/24` fallback
+  when no server answers. Add an on-link/default route table and use it for
+  ping, TCP connect and DNS next-hop selection. The shell `net` command and the
+  status endpoint report the live configuration and DHCP/static source.
+- Add `scripts/test-net-dhcp-vm.py` with a custom QEMU user-mode subnet and
+  a TCP status check through hostfwd; add `ZXFUSION_NET_EXTRA` to the launcher.
+  Update networking, README, architecture, verification and TODO docs.
+
+## 2026-12-24 — ZXFM BASIC syntax highlighting
+
+- Highlight BASIC keywords (yellow), quoted strings (cyan) and
+  `REM`/apostrophe comments (green) in the F4 editor for `.BAS` files. The flag
+  follows the file extension and is refreshed by Save As.
+- Add `scripts/test-zxfm-syntax-vm.py` and the `SYNTAX.PPM` golden; update the
+  ZXFM guide, README, verification protocol and TODO.
+
+## 2026-12-24 — ZXFM editor selection and clipboard
+
+- Add Shift+arrow character selection with yellow highlighting, Ctrl+Insert copy,
+  Shift+Insert paste and Shift+Delete cut with a 64 KiB clipboard. Typing,
+  Enter, Backspace and Delete replace or remove the active selection; Esc clears
+  it. Add the corresponding keyboard ABI events.
+- Add `scripts/test-zxfm-selection-vm.py` covering copy, cut, paste, selection
+  replacement and the final saved bytes; update the SDK, ZXFM guide, README,
+  verification protocol and TODO.
+
+## 2026-12-24 — ZXFM editor undo/redo
+
+- Add Ctrl+Z undo and Ctrl+Y redo to the ZXFM F4 editor with a 256-operation
+  history for insertions, deletions and overwrite replacements; the editor
+  recalculates its line and cursor state after each undo/redo.
+- Map Ctrl+Z/Ctrl+Y to control codes in the keyboard layer, update the editor
+  help text, and add `scripts/test-zxfm-undo-vm.py` covering replacement,
+  insertion, deletion and multi-level undo/redo; update ZXFM, README,
+  verification and TODO documentation.
+
+## 2026-12-24 — ZXFM editor Save As
+
+- Add F8 Save As to the ZXFM F4 editor: it prompts for an 8.3 name in the same
+  directory, updates the active path after saving, and asks before replacing a
+  different existing file. Read-only files still require copying to `/HOME`.
+- Add `scripts/test-zxfm-saveas-vm.py`, covering Save As, a subsequent F2 save
+  to the new path, and cancellation of an overwrite; update the ZXFM guide,
+  README, verification and TODO docs.
+
+## 2026-12-24 — ZXFM streaming F3 viewer
+
+- Read F3 text previews through a 512-byte streaming handle instead of loading
+  the whole file, removing the 256 KiB viewer limit while preserving the
+  first-19-lines layout and line-splitting behavior.
+- Add `scripts/test-zxfm-view-vm.py` with a reviewed `VIEW.PPM` golden for a
+  324,000-byte file, and update the ZXFM, filesystem, verification, README and
+  TODO docs.
+
+## 2026-12-24 — ZXFM F10 action menu
+
+- Add the F10 action menu with View, Edit, Copy, Move, Rename, New Dir, Delete,
+  Info, Refresh and Quit; it invokes the same operations as the direct keys.
+- Add `ZX_KEY_F10` to the keyboard ABI, an F10 scancode mapping, a reviewed
+  `MENU.PPM` golden and `scripts/test-zxfm-menu-vm.py`; update the ZXFM guide,
+  README, SDK key list, verification and TODO.
+
+## 2026-12-24 — SFTP FSETSTAT resizing
+
+- Add `zx_file_resize` (syscall 97), `vfs_resize` and `fat16_resize_file`.
+  Growth zero-fills the extension, truncation releases trailing clusters, and
+  read-only or multiply open files are rejected.
+- Route SFTP `FSETSTAT` size changes through the handle-based resize operation,
+  removing the old 32 KiB whole-file rewrite and its limit.
+- Extend `make test-vfs-storage` with 40,000-byte growth and 2-byte truncation
+  checks, and add a raw SFTP FSETSTAT 50,000 -> 20,000 byte test to
+  `scripts/sshd-check.py`; update SDK, networking, verification, README and TODO
+  documentation.
+
+## 2026-12-24 — Shell cp/mv overwrite
+
+- Add `ZX_SYS_COPY_FILE_OVERWRITE` (95) and `ZX_SYS_MOVE_FILE_OVERWRITE` (96)
+  with VFS helpers and user wrappers; local and SSH shells now replace an
+  existing destination file, while directory targets and self-copies fail.
+- Extend `make test-vfs-storage` with overwrite, same-path and directory-target
+  checks. Add `scripts/test-shell-overwrite-vm.py` for the local shell and
+  OpenSSH `cp`/`mv` overwrite checks to `scripts/sshd-check.py`; update the SDK,
+  networking, verification, README and TODO documentation.
+
+## 2026-12-24 — ZXFM overwrite confirmation
+
+- F5/F6 now prompt before overwriting an existing destination file. Y replaces
+  it, N/Esc skips it without altering either file, and directory targets are
+  refused; transfer status reports skipped files.
+- Add `scripts/test-zxfm-overwrite-vm.py`, covering copy overwrite, declined
+  overwrite and move overwrite, and update the ZXFM guide, README, full
+  verification and TODO.
+
+## 2026-12-24 — Streaming SSH shell cat
+
+- Stream `cat` output through VFS file handles instead of loading at most 1400
+  bytes, while preserving binary rejection and SSH channel backpressure.
+- Handle OpenSSH's immediate exec stdin EOF without closing the channel before a
+  deferred stream reports its status; add a >32 KiB `cat` check to
+  `scripts/sshd-check.py` and update the networking, verification and TODO docs.
+
+## 2026-12-24 — Native BASIC CAT and MOVE
+
+- Add `CAT` to list the current VFS directory with names, file sizes and `DIR`
+  markers, plus `MOVE "source" TO "destination"` for VFS file moves.
+- Extend the native BASIC host test with CAT output and MOVE parsing checks;
+  update the BASIC compatibility matrix, README, TODO and verification notes.
+
 ## 2026-12-24 — ZXFM aggregate directory size
 
 - F9 information on a directory now recursively sums the sizes of all files

@@ -60,10 +60,13 @@ File handles are closed when the owning process is reaped. Concurrent readers
 are supported; a writer exclusively opens a path. Replacement, deletion and
 renaming of open paths (or their parent directories) are rejected.
 
-Streaming handles support files beyond the old 256 KiB whole-file buffer, with
-up to 64 KiB per read/write call. Seek stays within the existing file; sparse
-files are not supported. Whole-file SDK reads and atomic replacement retain
-their 256 KiB limit. Writes are synchronous. FAT16 has no journal and does not
+Streaming handles support files beyond the whole-file buffers, with up to
+64 KiB per read/write call. Seek stays within the existing file; sparse files
+are not supported. Whole-file SDK reads and atomic replacement now allow up to
+2 MiB; ZXFM F4 uses a 2 MiB buffer, while the F3 text preview and SFTP/shell
+transfers use streaming handles. Files larger than 2 MiB still need a streaming
+editor. Writes
+are synchronous. FAT16 has no journal and does not
 guarantee recovery from power loss or partial hardware writes. This is still a
 single-CPU kernel implementation, not an SMP-safe VFS or full POSIX filesystem.
 

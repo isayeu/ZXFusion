@@ -26,19 +26,31 @@ runtime. The modern-OS track shapes the kernel and system services:
 
 - protected ring-3 processes with private CR3 address spaces, lazy BSS,
   NX/read-only kernel pages and fault recovery;
-- a preemptive round-robin scheduler, 100 Hz PIT timer with a 1.193 MHz
-  sub-tick latch for blocking PC-speaker timing, UEFI boot and PCI
-  device discovery;
+- a preemptive round-robin scheduler with a 100 Hz HPET timer (legacy
+  replacement mode, PIT fallback) and HPET/PIT sub-tick clock for blocking
+  PC-speaker timing, plus UEFI boot and PCI device discovery;
 - a VFS with explicit mounts, persistent `/HOME`, read-only snapshots and
   process-owned streaming handles;
-- AHCI, AC'97 and E1000 drivers, IPv4/ARP/ICMP, bounded TCP and SSH/SFTP/SCP;
-- FXSAVE64 context preservation for x87/SSE (AVX/XSAVE is future work).
+- AHCI, AC'97 and E1000 drivers, DHCP-configured IPv4 with on-link/default
+  routes, ARP/ICMP, bounded TCP and SSH/SFTP/SCP;
+- ACPI discovery through the UEFI configuration table: RSDP, RSDT/XSDT, FADT,
+  DSDT `_S5`, HPET table, PM1a/PM1b control blocks and the FADT reset register,
+  with HPET timer 0 as the 100 Hz system tick (PIT fallback), the HPET main
+  counter for sub-tick PC-speaker timing, and local shell `shutdown`/`poweroff`
+  and `reboot`;
+- FXSAVE64 context preservation for x87/SSE; CR4.OSXSAVE is cleared at boot so
+  AVX/XSAVE are explicitly outside the ABI;
+- SMEP and SMAP when supported: ELF rejects W+X user segments, SMAP user-memory
+  access is permitted only during syscall dispatch, and interrupt/exception
+  entry clears AC.
 
-The next modern-OS milestones are process ABI v2
-(argv/env, wait/join/kill/priority), IPC, SMP and threads, user accounts and
-permissions, security hardening (SMEP/SMAP, W^X, ASLR/guard pages), ACPI/power
-and device management, a modern filesystem engine, DHCP/routing and production
-TCP reliability. The detailed staged plan is in [TODO.md](TODO.md).
+The next modern-OS milestones are the remaining process ABI v2 items
+(argv/env, wait/join/kill, priority and eight slots are available; a heap
+remains), IPC, SMP and threads, user accounts and
+permissions, security hardening (ASLR/guard pages, capability/least-privilege policy), ACPI
+suspend/resume, APIC timer and device management, a modern filesystem
+engine and production TCP reliability. The detailed staged plan is in
+[TODO.md](TODO.md).
 
 Spectrum CPU, ROM, ports, tape and model-specific hardware belong to user-space
 compatibility processes such as `ZX48.ELF`. The native kernel supplies generic
@@ -64,9 +76,9 @@ matures.
   allowing files and lifecycle to follow the host OS model.
 
 These are architectural goals. Current limitations, including the single-CPU
-scheduler without threads, four process slots, FAT16 storage without
-ownership/permissions or journaling, the early TCP stack, missing ACPI/power
-management, the read-only `/MNT/VDISK` snapshot, partial BASIC compatibility,
+scheduler without threads, eight process slots, FAT16 storage without
+ownership/permissions or journaling, the early TCP stack, missing ACPI
+suspend/resume and APIC timer, the read-only `/MNT/VDISK` snapshot, partial BASIC compatibility,
 and remaining Spectrum timing and peripheral differences, are documented in the
 relevant subsystem guides.
 
@@ -120,6 +132,16 @@ and application work should preserve one path namespace and explicit mount
 points. Future compatibility runtimes should remain user processes and use
 kernel services for storage, scheduling, and devices.
 
+## Local terminals and multiplexing
+
+The local shell is currently kernel-side and the console, keyboard and
+graphics state are global. PTY objects exist only inside SSHD. A local terminal
+layer should introduce reusable TTY/console objects with per-process ownership,
+then add text virtual consoles and/or a native multiplexer instead of porting
+upstream tmux. Native full-screen applications need per-console or per-pane
+console objects rather than raw ANSI byte streams. The staged design, options
+and tmux assessment are documented in [TERMINAL.md](TERMINAL.md).
+
 ## Process and CPU model
 
 The current scheduler is preemptive and switches among user processes on one
@@ -150,7 +172,9 @@ x87, MXCSR and all sixteen XMM registers before returning or selecting another
 process. Newly created tasks start with an empty x87 stack, zero XMM registers
 and default control words. This also protects compiler-generated SSE copies
 when a lazy BSS page fault occurs in the middle of a user instruction stream.
-AVX/XSAVE state is not supported by this context format. The scheduler idle loop
+The ABI explicitly disables AVX/XSAVE: kernel startup clears CR4.OSXSAVE (and
+therefore CPUID.1:ECX.OSXSAVE), so AVX/XSAVE instructions fault instead of
+silently losing state in the FXSAVE64 context format. The scheduler idle loop
 uses a dedicated stack, so a resumed process cannot overwrite a suspended
 idle frame with its next syscall.
 
@@ -160,8 +184,9 @@ zeros that section on every boot, including warm resets.
 For guest verification, `make fpu-context-app` builds `build/FPUTEST.ELF`.
 Copy it to `vdisk/` before starting the VM and run
 `RUN /MNT/VDISK/FPUTEST.ELF` alongside the background SSHD. It must report
-`FPU CONTEXT PASS` after checking lazy allocation, IRQ preemption, system calls
-and sleeps. `make test-basic-snake` runs the unmodified external
+`FPU CONTEXT PASS: LAZY FAULT, IRQ, SYSCALL, SLEEP, AVX OFF` after checking lazy
+allocation, IRQ preemption, system calls, sleeps and CPUID OSXSAVE being clear.
+`make test-basic-snake` runs the unmodified external
 `vdisk/SNAKE10.TAP` through the host interpreter/display model, checking walls,
 input, food and repeated RUN in both display modes.
 

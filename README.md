@@ -17,8 +17,12 @@ beeper; without AC'97 the earlier single-voice PC-speaker fallback remains.
 Several peripherals and some ULA timing details are still missing; the 16K
 hardware modifier, +2A/+3 memory map, four-bank ROM boot and +3 floating-bus
 latch are now present. The modern-OS
-roadmap includes process ABI v2, IPC, SMP/threads, user permissions,
-ACPI/power management, security hardening and a richer storage stack.
+roadmap includes the remaining process ABI v2 items (a heap;
+argv/env, wait/join/kill, priority and eight slots are present), IPC, SMP/threads, user permissions,
+ACPI suspend/resume, APIC timer, security hardening and a richer storage
+stack. The local terminal, virtual-console and native-multiplexer plan is in
+[docs/TERMINAL.md](docs/TERMINAL.md); upstream tmux is deferred until a POSIX
+compatibility layer exists.
 
 **Экспериментальная современная ОС для x86-64 с подсистемой совместимости
 ZX Spectrum, организованная как система общего назначения с иерархией и
@@ -39,8 +43,13 @@ beeper; без AC'97 остаётся прежний одноголосный PC
 `.SNA` для +3 всё ещё отсутствуют;
 +3 floating-bus latch
 и базовая точность ULA уже реализованы. В планах современной
-ОС — process ABI v2, IPC, SMP/потоки, права пользователей, ACPI/управление
-питанием, усиление безопасности и более развитый стек хранения.
+ОС — оставшиеся части process ABI v2 (heap; argv/env, wait/join/kill,
+priority и восемь слотов уже есть), IPC, SMP/потоки, права пользователей,
+ACPI suspend/resume,
+таймер APIC, усиление безопасности и более развитый стек хранения. План
+локальных терминалов, виртуальных консолей и нативного мультиплексора —
+в [docs/TERMINAL.md](docs/TERMINAL.md); upstream tmux отложен до появления
+POSIX-слоя.
 
 ## Design direction / Направление развития
 
@@ -65,23 +74,26 @@ The modern-OS track is a first-class goal alongside Spectrum compatibility, not
 an afterthought. The kernel and system services already provide protected ring-3
 processes, private address spaces, NX/read-only kernel pages, a preemptive
 scheduler, UEFI boot and PCI device discovery, a VFS with explicit mounts and
-process-owned streaming handles, AHCI/AC'97/E1000 drivers, IPv4/TCP and an SSH
-server. The next modern-OS milestones are process ABI v2
-(argv/env, wait/join/kill/priority), IPC, SMP/threads, user accounts and
-permissions, security hardening (SMEP/SMAP, W^X, ASLR/guard pages), ACPI/power
-and device management, a modern filesystem engine, DHCP/routing and production
-TCP reliability.
+process-owned streaming handles, AHCI/AC'97/E1000 drivers, DHCP-configured IPv4
+with on-link/default routes, TCP and an SSH server. The next modern-OS milestones
+are the remaining process ABI v2 items (argv/env, wait/join/kill, priority and
+eight slots are available; a heap remains), IPC, SMP/threads, user
+accounts and permissions, security hardening (ASLR/guard pages, capability/least-privilege policy),
+ACPI suspend/resume, APIC timer and device management, a modern filesystem
+engine and production TCP reliability.
 
 Современная ОС — равноправная цель наряду с совместимостью Spectrum, а не
 второстепенное дополнение. Ядро и системные сервисы уже дают защищённые ring-3
 процессы, приватные адресные пространства, NX/read-only страницы ядра,
 вытесняющий планировщик, UEFI-загрузку и PCI-обнаружение устройств, VFS с
 явными точками монтирования и принадлежащими процессам потоковыми файловыми
-дескрипторами, драйверы AHCI/AC'97/E1000, стек IPv4/TCP и SSH-сервер. Следующие
-вехи современной ОС: process ABI v2 (argv/env, wait/join/kill/priority), IPC,
-SMP/потоки, пользователи и права, усиление безопасности (SMEP/SMAP, W^X,
-ASLR/guard pages), ACPI/управление питанием и устройствами, современный
-файловый движок, DHCP/маршрутизация и надёжный TCP.
+дескрипторами, драйверы AHCI/AC'97/E1000, DHCP-настроенный IPv4 с таблицей
+маршрутов, TCP и SSH-сервер. Следующие вехи современной ОС: оставшиеся части
+process ABI v2 (argv/env, wait/join/kill, priority и восемь слотов уже есть;
+heap), IPC, SMP/потоки, пользователи и права,
+усиление безопасности (ASLR/guard pages, capability/least-privilege policy),
+ACPI suspend/resume, таймер APIC и управление устройствами, современный файловый
+движок и надёжный TCP.
 
 Spectrum compatibility remains a user-space workload, not the definition of the
 operating system; see the roadmap in [TODO.md](docs/TODO.md).
@@ -92,26 +104,38 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
 
 - Modern protected kernel: UEFI boot, x86-64, interrupt handling, physical and
   virtual memory, per-process address spaces, NX/read-only kernel pages, ring-3
-  user applications and a 100 Hz preemptive round-robin scheduler for up to four
+  user applications and a 100 Hz preemptive round-robin scheduler for up to eight
   concurrent processes.
+- ACPI table discovery (RSDP, RSDT/XSDT, FADT, DSDT `_S5`, HPET), PM1a/PM1b
+  poweroff and the FADT reset register. The 100 Hz system tick uses HPET timer 0
+  in legacy replacement mode, with PIT fallback; the HPET main counter provides
+  sub-tick PC-speaker/BASIC BEEP timing. Local shell commands `shutdown`/
+  `poweroff` and `reboot` are available.
+- SMEP/SMAP when supported and W^X user mappings: ELF rejects W+X segments;
+  SMAP user-memory access is confined to the syscall dispatch window, while
+  interrupt and exception entry clears AC.
 - Shell commands: `help`, `ls`, `cat`, `df`, `cd`, `pwd`, `mkdir`, `rm`, `cp`,
-  `mv`, `basic`, `zxfm`, `playwav`, `sshd`, `run`, `clear`, `mem`, `uptime`, and
-  `hostname`.
+  `mv`, `basic`, `zxfm`, `playwav`, `sshd`, `run`, `clear`, `mem`, `uptime`,
+  `hostname`, `shutdown`, `poweroff`, and `reboot`. `cp` and `mv` replace an
+  existing destination file; directories and
+  copying or moving a file onto itself are rejected.
 - VFS with FAT16 system disk, persistent `/HOME` data disk, process-owned
   streaming file handles, and a read-only `/MNT/VDISK` volume. The QEMU launcher creates
   `/MNT/VDISK` from the host `vdisk/` folder on each run; it is read-only to the
   guest, and guest changes do not persist.
 - ZX Fusion BASIC with program editing, loops, branches, subroutines, arrays,
-  string operations, graphics commands, `LOAD`/`SAVE`, `RND`, `INKEY$`, and
-  `BEEP`. `BEEP` accepts fractional seconds through a microsecond PC-speaker
+  string operations, graphics commands, `LOAD`/`SAVE`, `CAT`, file `MOVE`,
+  `RND`, `INKEY$`, and `BEEP`. `BEEP` accepts fractional seconds through a microsecond PC-speaker
   path; `PAUSE` aligns to the next 50 Hz frame. `Ctrl+C` interrupts a running
   program; `CONTINUE` resumes it.
 - `ZXFM`, a two-panel file manager with navigation, BASIC open/view/edit,
-  copy, move, directory creation, marking, and delete operations.
+  copy, move, directory creation, marking, and delete operations. Panel paths,
+  selections and marks persist between sessions in `/HOME/ZXFM.STA`.
 - `PLAYWAV` plays integer and IEEE-float PCM WAV (8/16/24/32-bit PCM,
-  32-bit float, WAVE_FORMAT_EXTENSIBLE), Ogg Vorbis and compiled STC Sound
-  Tracker modules. STC uses a native 50 Hz AY engine and the same 44.1 kHz AC'97
-  output; Ctrl+C stops playback.
+  32-bit float, WAVE_FORMAT_EXTENSIBLE), Ogg Vorbis (1-8 channels, 8-192 kHz,
+  same-format chained links, downmixed to mono) and compiled STC Sound Tracker
+  modules. STC uses a native
+  50 Hz AY engine and the same 44.1 kHz AC'97 output; Ctrl+C stops playback.
 - Native graphics API and PC-speaker tones generated through PIT channel 2.
 - `ZX48.ELF`, a separate user process that runs 48K/128K/+2 `.SNA` and
   16K/48K/128K/+2/+2A/+3 `.Z80` snapshots, 48K/128K/+2/+3 ROM images (`ROM16`
@@ -148,20 +172,33 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   Enter on a `.DSK` boots the +3 ROM with the floppy image attached.
   These return to
   the same directories and selections after ZX48 exits.
-- Intel E1000 Ethernet driver for QEMU, static QEMU user-mode IPv4, ARP, and
-  ICMP `ping` diagnostics, plus loopback-forwarded read-only UDP/TCP status
-  queries and a TCP socket API for up to four concurrent clients. General-purpose
-  networking and DHCP are not implemented yet. The kernel also has bounded
-  outbound TCP connections for SSH local forwarding. `sshd` supports SSH-2.0 with
-  Curve25519/Ed25519, AES-128/192/256-CTR, HMAC-SHA-256/512 including
-  OpenSSH Encrypt-then-MAC, password,
+- Intel E1000 Ethernet driver for QEMU, a boot-time DHCP client with static
+  QEMU user-mode fallback, an on-link/default route table, ARP and ICMP `ping`
+  diagnostics, plus loopback-forwarded read-only UDP/TCP status queries and a TCP
+  socket API for up to four concurrent clients. The status query reports the
+  current DHCP or static address. The local and SSH shells expose Linux-style
+  `ip` and hostname-aware `ping`. General-purpose multi-interface networking is
+  still in development. The kernel also has bounded outbound TCP connections for
+  SSH local forwarding. `sshd` supports SSH-2.0 with
+  Curve25519/Ed25519, AES-128/192/256-CTR and AES-128/256-GCM, HMAC-SHA-256/512
+  including OpenSSH Encrypt-then-MAC, password,
   keyboard-interactive and optional
   public-key authentication, basic shell/exec channels, SFTP v3 with
-  file-handle I/O for large files, and verified OpenSSH `scp` transfers. OpenSSH local `-L` forwarding supports one
+  file-handle I/O for large files, FSETSTAT resizing, and verified OpenSSH `scp`
+  and legacy `scp -O` file and recursive directory transfers. OpenSSH local `-L`
+  forwarding supports one
   `direct-tcpip` IPv4-literal target per session. The SSH shell offers per-session
-  `pwd`/`cd`, filesystem-backed `ls`/`cat`, and PTY echo/edit keys.
+  `pwd`/`cd`, filesystem-backed `ls` and streaming `cat`, and PTY echo/edit keys.
 - Run `make test-sshd` for the protocol check and
-  `python3 scripts/sshd-check.py` for OpenSSH integration.
+  `python3 scripts/sshd-check.py` for OpenSSH integration, including
+  AES-128-GCM/AES-256-GCM and 16 KiB rekey cases, a >32 KiB streamed `cat`,
+  FSETSTAT resize, shell `cp`/`mv` overwrite, the `ip -c a` / hostname `ping`
+  commands, and `scp -O` file, directory-target and recursive transfers.
+  Run `python3 scripts/test-net-dhcp-vm.py` for the boot-time DHCP lease and
+  route selection; it boots QEMU on a custom user-mode subnet and checks the
+  lease and TCP status endpoint. Run `python3 scripts/test-net-config-vm.py` for
+  `/ETC/NETWORK.CFG` static mode, DHCP DNS overrides, background lease renewal
+  and expiry/reacquisition; it runs four boots against a temporary image copy.
 - Run `make test-beeper-mixer test-zx48-audio test-ay-mixer` for the host
   beeper/AY PCM checks. `python3 scripts/test-zx48-audio-vm.py` captures and
   checks 48K beeper, 48K/128K/+2 AY, Fuller Box AY, mixed audio and the
@@ -180,7 +217,8 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   completion/cancellation and QEMU audio capture.
 - Run `python3 scripts/test-basic-beep-vm.py` for BASIC BEEP/PAUSE audio:
   two fractional-duration beeps around a PAUSE are captured from the PC speaker,
-  and `make test-basic-numeric` checks the exact microsecond conversion.
+  and `make test-basic-numeric` checks the exact microsecond conversion and
+  CAT/MOVE command coverage.
 - Run `python3 scripts/test-zx48-golden-vm.py` to load the project-owned
   `Z80DEMO.TAP`/`SNA`/`Z80` fixtures and compare their normalized 256x192
   screen with `tests/fixtures/zx48-golden/Z80DEMO.PPM`.
@@ -207,10 +245,38 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
 - Run `python3 scripts/test-zxfm-editor-vm.py` for the ZXFM F4 text editor:
   open `EDIT.TXT` in `/HOME`, append text and a second line, save with F2,
   exit with Esc and compare the written bytes.
+  Run `python3 scripts/test-zxfm-large-editor-vm.py` to edit a 320 KiB file
+  through the F4 buffer and verify the saved bytes.
   Run `python3 scripts/test-zxfm-delete-vm.py` for recursive F8 directory
   deletion, including nested files and preservation of an unrelated file.
   Run `python3 scripts/test-zxfm-size-vm.py` for the F9 aggregate directory
-  size modal.
+  size modal. Run `python3 scripts/test-zxfm-overwrite-vm.py` for the F5/F6
+  overwrite prompt: confirmed overwrite, declined overwrite and move overwrite.
+  Run `python3 scripts/test-zxfm-menu-vm.py` for the F10 action menu and its
+  INFO entry. Run `python3 scripts/test-zxfm-view-vm.py` for the F3 streaming
+  viewer on a file larger than 256 KiB. Run
+  `python3 scripts/test-zxfm-saveas-vm.py` for the F4 editor F8 Save As flow.
+  Run `python3 scripts/test-zxfm-undo-vm.py` for Ctrl+Z/Ctrl+Y undo and redo.
+  Run `python3 scripts/test-zxfm-selection-vm.py` for Shift+arrow selection and
+  cut/copy/paste. Run `python3 scripts/test-zxfm-marks-vm.py` for mark and
+  session persistence in `/HOME/ZXFM.STA`. Run
+  `python3 scripts/test-zxfm-syntax-vm.py` for BASIC syntax
+  highlighting in `.BAS` files.
+- Run `python3 scripts/test-shell-overwrite-vm.py` for local shell `cp`/`mv`
+  replacement of existing destination files; `scripts/sshd-check.py` checks the
+  same commands through OpenSSH.
+- Run `python3 scripts/test-acpi-vm.py` for ACPI reboot (second boot), HPET
+  timer 0 at 100 Hz, and poweroff (QEMU exits).
+- Run `python3 scripts/test-security-vm.py` for SMEP/SMAP CR4 state and a
+  user-mode HELLO write syscall under SMAP.
+- Run `python3 scripts/test-args-vm.py` for shell argv parsing, the
+  per-process argv/env vectors, and default environment values.
+- Run `python3 scripts/test-process-slots-vm.py` to spawn seven children from
+  one parent and verify the eight-slot process table.
+- Run `python3 scripts/test-wait-vm.py` for `wait/join`, exit status,
+  direct-child `kill` and result queuing.
+- Run `python3 scripts/test-priority-vm.py` for default/self/child priority
+  values, inheritance and invalid arguments.
 - Run `make test-playwav` for the PLAYWAV WAV formats (PCM 8/16/24/32-bit,
   float and extensible). Run `make test-zx48-interrupts test-zx48-tap-stream
   test-basic-numeric test-zx48-plus3 test-zx48-timing test-zx48-floating-bus
@@ -220,10 +286,12 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   `make test-z80-reference` for
   all six Z80 reference suites, including strict flags and MEMPTR. The MIT
   `z80test` fixtures are under `tests/fixtures/z80test/`.
-- Native process calls: `zx_spawn`, `zx_yield`, and `zx_sleep`; each process
-  has an independent address space and stack.
+- Native process calls: `zx_spawn`, `zx_spawn_args`, `zx_yield`, `zx_sleep`,
+  `zx_wait`, `zx_kill`, `zx_set_priority`, `zx_get_priority`,
+  `zx_exit_status`, `zx_get_argv`, and `zx_get_env`; each process has an
+  independent address space, stack, argv vector and environment vector.
 
-See [filesystem layout](docs/FILESYSTEM.md), [architecture direction](docs/ARCHITECTURE.md), [BASIC compatibility](docs/BASIC_COMPATIBILITY.md), [ZX48 runtime](docs/ZX48_RUNTIME.md), [SDK](docs/SDK.md), [ZXFM guide](docs/ZXFM.md), and the [complete verification protocol (Russian)](docs/FULL_VERIFICATION_RU.md) for details and current limitations.
+See [filesystem layout](docs/FILESYSTEM.md), [architecture direction](docs/ARCHITECTURE.md), [local terminal plan](docs/TERMINAL.md), [BASIC compatibility](docs/BASIC_COMPATIBILITY.md), [ZX48 runtime](docs/ZX48_RUNTIME.md), [SDK](docs/SDK.md), [ZXFM guide](docs/ZXFM.md), and the [complete verification protocol (Russian)](docs/FULL_VERIFICATION_RU.md) for details and current limitations.
 
 ## Build and run / Сборка и запуск
 
@@ -255,8 +323,10 @@ the backend with `ZXFUSION_AUDIO_DRIVER=pipewire`, `alsa`, or `sdl`; use `none`
 for silent/headless runs. `HEADLESS=1` starts QEMU without a display. For GDB
 startup debugging, set `DEBUG=1`. The launcher creates a local QMP control
 socket at `build/qmp.sock` by default; set `ZXFUSION_QMP_SOCKET` to choose a
-different path. A local controller can inspect or stop the VM; restarting is
-done by launching the same script again. The kernel temporarily starts
+different path. `ZXFUSION_NET_EXTRA` appends extra QEMU user-mode network
+options to the `-nic` argument for tests. A local controller can inspect or stop
+the VM; restarting is done by launching the same script again. The kernel
+temporarily starts
 `/USR/BIN/SSHD.ELF` during
 boot so the service is available for remote debugging; it returns to the shell
 if the service exits.
@@ -270,7 +340,8 @@ fixtures, captures and results are stored in `build/pcm-vm-test/`.
 VDISK snapshot, allowing tests without replacing the bundled audio sample.
 Run `python3 scripts/test-playwav-ogg-vm.py` to check Ogg Vorbis playback,
 the host reference decoder and ZXFM's OGG launch path; it uses the synthetic
-`vdisk/OGGTEST.OGG` and `vdisk/OGG48.OGG` fixtures and stores its results in
+`vdisk/OGGTEST.OGG`, `vdisk/OGG48.OGG`, `vdisk/OGG8K.OGG`,
+`vdisk/OGG6CH.OGG` and `vdisk/OGGCHAIN.OGG` fixtures and stores its results in
 `build/playwav-ogg-vm-test/`.
 
 For host-side audio diagnostics, set `ZXFUSION_AUDIO_DRIVER=wav`. QEMU then
@@ -339,13 +410,17 @@ interactive stop/continue and break actions. `DEMO.BAS`, `GESS.BAS`,
 `GRAPHICS.BAS`, and the golf course utilities remain standalone examples.
 
 Run `zxfm` from the shell to open the file manager. Use Tab to switch panels,
-the arrow keys to navigate, Enter to open, F3 to view, F4 to edit an ASCII
-text or `.BAS` file in the built-in editor, F5 to copy, F6 to move, F7 to
-create a directory, and F8 to delete files or directories recursively after
-confirmation. F4 on a `.TAP` still imports the
+the arrow keys to navigate, Enter to open, F3 to view (streaming text preview for
+  large files), F4 to edit an ASCII
+text or `.BAS` file up to 2 MiB in the built-in editor, F5 to copy, F6 to move, F7 to
+create a directory, F8 to delete files or directories recursively after
+confirmation, and F10 to open the action menu. F5/F6 ask before overwriting an
+existing destination file. F4 on a `.TAP` still imports the
 native BASIC program. The editor supports arrows, Home/End, PageUp/PageDown,
-Insert, search, go-to-line and save/exit confirmation; binary and non-ASCII
-files are rejected, and VDISK files open read-only.
+Insert, search, go-to-line, Save As with F8, Ctrl+Z/Ctrl+Y undo/redo, selection
+with Shift+arrows, cut/copy/paste, BASIC syntax highlighting for `.BAS` files,
+and save/exit confirmation; binary and non-ASCII files are rejected, and VDISK
+files open read-only.
 After a BASIC program opened from ZXFM exits with `EXIT`, ZXFM resumes with its
 panel paths and selection restored. The guest's `/MNT/VDISK` remains read-only.
 F9 shows the selected item's type and size; for a directory it reports the
@@ -353,9 +428,20 @@ aggregate size of all files below it.
 
 Run `RUN /USR/BIN/PROCS.ELF` to see process creation and timer scheduling:
 the demo starts `HELLO.ELF` as a child, then sleeps and resumes several times.
+`RUN /USR/BIN/ARGS.ELF alpha beta` demonstrates argv and environment delivery;
+the app writes its vectors to `/HOME/ARGS.TXT`.
+`RUN /USR/BIN/SLOTS.ELF` spawns seven `HELLO.ELF` children and writes the
+successful count to `/HOME/SLOTS.TXT`.
+`RUN /USR/BIN/WAITTEST.ELF` waits for children with exit statuses 7 and 9,
+kills a sleeping child and writes its checks to `/HOME/WAIT.TXT`.
+`RUN /USR/BIN/PRIOTEST.ELF` exercises priority inheritance, direct-child
+priority changes and writes its checks to `/HOME/PRIO.TXT`.
 
-Run `net` to show the emulated adapter's MAC address, or `ping 10.0.2.2` to
-check the QEMU user-mode network. While the VM is running, `python3
+Run `ip -c a` (or `net`) to show the emulated adapter's MAC and current
+DHCP/static IPv4 configuration, `ip route` to show the routes, or
+`ping 10.0.2.2` / `ping ya.ru` to check the QEMU user-mode network with an IPv4
+literal or DNS hostname. Network settings live in `/ETC/NETWORK.CFG`; the
+repository source is `etc/NETWORK.CFG`. While the VM is running, `python3
 scripts/net-status.py` reads its text status over TCP (`--udp` selects UDP). See
 [Networking](docs/NETWORKING.md) for the current network scope and SSH limits.
 Run `sshd` from any current directory to start the SSH server at
@@ -387,6 +473,7 @@ replace the interactive VM checks in [FULL_VERIFICATION_RU.md](docs/FULL_VERIFIC
 - `src/kernel/` — kernel, memory, interrupts, storage, and device code
 - `src/user/` — native applications, BASIC, and SDK
 - `src/abi/` — syscall and key-code definitions
+- `etc/` — default guest system configuration (for example `NETWORK.CFG`)
 - guest root filesystem — `/BOOT`, `/USR/BIN`, `/ETC`, `/HOME`, `/MNT`, `/TMP`, and `/VAR`
 - `vdisk/` — BASIC samples and files copied to the guest `/MNT/VDISK`
 - `docs/` — compatibility, API, and application documentation
@@ -400,9 +487,10 @@ work can be reviewed and built without that listing.
 
 ## Project status / Статус проекта
 
-ZX Fusion supports up to four scheduled user processes and a basic QEMU E1000
-network path with an early TCP API for up to four clients. General-purpose
-TCP/IP is still in development. SSH supports encrypted password sessions, with
+ZX Fusion supports up to eight scheduled user processes and a QEMU E1000 network
+path with DHCP-configured IPv4, an on-link/default route table and an early TCP
+API for up to four clients. General-purpose multi-interface TCP/IP is still in
+development. SSH supports encrypted password sessions, with
 a remote shell limited to its built-in command set.
 The 48K/128K/+2 snapshot runtime does not yet provide complete Spectrum
 hardware compatibility; additional peripherals and remaining ULA timing work
@@ -418,13 +506,14 @@ The gate-array contention model uses banks 4-7, the 1/0/7/6/5/4/3/2 pattern, a
 cannot identify whether a 128K image came from a +2, so 128K SNA files use
 `128.ROM`.
 The modern-OS track is equally active: SMP/threads, user permissions,
-ACPI/power management, security hardening and a richer storage/network stack are
-on the roadmap.
+ACPI suspend/resume, APIC timer, security hardening and a richer
+storage/network stack are on the roadmap.
 Storage is FAT16; `/MNT/VDISK` is currently read-only and recreated from the host
 folder for each QEMU launch.
 
-ZX Fusion запускает до четырёх пользовательских процессов по планировщику и
-имеет базовый сетевой путь E1000 для QEMU и ранний TCP API до четырёх клиентов;
+ZX Fusion запускает до восьми пользовательских процессов по планировщику и
+имеет базовый сетевой путь E1000 для QEMU с DHCP/статической адресацией и
+таблицей маршрутов, а также ранний TCP API до четырёх клиентов;
 TCP/IP общего назначения и расширение SSH shell остаются дальнейшей работой.
 Среда запускает снимки 16K/48K/128K/+2 и отдельные CODE TAP, но полная совместимость
 оборудования, включая часть периферии и некоторые детали ULA, остаётся
@@ -436,8 +525,8 @@ Contention +3 смоделирован через банки 4–7, шаблон
 и задержку только MREQ. Для `.Z80` +2 используется `PLUS2.ROM`; формат `.SNA`
 не сохраняет различие между 128K и +2.
 Направление современной ОС развивается равноправно: SMP/потоки, права
-пользователей, ACPI/управление питанием, усиление безопасности и более развитый
-стек хранения/сети — в планах.
+пользователей, ACPI suspend/resume, таймер APIC, усиление безопасности и
+более развитый стек хранения/сети — в планах.
 Файловая система — FAT16; `/MNT/VDISK` доступен только для чтения и заново
 формируется из каталога хоста при каждом запуске QEMU.
 

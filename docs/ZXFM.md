@@ -36,8 +36,9 @@ its text viewer.
 Use `PLAYWAV` (default `/MNT/VDISK/PCMTEST.WAV`) or `PLAYWAV PATH` from the
 shell; the explicit path is consumed by the player. The player accepts integer PCM 8/16/24/32-bit, 32-bit IEEE-float and
 `WAVE_FORMAT_EXTENSIBLE` WAV files, mono/stereo, 22.05/44.1/48 kHz, and Ogg
-Vorbis streams (mono/stereo, 22.05/44.1/48 kHz, seekable single-stream files),
-converts stereo to mono, and streams bounded blocks to the AC'97 44.1 kHz
+Vorbis streams (1-8 channels, 8-192 kHz, same-format chained seekable files),
+converts mono or multi-channel audio to mono by averaging channels, and streams
+bounded blocks to the AC'97 44.1 kHz
 device. Ogg Vorbis is decoded by the bundled fixed-point Tremor decoder. Press
 Ctrl+C to stop. 8-bit PCM is unsigned; 16/24/32-bit PCM is signed little
 endian. Conversion from 24-bit or 32-bit PCM discards the low sample byte/word;
@@ -79,28 +80,47 @@ ASCII letter case.
   needed. Machine-code loaders embedded in BASIC lines must use ZX48, not
   the native BASIC importer. Custom EAR-reading routines can use ZX48's
   explicit `PULSE`/`TZX` waveform modes.
+- F3 previews a regular file as text through a streaming handle, showing the
+  first 19 lines; the preview no longer loads the whole file into the 256 KiB
+  buffer. Specialized TAP, snapshot, screen, ROM, DSK and audio files keep their
+  identification screens.
 - F9 shows the selected item's name, kind, and size in bytes. For a directory
   it reports the aggregate size of all files below it. If the recursive scan
   reaches the per-directory 512-entry listing limit, it reports
   `SIZE: UNAVAILABLE` rather than an incomplete total.
+- F10 opens the `ACTIONS` menu: View, Edit, Copy, Move, Rename, New Dir, Delete,
+  Info, Refresh and Quit. Up/Down changes the highlighted action, Enter runs it,
+  and Esc cancels. Each menu entry invokes the same operation as its direct key.
 - F4 opens the full-screen ASCII editor. Arrow keys, Home/End, PageUp/PageDown,
   Enter, Backspace and Delete edit and navigate; Insert or F6 toggles
-  insert/overwrite mode; F2 saves, F3 searches, F5 jumps to a line, F7 finds
-  the next match, F9 shows help and Esc exits with an unsaved-change prompt.
-  Tabs, LF and CRLF are handled; files with non-ASCII/control bytes or mixed
-  line endings are rejected. Files outside `/HOME` open read-only, so the
-  editor refuses to save them. Undo, block cut/copy/paste and Save As are not
-  implemented yet.
+  insert/overwrite mode; F2 saves, F8 performs Save As, F3 searches, F5 jumps to
+  a line, F7 finds the next match, F9 shows help and Esc exits with an
+  unsaved-change prompt. Ctrl+Z undoes and Ctrl+Y redoes up to 256 editing
+  operations, including insertions, deletions and overwrite replacements.
+  Shift+arrows select text; Ctrl+Insert copies, Shift+Insert pastes and
+  Shift+Delete cuts. Typing, Enter, Backspace or Delete replaces or removes an
+  active selection, and Esc clears it. The clipboard holds up to 64 KiB. For
+  `.BAS` files the editor highlights BASIC keywords in yellow, quoted strings in
+  cyan and `REM`/apostrophe comments in green. Save As accepts an 8.3 name in the
+  same directory,
+  switches the active path after writing, and asks before replacing a different
+  existing file. Tabs, LF and CRLF are handled; files with non-ASCII/control
+  bytes or mixed line endings are rejected. Files outside `/HOME` open
+  read-only, so the editor refuses to save them until they are copied to
+  `/HOME`. The edit buffer is 2 MiB; larger files remain available through the
+  streaming F3 viewer. UTF-8/cyrillic input is not implemented yet.
 - F2 renames the selected file or directory in place. Enter a new 8.3 name in
   the centered dialog. `/MNT/VDISK` is read-only; an existing destination name is
   never overwritten.
 - F5 copies the selected file to the other panel's current directory, or all
-  marked files in the active panel. F6 moves the same selection set. Transfers
-  report successful and failed counts; names that already exist are refused.
+  marked files in the active panel. F6 moves the same selection set. If a
+  destination file already exists, ZXFM asks `OVERWRITE EXISTING FILE?`; Y
+  replaces it, while N or Esc skips it without changing either file. Directories
+  are not overwritten. Transfers report successful, failed and skipped counts.
   F5 can copy a file from `/MNT/VDISK`, but writes only to the system FAT16 volume. F6 moves a
   file between directories on the system volume. The destination directory must
-  exist and must not already contain a file with the same name. Files are copied in
-  4 KiB chunks and can be larger than 32 KiB; empty files are supported.
+  exist. Files are copied in 4 KiB chunks and can be larger than 32 KiB; empty
+  files are supported.
 - F7 opens a centered modal name box; type an 8.3 name, Enter creates it, and Esc
   cancels. Backspace edits the name. `/MNT/VDISK` is read-only. The parent directory
   must have a free entry.
@@ -113,8 +133,15 @@ ASCII letter case.
   panel. `>` identifies the active selection and `*` identifies marked files.
 - R refreshes the active directory; Esc returns to the shell.
 
-Marks are currently in-memory UI state. Batch operations use all marks in the
-active panel; with no marks, F5/F6 use the current row.
+Panel paths, the selected files and marked filenames are saved to
+`/HOME/ZXFM.STA` when ZXFM exits normally or starts a program. A fresh launch
+restores that session, resolving selections and marks by filename; marks still
+apply only to files and are cleared by directory navigation as before. Delete
+`/HOME/ZXFM.STA` to reset the saved session. The state file is hidden from
+ZXFM's own directory listing; the shell and SFTP still see it.
+
+Batch operations use all marks in the active panel; with no marks, F5/F6 use
+the current row.
 
 The system image includes `/VAR/LIB/ZXFM/DELTEST` as a disposable F8 walkthrough: try
 deleting `DELETE.ME`, then the empty `EMPTY` directory. `FULL` and its nested
@@ -129,12 +156,12 @@ copy to the other panel's current directory.
 2. **Selection workflow** — per-panel multi-selection, mark all, invert, clear,
    and visible counts. Implemented; verify interactively in QEMU.
 3. **File operations** — rename, copy, move, directory creation, and delete are
-   implemented for the active row; F5/F6 also operate on marked files, and F8
-   deletes a file or a directory with its contents after confirmation. Next:
-   overwrite confirmation.
+   implemented for the active row; F5/F6 also operate on marked files, prompt
+   before overwriting existing destination files, and F8 deletes a file or a
+   directory with its contents after confirmation.
 4. **Usability** — file information (F9, including aggregate directory size),
-   alphabetical sorting and viewport scrolling are implemented; action menu
-   remains.
+   alphabetical sorting, viewport scrolling and the F10 action menu are
+   implemented.
 
 The storage layer allocates FAT16 clusters and directory entries for copies. The
 system volume is writable; `/MNT/VDISK` remains a read-only host snapshot.
