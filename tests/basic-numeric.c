@@ -31,6 +31,33 @@ int zx_replace_file(const char *path, const char *buffer, zx_size_t length) {
     memcpy(saved_file,buffer,length); saved_size=(unsigned int)length; return 0;
 }
 int zx_delete_path(const char *path) { (void)path; return -1; }
+static zx_dir_entry test_directory[4];
+static unsigned int test_directory_count;
+static char test_cwd[64] = "/HOME";
+static char test_move_source[64];
+static char test_move_destination[64];
+static int test_move_result;
+int zx_getcwd(char *buffer, zx_size_t capacity) {
+    unsigned int length = (unsigned int)strlen(test_cwd);
+    if (length + 1 > capacity) return -1;
+    memcpy(buffer, test_cwd, length + 1);
+    return (int)length;
+}
+int zx_list_directory(const char *path, zx_dir_entry *entries,
+                      unsigned int capacity) {
+    (void)path;
+    if (test_directory_count > capacity) return -1;
+    for (unsigned int i = 0; i < test_directory_count; ++i)
+        entries[i] = test_directory[i];
+    return (int)test_directory_count;
+}
+int zx_move_file(const char *source, const char *destination) {
+    strncpy(test_move_source, source, sizeof(test_move_source) - 1);
+    test_move_source[sizeof(test_move_source) - 1] = '\0';
+    strncpy(test_move_destination, destination, sizeof(test_move_destination) - 1);
+    test_move_destination[sizeof(test_move_destination) - 1] = '\0';
+    return test_move_result;
+}
 int zx_gfx_border(int color) { (void)color; return 0; }
 int zx_gfx_plot(int x, int y) { (void)x; (void)y; return 0; }
 int zx_gfx_set_udg(unsigned int index, const unsigned char rows[8]) {
@@ -579,6 +606,46 @@ int main(void) {
         numeric_arrays[0][0]!=42 || numeric_arrays[0][1]!=99) {
         fputs("BASIC compact array reload failed\n",stderr); return 1;
     }
-    puts("BASIC numeric expressions, screen attributes, INKEY$, SCREEN$, atomic program/array SAVE OK");
+    test_directory_count = 2;
+    memset(test_directory, 0, sizeof(test_directory));
+    strcpy(test_directory[0].name, "HELLO.BAS");
+    test_directory[0].size = 123;
+    strcpy(test_directory[1].name, "TREE/");
+    test_directory[1].is_directory = 1;
+    test_output_length = 0;
+    test_output[0] = '\0';
+    branch = 0;
+    branch_target = 0;
+    if (execute_statement("CAT", &branch, &branch_target) != BASIC_OK ||
+        strcmp(test_output,
+               "HELLO.BAS     123 B\nTREE/         DIR\n") != 0) {
+        fprintf(stderr, "BASIC CAT output mismatch: [%s]\n", test_output);
+        return 1;
+    }
+    test_directory_count = 0;
+    test_output_length = 0;
+    test_output[0] = '\0';
+    if (execute_statement("CAT", &branch, &branch_target) != BASIC_OK ||
+        strcmp(test_output, "DIRECTORY EMPTY\n") != 0) {
+        fprintf(stderr, "BASIC empty CAT output mismatch: [%s]\n", test_output);
+        return 1;
+    }
+    test_move_result = 0;
+    test_move_source[0] = '\0';
+    test_move_destination[0] = '\0';
+    if (execute_statement("MOVE \"OLD.TXT\" TO \"NEW.TXT\"",
+                          &branch, &branch_target) != BASIC_OK ||
+        strcmp(test_move_source, "OLD.TXT") != 0 ||
+        strcmp(test_move_destination, "NEW.TXT") != 0) {
+        fputs("BASIC MOVE did not pass source and destination\n", stderr);
+        return 1;
+    }
+    test_move_result = -1;
+    if (execute_statement("MOVE \"A\" TO \"B\"",
+                          &branch, &branch_target) != BASIC_FILE_ERROR) {
+        fputs("BASIC MOVE failure was not reported\n", stderr);
+        return 1;
+    }
+    puts("BASIC numeric expressions, screen attributes, INKEY$, SCREEN$, CAT/MOVE, atomic program/array SAVE OK");
     return 0;
 }

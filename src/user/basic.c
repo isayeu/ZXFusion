@@ -3042,6 +3042,8 @@ static int execute_def_fn(const char *argument) {
 
 static int execute_array_file(const char *argument, int save);
 static int execute_erase(const char *argument);
+static int execute_cat(void);
+static int execute_move(const char *argument);
 
 static int execute_statement(const char *text, int *jump, unsigned int *target) {
     *jump = 0;
@@ -3080,6 +3082,10 @@ static int execute_statement(const char *text, int *jump, unsigned int *target) 
     if (argument != 0) return execute_array_file(argument, 2);
     argument = command_argument(text, "ERASE");
     if (argument != 0) return execute_erase(argument);
+    argument = command_argument(text, "CAT");
+    if (argument != 0 && *argument == '\0') return execute_cat();
+    argument = command_argument(text, "MOVE");
+    if (argument != 0) return execute_move(argument);
     argument = command_argument(text, "RANDOMIZE");
     if (argument != 0) {
         long long seed = 0;
@@ -3748,6 +3754,53 @@ static int execute_erase(const char *argument) {
     return zx_delete_path(path) < 0 ? BASIC_FILE_ERROR : BASIC_OK;
 }
 
+static int execute_cat(void) {
+    char path[64];
+    if (zx_getcwd(path, sizeof(path)) < 0) return BASIC_FILE_ERROR;
+    static zx_dir_entry entries[ZX_SYS_DIR_MAX];
+    int count = zx_list_directory(path, entries, ZX_SYS_DIR_MAX);
+    if (count < 0) return BASIC_FILE_ERROR;
+    if (count == 0) {
+        static const char empty[] = "DIRECTORY EMPTY\n";
+        (void)zx_write(empty, sizeof(empty) - 1);
+        return BASIC_OK;
+    }
+    for (int entry = 0; entry < count; ++entry) {
+        char line[32];
+        unsigned int length = 0;
+        unsigned int name_length = string_length(entries[entry].name);
+        if (name_length > 13) name_length = 13;
+        for (unsigned int i = 0; i < name_length; ++i)
+            line[length++] = entries[entry].name[i];
+        while (length < 14) line[length++] = ' ';
+        if (entries[entry].is_directory) {
+            line[length++] = 'D';
+            line[length++] = 'I';
+            line[length++] = 'R';
+        } else {
+            append_number(line, &length, entries[entry].size);
+            line[length++] = ' ';
+            line[length++] = 'B';
+        }
+        line[length++] = '\n';
+        (void)zx_write(line, length);
+    }
+    return BASIC_OK;
+}
+
+static int execute_move(const char *argument) {
+    char source[64], destination[64];
+    const char *cursor = argument;
+    int error = parse_string_prefix(&cursor, source, sizeof(source));
+    if (error != BASIC_OK) return error;
+    if (!consume_word(&cursor, "TO")) return BASIC_SYNTAX_ERROR;
+    error = evaluate_string(cursor, destination, sizeof(destination));
+    if (error != BASIC_OK) return error;
+    if (source[0] == '\0' || destination[0] == '\0')
+        return BASIC_INVALID_FILENAME;
+    return zx_move_file(source, destination) < 0 ? BASIC_FILE_ERROR : BASIC_OK;
+}
+
 static int find_line(unsigned int number) {
     unsigned int i = 0;
     while (i < program_count && program[i].number < number) ++i;
@@ -3758,7 +3811,7 @@ static int starts_basic_statement(const char *text) {
     static const char *const commands[] = {
         "DEF", "LET", "DIM", "PRINT", "LPRINT", "INPUT", "READ",
         "RESTORE", "PAUSE", "BEEP", "POKE", "LOAD", "SAVE", "VERIFY",
-        "ERASE", "RANDOMIZE", "DATA", "GOTO", "GOSUB", "GO", "IF", "ON",
+        "ERASE", "CAT", "MOVE", "RANDOMIZE", "DATA", "GOTO", "GOSUB", "GO", "IF", "ON",
         "INK", "PAPER", "BRIGHT", "INVERSE", "BORDER", "OVER", "FLASH",
         "PLOT", "CIRCLE", "DRAW", "FOR", "NEXT"
     };
@@ -4258,7 +4311,7 @@ void zx_main(void) {
     static const char banner[] = "ZX FUSION BASIC - HELP, LIST, RUN, CONTINUE, NEW, EXIT";
     static const char help1[] = "LET PRINT LPRINT INPUT IF GOTO GO TO GOSUB RETURN FOR NEXT STOP CONTINUE PAUSE";
     static const char help2[] = "BEEP RANDOMIZE DATA READ RESTORE DIM DEF FN LEN CODE CHR$ STR$ VAL RND";
-    static const char help3[] = "IN INKEY$ LOAD SAVE ERASE PWD BORDER INK PAPER FLASH OVER CLS AT PLOT DRAW";
+    static const char help3[] = "IN INKEY$ LOAD SAVE ERASE CAT MOVE PWD BORDER INK PAPER FLASH OVER CLS AT PLOT DRAW";
     static const char help4[] = "BREAK: CTRL+C BRIGHT INVERSE CIRCLE POINT TAB LIST LLIST RUN NEW EXIT";
     static const char syntax[] = "SYNTAX ERROR - TYPE HELP";
     static const char deleted[] = "LINE DELETED";
@@ -4387,6 +4440,12 @@ void zx_main(void) {
             if (error != BASIC_OK) report_error(error, -1);
         } else if (command_argument(line, "ERASE") != 0) {
             int error = execute_erase(command_argument(line, "ERASE"));
+            if (error != BASIC_OK) report_error(error, -1);
+        } else if (command_argument(line, "CAT") != 0 ||
+                   command_argument(line, "MOVE") != 0) {
+            int jump;
+            unsigned int target;
+            int error = execute_statement(line, &jump, &target);
             if (error != BASIC_OK) report_error(error, -1);
         } else if (equal_text(line, "PWD")) {
             char cwd[64];
