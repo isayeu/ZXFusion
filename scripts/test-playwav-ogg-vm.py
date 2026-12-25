@@ -2,9 +2,10 @@
 """VM check: Ogg Vorbis playback through PLAYWAV and ZXFM.
 
 Fixtures are decoded with a host build of the same vendored Tremor source;
-PLAYWAV's mono downmix and 48k FIR/44.1k resampler reference are reproduced
-independently in Python. The shell path is checked with PCM comparison and the
-ZXFM Enter path is checked through the AC97 acceptance log.
+PLAYWAV's multi-channel average downmix and 48k FIR/44.1k resampler reference
+are reproduced independently in Python. Chained OGG links use distinct serial
+numbers and the same rate/channels. The shell path is checked with PCM
+comparison and the ZXFM Enter path is checked through the AC97 acceptance log.
 """
 import json
 import math
@@ -153,11 +154,11 @@ def fixture_reference(fixture):
     channels, rate, total = (int(part) for part in
                              result.stderr.decode().strip().split())
     values = struct.unpack("<" + "h" * (len(result.stdout) // 2), result.stdout)
-    if channels == 2:
-        mono = [trunc_div(values[index] + values[index + 1], 2)
-                for index in range(0, len(values), 2)]
-    else:
+    if channels == 1:
         mono = list(values)
+    else:
+        mono = [trunc_div(sum(values[index:index + channels]), channels)
+                for index in range(0, len(values), channels)]
     assert len(mono) == total
     if rate == 48000:
         mono = lowpass(mono)
@@ -360,7 +361,10 @@ def main():
     results = []
     for name, fixture, shell_path in (
             ("ogg-44k-mono", "OGGTEST.OGG", "/mnt/vdisk/oggtest.ogg"),
-            ("ogg-48k-stereo", "OGG48.OGG", "/mnt/vdisk/ogg48.ogg")):
+            ("ogg-48k-stereo", "OGG48.OGG", "/mnt/vdisk/ogg48.ogg"),
+            ("ogg-8k-stereo", "OGG8K.OGG", "/mnt/vdisk/ogg8k.ogg"),
+            ("ogg-44k-6ch", "OGG6CH.OGG", "/mnt/vdisk/ogg6ch.ogg"),
+            ("ogg-44k-chained", "OGGCHAIN.OGG", "/mnt/vdisk/oggchain.ogg")):
         reference = fixture_reference(fixture)
         results.append(run_shell_case(name, fixture, shell_path, reference))
     results.append(run_zxfm_case("zxfm-ogg", "OGGTEST.OGG"))

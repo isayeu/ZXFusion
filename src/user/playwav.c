@@ -362,11 +362,11 @@ static void playwav_play_stc(const char *path) {
 static void playwav_play_ogg(int fd) {
     ogg_stream ogg;
     if (ogg_decode_open(&ogg, fd) < 0) {
-        message("PLAYWAV: unsupported OGG (Vorbis, 1-2 channels, "
-                "22.05/44.1/48 kHz, seekable required)\n");
+        message("PLAYWAV: unsupported OGG (Vorbis, 1-8 channels, "
+                "8-192 kHz, same-format chained, seekable required)\n");
         return;
     }
-    int16_t raw[PLAYWAV_BLOCK_FRAMES * 2u];
+    static int16_t raw[PLAYWAV_BLOCK_FRAMES * 8u];
     int16_t mono[PLAYWAV_OUTPUT_FRAMES];
     playwav_resampler resampler;
     playwav_resampler_init(&resampler, ogg.rate, ogg.frames);
@@ -383,12 +383,11 @@ static void playwav_play_ogg(int fd) {
         if (got == 0) break;
         unsigned int frames_in_block = 0;
         for (unsigned int i = 0; i < (unsigned int)got; ++i) {
-            int32_t left = raw[i * ogg.channels];
-            if (ogg.channels == 2) {
-                int32_t right = raw[i * ogg.channels + 1u];
-                left = (left + right) / 2;
-            }
-            playwav_resampler_push(&resampler, (int16_t)left, mono,
+            int32_t sample = 0;
+            for (unsigned int channel = 0; channel < ogg.channels; ++channel)
+                sample += raw[i * ogg.channels + channel];
+            if (ogg.channels > 1) sample /= (int32_t)ogg.channels;
+            playwav_resampler_push(&resampler, (int16_t)sample, mono,
                                    PLAYWAV_OUTPUT_FRAMES, &frames_in_block);
             if (resampler.overflow) break;
         }

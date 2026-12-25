@@ -74,13 +74,14 @@ int ogg_decode_open(ogg_stream *stream, int fd) {
         free(priv);
         return -1;
     }
-    if (ov_streams(&priv->vf) != 1) {
+    long links = ov_streams(&priv->vf);
+    if (links < 1) {
         ov_clear(&priv->vf);
         free(priv);
         return -1;
     }
 
-    vorbis_info *info = ov_info(&priv->vf, -1);
+    vorbis_info *info = ov_info(&priv->vf, 0);
     if (!info) {
         ov_clear(&priv->vf);
         free(priv);
@@ -88,8 +89,24 @@ int ogg_decode_open(ogg_stream *stream, int fd) {
     }
     long rate = info->rate;
     ogg_int64_t total = ov_pcm_total(&priv->vf, -1);
-    if (info->channels < 1 || info->channels > 2 || total <= 0 ||
-        (rate != 22050 && rate != 44100 && rate != 48000)) {
+    if (info->channels < 1 || info->channels > 8 || total <= 0 ||
+        rate < 8000 || rate > 192000) {
+        ov_clear(&priv->vf);
+        free(priv);
+        return -1;
+    }
+    for (long link = 1; link < links; ++link) {
+        vorbis_info *link_info = ov_info(&priv->vf, (int)link);
+        if (!link_info || link_info->channels != info->channels ||
+            link_info->rate != info->rate) {
+            ov_clear(&priv->vf);
+            free(priv);
+            return -1;
+        }
+    }
+    /* For a chained seekable file the initial read position may be the last
+       link; explicitly rewind so ov_read starts at the first link. */
+    if (ov_pcm_seek(&priv->vf, 0) != 0) {
         ov_clear(&priv->vf);
         free(priv);
         return -1;

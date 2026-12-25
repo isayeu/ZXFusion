@@ -336,7 +336,9 @@ static int sort32a(const void *a,const void *b){
 /* decode codebook arrangement is more heavily optimized than encode */
 int vorbis_book_init_decode(codebook *c,const static_codebook *s){
   int i,j,n=0,tabn;
-  int *sortindex;
+  int *sortindex=NULL;
+  ogg_uint32_t *codes=NULL;
+  ogg_uint32_t **codep=NULL;
   memset(c,0,sizeof(*c));
   
   /* count actually used entries */
@@ -360,10 +362,12 @@ int vorbis_book_init_decode(codebook *c,const static_codebook *s){
        by sorted bitreversed codeword to allow treeless decode. */
     
     /* perform sort */
-    ogg_uint32_t *codes=_make_words(s->lengthlist,s->entries,c->used_entries);
-    ogg_uint32_t **codep=(ogg_uint32_t **)alloca(sizeof(*codep)*n);
-    
+    codes=_make_words(s->lengthlist,s->entries,c->used_entries);
     if(codes==NULL)goto err_out;
+
+    codep=(ogg_uint32_t **)_ogg_malloc(sizeof(*codep)*n);
+    sortindex=(int *)_ogg_malloc(n*sizeof(*sortindex));
+    if(codep==NULL || sortindex==NULL)goto err_out;
 
     for(i=0;i<n;i++){
       codes[i]=bitreverse(codes[i]);
@@ -372,7 +376,6 @@ int vorbis_book_init_decode(codebook *c,const static_codebook *s){
 
     qsort(codep,n,sizeof(*codep),sort32a);
 
-    sortindex=(int *)alloca(n*sizeof(*sortindex));
     c->codelist=(ogg_uint32_t *)_ogg_malloc(n*sizeof(*c->codelist));
     /* the index is a reverse index */
     for(i=0;i<n;i++){
@@ -383,6 +386,7 @@ int vorbis_book_init_decode(codebook *c,const static_codebook *s){
     for(i=0;i<n;i++)
       c->codelist[sortindex[i]]=codes[i];
     _ogg_free(codes);
+    codes=NULL;
     
     
     
@@ -443,10 +447,17 @@ int vorbis_book_init_decode(codebook *c,const static_codebook *s){
 	}
       }
     }
+    _ogg_free(codep);
+    codep=NULL;
+    _ogg_free(sortindex);
+    sortindex=NULL;
   }
 
   return(0);
  err_out:
+  if(codes) _ogg_free(codes);
+  if(codep) _ogg_free(codep);
+  if(sortindex) _ogg_free(sortindex);
   vorbis_book_clear(c);
   return(-1);
 }

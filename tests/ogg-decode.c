@@ -19,6 +19,11 @@ int main(int argc, char **argv) {
         ov_clear(&file);
         return 2;
     }
+    if (ov_pcm_seek(&file, 0) != 0) {
+        fprintf(stderr, "ov_pcm_seek failed\n");
+        ov_clear(&file);
+        return 2;
+    }
     fprintf(stderr, "%u %ld %lld\n", (unsigned)info->channels, info->rate,
             (long long)ov_pcm_total(&file, -1));
     int16_t buffer[4096];
