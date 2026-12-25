@@ -166,6 +166,16 @@ int zx_aes128_ctr_xor(zx_aes128_ctr_ctx *ctx,
     return 0;
 }
 
+void zx_aes_block_encrypt(const zx_aes128_ctr_ctx *ctx,
+                          const unsigned char input[16],
+                          unsigned char output[16])
+{
+    if (!ctx || !input || !output ||
+        (ctx->rounds != 10 && ctx->rounds != 12 && ctx->rounds != 14))
+        return;
+    aes_encrypt(ctx->round_key, ctx->rounds, input, output);
+}
+
 void zx_aes128_ctr_clear(zx_aes128_ctr_ctx *ctx)
 {
     volatile unsigned char *bytes = (volatile unsigned char *)ctx;

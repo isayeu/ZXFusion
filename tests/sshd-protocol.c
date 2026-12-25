@@ -48,6 +48,11 @@ int zx_tcp_unlisten(unsigned short port) { (void)port; return 0; }
 int zx_tcp_connect(const unsigned char address[4], unsigned short port) {
     (void)address; (void)port; return -1;
 }
+int zx_net_get_config(zx_net_config *config) {
+    (void)config;
+    return -1;
+}
+
 int zx_dns_resolve(const unsigned char *hostname, unsigned int length,
                    unsigned char address[4]) {
     (void)hostname; (void)length; (void)address; return -1;
@@ -166,6 +171,11 @@ long long zx_file_seek(int fd, long long offset, unsigned int whence) {
     return -1;
 }
 
+int zx_file_resize(int fd, zx_size_t size) {
+    (void)fd; (void)size;
+    return -1;
+}
+
 int zx_file_close(int fd) {
     (void)fd;
     return -1;
@@ -198,9 +208,19 @@ int zx_move_file(const char *source, const char *destination) {
     return -1;
 }
 
+int zx_move_file_overwrite(const char *source, const char *destination) {
+    (void)source; (void)destination;
+    return -1;
+}
+
 int zx_pty_create(void) { return -1; }
 int zx_spawn_pty(const char *path, unsigned int terminal) {
     (void)path; (void)terminal;
+    return -1;
+}
+int zx_spawn_pty_args(const char *path, unsigned int terminal,
+                      const char *arguments, const char *environment) {
+    (void)path; (void)terminal; (void)arguments; (void)environment;
     return -1;
 }
 int zx_pty_write(unsigned int terminal, const unsigned char *data,
@@ -222,6 +242,11 @@ int zx_copy_file(const char *source, const char *destination) {
     (void)source; (void)destination;
     return -1;
 }
+
+int zx_copy_file_overwrite(const char *source, const char *destination) {
+    (void)source; (void)destination;
+    return -1;
+}
 int zx_get_disk_space(const char *path, zx_disk_space *space) {
     (void)path; (void)space;
     return -1;
@@ -235,7 +260,7 @@ static unsigned int read_u32(const unsigned char *bytes) {
 }
 
 int main(void) {
-    unsigned char payload[512];
+    unsigned char payload[1024];
     unsigned long payload_length = 0;
     unsigned long identification_length = sizeof(server_identification) - 1;
     unsigned int frame_length;

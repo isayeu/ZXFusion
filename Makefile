@@ -55,6 +55,8 @@ USER_AES_OBJ := $(BUILD_DIR)/aes128-user.o
 USER_SHA512_OBJ := $(BUILD_DIR)/sha512-user.o
 USER_ED25519_OBJ := $(BUILD_DIR)/ed25519-user.o
 USER_CHACHAPOLY_OBJ := $(BUILD_DIR)/ssh-chachapoly-user.o
+USER_AESGCM_OBJ := $(BUILD_DIR)/aes-gcm-user.o
+USER_SSH_AESGCM_OBJ := $(BUILD_DIR)/ssh-aesgcm-user.o
 
 .PHONY: all image run crypto test-crypto test-sshd test-basic-numeric test-basic-snake test-basic-space test-zx48-interrupts test-zx48-timing test-zx48-plus3 test-zx48-fdc test-zx48-floating-bus test-z80-reference test-z80-memory-wait test-z80-block-repeat-wait test-z80-io-wait test-fat16-app-read test-fat16-lfn-fold test-ay-mixer test-ay-stream test-beeper-mixer test-zx48-audio test-stc-player fpu-context-app clean
 
@@ -67,7 +69,7 @@ image: crypto $(EFI_APP) $(KERNEL_BIN) $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(A
 	./scripts/build-image.sh
 
 # Build the freestanding SSH crypto and transport components for user-space apps.
-crypto: $(USER_SHA256_OBJ) $(USER_SHA512_OBJ) $(USER_ED25519_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ)
+crypto: $(USER_SHA256_OBJ) $(USER_SHA512_OBJ) $(USER_ED25519_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_AESGCM_OBJ) $(USER_SSH_AESGCM_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ)
 
 test-crypto:
 	@mkdir -p $(BUILD_DIR)
@@ -101,6 +103,12 @@ test-crypto:
 		src/user/crypto/hmac_drbg.c src/user/crypto/sha256.c \
 		-o $(BUILD_DIR)/test-crypto-ssh-chachapoly
 	$(BUILD_DIR)/test-crypto-ssh-chachapoly
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user/crypto \
+		tests/crypto-ssh-aesgcm.c src/user/crypto/ssh_aesgcm.c \
+		src/user/crypto/aes_gcm.c src/user/crypto/aes128.c \
+		src/user/crypto/hmac_drbg.c src/user/crypto/sha256.c \
+		-o $(BUILD_DIR)/test-crypto-ssh-aesgcm
+	$(BUILD_DIR)/test-crypto-ssh-aesgcm
 
 test-sshd:
 	@mkdir -p $(BUILD_DIR)
@@ -112,6 +120,7 @@ test-sshd:
 		src/user/crypto/ssh_packet.c src/user/crypto/hmac_drbg.c \
 		src/user/crypto/sha256.c src/user/crypto/ed25519.c \
 		src/user/crypto/sha512.c src/user/crypto/ssh_chachapoly.c \
+		src/user/crypto/aes_gcm.c src/user/crypto/ssh_aesgcm.c \
 		-o $(BUILD_DIR)/test-sshd-protocol
 	$(BUILD_DIR)/test-sshd-protocol
 
@@ -433,6 +442,18 @@ $(USER_AES_OBJ): src/user/crypto/aes128.c src/user/crypto/aes128.h
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/crypto -c $< -o $@
 
+$(USER_AESGCM_OBJ): src/user/crypto/aes_gcm.c src/user/crypto/aes_gcm.h src/user/crypto/aes128.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/crypto -c $< -o $@
+
+$(USER_SSH_AESGCM_OBJ): src/user/crypto/ssh_aesgcm.c src/user/crypto/ssh_aesgcm.h src/user/crypto/aes_gcm.h src/user/crypto/ssh_packet.h src/user/crypto/hmac_drbg.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/crypto -c $< -o $@
+
 $(USER_SSH_PACKET_OBJ): src/user/crypto/ssh_packet.c src/user/crypto/ssh_packet.h src/user/crypto/aes128.h src/user/crypto/hmac_drbg.h src/user/crypto/sha256.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
@@ -615,14 +636,14 @@ $(BUILD_DIR)/ay-stream-user.o: src/user/ay_stream.c src/user/ay_stream.h src/use
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone -fno-pic -fno-pie -Isrc/user -c $< -o $@
 
-$(BUILD_DIR)/sshd-user.o: src/user/sshd.c src/user/include/zxos.h src/abi/syscall.h src/user/crypto/ssh_chachapoly.h
+$(BUILD_DIR)/sshd-user.o: src/user/sshd.c src/user/include/zxos.h src/abi/syscall.h src/user/crypto/ssh_chachapoly.h src/user/crypto/ssh_aesgcm.h src/user/crypto/aes_gcm.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
-$(APP_SSHD): $(BUILD_DIR)/sshd-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(USER_SHA256_OBJ) $(USER_SHA512_OBJ) $(USER_ED25519_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(USER_SHA256_OBJ) $(USER_SHA512_OBJ) $(USER_ED25519_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) $(BUILD_DIR)/sshd-user.o
+$(APP_SSHD): $(BUILD_DIR)/sshd-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(USER_SHA256_OBJ) $(USER_SHA512_OBJ) $(USER_ED25519_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_AESGCM_OBJ) $(USER_SSH_AESGCM_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(USER_SHA256_OBJ) $(USER_SHA512_OBJ) $(USER_ED25519_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_AESGCM_OBJ) $(USER_SSH_AESGCM_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) $(BUILD_DIR)/sshd-user.o
 
 $(KERNEL_ENTRY_OBJ): src/kernel/entry.S
 	@mkdir -p $(BUILD_DIR)
