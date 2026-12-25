@@ -833,7 +833,7 @@ int fat16_write_fixed_file(const char *path, const void *buffer, zx_u32 size) {
 
 typedef struct { zx_u32 lba; u16 offset; } fat16_slot;
 #define FAT16_COPY_MAX 32768u
-#define FAT16_REPLACE_MAX 262144u
+#define FAT16_REPLACE_MAX 2097152u
 static u8 copy_buffer[FAT16_COPY_MAX] __attribute__((aligned(16)));
 
 static int split_file_path(const char *path, char parent_path[64], u8 name[11]) {
@@ -1077,7 +1077,7 @@ static int create_copy(const char *destination, const u8 *contents, zx_u32 size,
     u32 cluster_bytes = (u32)sectors_per_cluster * 512;
     u32 needed = (size + cluster_bytes - 1) / cluster_bytes;
     if (needed > FAT16_REPLACE_MAX / 512) return 0;
-    u16 chain[FAT16_REPLACE_MAX / 512];
+    static u16 chain[FAT16_REPLACE_MAX / 512];
     u32 found = 0;
     for (u32 c = 2; c < data_clusters + 2 && found < needed; ++c) {
         u32 offset = c * 2;
@@ -1299,6 +1299,65 @@ int fat16_write_at(const char *path, zx_u32 offset, const void *buffer, zx_u32 s
 allocation_failed:
     if (extra) (void)free_cluster_chain(extra);
     return -1;
+}
+
+int fat16_resize_file(const char *path, zx_u32 new_size) {
+    const char *relative;
+    char parent_path[64];
+    u8 wanted[11], entry[32];
+    fat16_slot slot;
+    directory_ref parent;
+    if (!select_path_volume(path, &relative) || active_disk == 1 ||
+        !split_file_path(relative, parent_path, wanted) ||
+        !resolve_directory(parent_path, &parent) ||
+        find_entry_slot(parent, wanted, &slot, entry) != 1 ||
+        (entry[11] & 0x11)) return 0;
+    u32 old_size = get32(entry + 28);
+    if (new_size == old_size) return 1;
+    u32 cluster_bytes = (u32)sectors_per_cluster * 512u;
+    if (new_size > old_size) {
+        if (new_size > (zx_u64)data_clusters * cluster_bytes) return 0;
+        static const u8 zeros[512] = {0};
+        u32 offset = old_size;
+        while (offset < new_size) {
+            u32 chunk = new_size - offset;
+            if (chunk > sizeof(zeros)) chunk = sizeof(zeros);
+            int written = fat16_write_at(path, offset, zeros, chunk);
+            if (written < 0 || (u32)written != chunk) return 0;
+            offset += chunk;
+        }
+        return 1;
+    }
+
+    u32 old_count = old_size / cluster_bytes + (old_size % cluster_bytes != 0);
+    u32 new_count = new_size / cluster_bytes + (new_size % cluster_bytes != 0);
+    u16 head = get16(entry + 26);
+    u16 keep_tail = head, free_head = 0;
+    if (old_count > 0 && (head < 2 || head >= data_clusters + 2)) return 0;
+    if (new_count > 0) {
+        if (head < 2 || head >= data_clusters + 2) return 0;
+        for (u32 i = 1; i < new_count; ++i) {
+            u16 next;
+            if (!next_cluster(keep_tail, &next) || next < 2 ||
+                next >= data_clusters + 2) return 0;
+            keep_tail = next;
+        }
+        if (new_count < old_count) {
+            u16 next;
+            if (!next_cluster(keep_tail, &next) || next < 2 ||
+                next >= data_clusters + 2) return 0;
+            free_head = next;
+        }
+    } else if (head >= 2 && head < data_clusters + 2) {
+        free_head = head;
+    }
+    for (u32 i = 0; i < 4; ++i)
+        entry[28 + i] = (u8)(new_size >> (8u * i));
+    if (new_size == 0) { entry[26] = 0; entry[27] = 0; }
+    if (!write_entry(slot, entry) || !ahci_flush_cache()) return 0;
+    if (new_size > 0 && free_head && !write_fat_entry(keep_tail, 0xffff)) return 0;
+    if (free_head && !free_cluster_chain(free_head)) return 0;
+    return ahci_flush_cache();
 }
 
 static int fat16_is_leap_year(u32 year) {

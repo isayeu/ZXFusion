@@ -10,6 +10,25 @@ typedef unsigned short u16;
 typedef unsigned int u32;
 typedef unsigned long long u64;
 
+static void debug_write_ipv4(const u8 address[4]) {
+    for (u32 i = 0; i < 4; ++i) {
+        if (i != 0) debug_write(".");
+        char text[4] = {0, 0, 0, 0};
+        u32 value = address[i];
+        if (value >= 100) {
+            text[0] = (char)('0' + value / 100);
+            text[1] = (char)('0' + (value / 10) % 10);
+            text[2] = (char)('0' + value % 10);
+        } else if (value >= 10) {
+            text[0] = (char)('0' + value / 10);
+            text[1] = (char)('0' + value % 10);
+        } else {
+            text[0] = (char)('0' + value);
+        }
+        debug_write(text);
+    }
+}
+
 #define PCI_CONFIG_ADDRESS 0x0cf8
 #define PCI_CONFIG_DATA 0x0cfc
 #define E1000_VENDOR 0x8086
@@ -59,9 +78,26 @@ static u8 tx_buffers[8][1518] __attribute__((aligned(16)));
 static u32 rx_index;
 static u32 tx_index;
 static u16 ip_identification;
-static const u8 guest_ip[4] = {10, 0, 2, 15};
-static const u8 gateway_ip[4] = {10, 0, 2, 2};
-static const u8 dns_server_ip[4] = {10, 0, 2, 3};
+static u8 guest_ip[4] = {10, 0, 2, 15};
+static u8 gateway_ip[4] = {10, 0, 2, 2};
+static u8 dns_server_ip[4] = {10, 0, 2, 3};
+static u8 subnet_mask[4] = {255, 255, 255, 0};
+static u8 dhcp_acquired;
+enum { DHCP_STATE_IDLE = 0, DHCP_STATE_RENEWING, DHCP_STATE_REBINDING,
+       DHCP_STATE_DISCOVERING, DHCP_STATE_REQUESTING };
+static u8 dhcp_state;
+static u32 dhcp_transaction;
+static u64 dhcp_state_deadline;
+static u32 dhcp_lease_seconds;
+static u64 dhcp_renew_at, dhcp_rebind_at, dhcp_expire_at;
+static u8 dhcp_server_id[4];
+static u8 dhcp_server_mac[6];
+static u8 dhcp_offer_ip[4];
+static u8 dhcp_offer_server[4];
+static u8 dhcp_dns_override[4];
+static u8 dhcp_dns_override_set;
+static u32 dhcp_renew_override_seconds;
+static u32 dhcp_lease_override_seconds;
 static u16 dns_next_id = 1;
 static u16 dns_expected_id, dns_local_port;
 static u8 dns_waiting, dns_complete, dns_result[4];
@@ -375,6 +411,565 @@ static int find_e1000(u8 *found_bus, u8 *found_slot, u8 *found_function) {
     return 0;
 }
 
+#define DHCP_CLIENT_PORT 68
+#define DHCP_SERVER_PORT 67
+#define DHCP_PAYLOAD_SIZE 300
+#define DHCP_TIMEOUT_TICKS 50u
+#define NET_ROUTE_LIMIT 2
+
+typedef struct {
+    u8 destination[4];
+    u8 mask[4];
+    u8 gateway[4];
+    u8 on_link;
+} net_route;
+
+static net_route net_routes[NET_ROUTE_LIMIT];
+static u32 net_route_count;
+
+static u32 net_mask_prefix(const u8 mask[4]) {
+    u32 bits = 0;
+    for (u32 i = 0; i < 4; ++i)
+        for (u32 bit = 0; bit < 8; ++bit)
+            if (mask[i] & (u8)(1u << (7u - bit))) ++bits;
+    return bits;
+}
+
+static void net_routes_update(void) {
+    net_route_count = 0;
+    net_route *connected = &net_routes[net_route_count++];
+    for (u32 i = 0; i < 4; ++i) {
+        connected->destination[i] = guest_ip[i] & subnet_mask[i];
+        connected->mask[i] = subnet_mask[i];
+        connected->gateway[i] = 0;
+    }
+    connected->on_link = 1;
+    int gateway_present = 0;
+    for (u32 i = 0; i < 4; ++i)
+        if (gateway_ip[i]) gateway_present = 1;
+    if (gateway_present) {
+        net_route *fallback = &net_routes[net_route_count++];
+        for (u32 i = 0; i < 4; ++i) {
+            fallback->destination[i] = 0;
+            fallback->mask[i] = 0;
+            fallback->gateway[i] = gateway_ip[i];
+        }
+        fallback->on_link = 0;
+    }
+}
+
+static void dhcp_reset_state(void) {
+    dhcp_state = DHCP_STATE_IDLE;
+    dhcp_transaction = 0;
+    dhcp_state_deadline = 0;
+    dhcp_lease_seconds = 0;
+    dhcp_renew_at = dhcp_rebind_at = dhcp_expire_at = 0;
+    bytes_zero(dhcp_server_id, 4);
+    bytes_zero(dhcp_server_mac, 6);
+    bytes_zero(dhcp_offer_ip, 4);
+    bytes_zero(dhcp_offer_server, 4);
+    dhcp_dns_override_set = 0;
+}
+
+static void net_apply_defaults(void) {
+    dhcp_reset_state();
+    static const u8 default_guest[4] = {10, 0, 2, 15};
+    static const u8 default_gateway[4] = {10, 0, 2, 2};
+    static const u8 default_dns[4] = {10, 0, 2, 3};
+    static const u8 default_mask[4] = {255, 255, 255, 0};
+    bytes_copy(guest_ip, default_guest, 4);
+    bytes_copy(gateway_ip, default_gateway, 4);
+    bytes_copy(dns_server_ip, default_dns, 4);
+    bytes_copy(subnet_mask, default_mask, 4);
+    dhcp_acquired = 0;
+    net_routes_update();
+}
+
+static void net_route_next_hop(const u8 address[4], u8 next_hop[4]) {
+    u32 chosen = 0;
+    u32 best_bits = 0;
+    int found = 0;
+    for (u32 route = 0; route < net_route_count; ++route) {
+        int match = 1;
+        for (u32 i = 0; i < 4; ++i)
+            if ((address[i] & net_routes[route].mask[i]) !=
+                net_routes[route].destination[i]) match = 0;
+        if (!match) continue;
+        u32 bits = net_mask_prefix(net_routes[route].mask);
+        if (!found || bits > best_bits) {
+            chosen = route;
+            best_bits = bits;
+            found = 1;
+        }
+    }
+    if (found && net_routes[chosen].on_link)
+        bytes_copy(next_hop, address, 4);
+    else
+        bytes_copy(next_hop, gateway_ip, 4);
+}
+
+typedef struct {
+    u8 message_type;
+    u8 yiaddr[4];
+    u8 server_id[4];
+    u8 server_mac[6];
+    u8 subnet[4];
+    u8 router[4];
+    u8 dns[4];
+    u32 lease_seconds;
+    u32 t1_seconds;
+    u32 t2_seconds;
+    u8 has_server, has_subnet, has_router, has_dns;
+    u8 has_lease, has_t1, has_t2;
+} dhcp_reply;
+
+static u32 dhcp_read_be32(const u8 *bytes) {
+    return ((u32)bytes[0] << 24) | ((u32)bytes[1] << 16) |
+           ((u32)bytes[2] << 8) | bytes[3];
+}
+
+static int dhcp_parse_reply(const u8 *frame, u16 frame_length, u32 xid,
+                            dhcp_reply *reply) {
+    if (!frame || !reply || frame_length < 14u + 20u + 8u + 240u) return 0;
+    if (read_be16(frame + 12) != 0x0800) return 0;
+    const u8 *ip = frame + 14;
+    u32 ip_header_length = (u32)(ip[0] & 15u) * 4u;
+    if ((ip[0] >> 4) != 4 || ip_header_length < 20 || ip[9] != 17) return 0;
+    u16 ip_length = read_be16(ip + 2);
+    if (ip_length < ip_header_length + 8 ||
+        14u + ip_length > frame_length) return 0;
+    if ((read_be16(ip + 6) & 0x3fffu) != 0) return 0;
+    const u8 *udp = ip + ip_header_length;
+    if (read_be16(udp) != DHCP_SERVER_PORT ||
+        read_be16(udp + 2) != DHCP_CLIENT_PORT) return 0;
+    u16 udp_length = read_be16(udp + 4);
+    if (udp_length < 8u + 240u || udp_length > ip_length - ip_header_length)
+        return 0;
+    const u8 *dhcp = udp + 8;
+    u32 dhcp_length = udp_length - 8u;
+    if (dhcp[0] != 2 || dhcp[1] != 1 || dhcp[2] != 6 ||
+        dhcp_read_be32(dhcp + 4) != xid) return 0;
+    if (!bytes_equal(dhcp + 28, mac_address, 6)) return 0;
+    if (dhcp[236] != 0x63 || dhcp[237] != 0x82 ||
+        dhcp[238] != 0x53 || dhcp[239] != 0x63) return 0;
+    bytes_zero((u8 *)reply, sizeof(*reply));
+    bytes_copy(reply->yiaddr, dhcp + 16, 4);
+    bytes_copy(reply->server_mac, frame + 6, 6);
+    u32 offset = 240;
+    while (offset < dhcp_length) {
+        u8 option = dhcp[offset++];
+        if (option == 0) continue;
+        if (option == 255) break;
+        if (offset >= dhcp_length) break;
+        u8 length = dhcp[offset++];
+        if (length > dhcp_length - offset) break;
+        if (option == 53 && length >= 1) {
+            reply->message_type = dhcp[offset];
+        } else if (option == 1 && length >= 4) {
+            bytes_copy(reply->subnet, dhcp + offset, 4);
+            reply->has_subnet = 1;
+        } else if (option == 3 && length >= 4) {
+            bytes_copy(reply->router, dhcp + offset, 4);
+            reply->has_router = 1;
+        } else if (option == 6 && length >= 4) {
+            bytes_copy(reply->dns, dhcp + offset, 4);
+            reply->has_dns = 1;
+        } else if (option == 51 && length >= 4) {
+            reply->lease_seconds = dhcp_read_be32(dhcp + offset);
+            reply->has_lease = 1;
+        } else if (option == 54 && length >= 4) {
+            bytes_copy(reply->server_id, dhcp + offset, 4);
+            reply->has_server = 1;
+        } else if (option == 58 && length >= 4) {
+            reply->t1_seconds = dhcp_read_be32(dhcp + offset);
+            reply->has_t1 = 1;
+        } else if (option == 59 && length >= 4) {
+            reply->t2_seconds = dhcp_read_be32(dhcp + offset);
+            reply->has_t2 = 1;
+        }
+        offset += length;
+    }
+    return reply->message_type != 0;
+}
+
+static int dhcp_send(u8 message_type, u32 xid, const u8 requested_ip[4],
+                     const u8 server_id[4]) {
+    u8 frame[14 + 20 + 8 + DHCP_PAYLOAD_SIZE];
+    bytes_zero(frame, sizeof(frame));
+    for (u32 i = 0; i < 6; ++i) frame[i] = 0xff;
+    bytes_copy(frame + 6, mac_address, 6);
+    write_be16(frame + 12, 0x0800);
+    u8 *ip = frame + 14;
+    ip[0] = 0x45;
+    write_be16(ip + 2, (u16)(20u + 8u + DHCP_PAYLOAD_SIZE));
+    write_be16(ip + 4, ip_identification++);
+    ip[8] = 64;
+    ip[9] = 17;
+    for (u32 i = 0; i < 4; ++i) ip[16 + i] = 0xff;
+    write_be16(ip + 10, checksum(ip, 20));
+    u8 *udp = ip + 20;
+    write_be16(udp, DHCP_CLIENT_PORT);
+    write_be16(udp + 2, DHCP_SERVER_PORT);
+    write_be16(udp + 4, (u16)(8u + DHCP_PAYLOAD_SIZE));
+    u8 *dhcp = udp + 8;
+    dhcp[0] = 1;
+    dhcp[1] = 1;
+    dhcp[2] = 6;
+    dhcp[4] = (u8)(xid >> 24);
+    dhcp[5] = (u8)(xid >> 16);
+    dhcp[6] = (u8)(xid >> 8);
+    dhcp[7] = (u8)xid;
+    write_be16(dhcp + 10, 0x8000);
+    bytes_copy(dhcp + 28, mac_address, 6);
+    dhcp[236] = 0x63;
+    dhcp[237] = 0x82;
+    dhcp[238] = 0x53;
+    dhcp[239] = 0x63;
+    u32 offset = 240;
+    dhcp[offset++] = 53;
+    dhcp[offset++] = 1;
+    dhcp[offset++] = message_type;
+    if (message_type == 3 && requested_ip && server_id) {
+        dhcp[offset++] = 50;
+        dhcp[offset++] = 4;
+        bytes_copy(dhcp + offset, requested_ip, 4);
+        offset += 4;
+        dhcp[offset++] = 54;
+        dhcp[offset++] = 4;
+        bytes_copy(dhcp + offset, server_id, 4);
+        offset += 4;
+    }
+    dhcp[offset++] = 55;
+    dhcp[offset++] = 6;
+    dhcp[offset++] = 1;
+    dhcp[offset++] = 3;
+    dhcp[offset++] = 6;
+    dhcp[offset++] = 15;
+    dhcp[offset++] = 51;
+    dhcp[offset++] = 54;
+    dhcp[offset++] = 255;
+    return send_frame(frame, sizeof(frame));
+}
+
+static int dhcp_send_renew(u32 xid, const u8 destination_mac[6],
+                           const u8 destination_ip[4], int broadcast) {
+    u8 frame[14 + 20 + 8 + DHCP_PAYLOAD_SIZE];
+    bytes_zero(frame, sizeof(frame));
+    bytes_copy(frame, destination_mac, 6);
+    bytes_copy(frame + 6, mac_address, 6);
+    write_be16(frame + 12, 0x0800);
+    u8 *ip = frame + 14;
+    ip[0] = 0x45;
+    write_be16(ip + 2, (u16)(20u + 8u + DHCP_PAYLOAD_SIZE));
+    write_be16(ip + 4, ip_identification++);
+    ip[8] = 64;
+    ip[9] = 17;
+    bytes_copy(ip + 12, guest_ip, 4);
+    if (broadcast) {
+        for (u32 i = 0; i < 4; ++i) ip[16 + i] = 0xff;
+    } else {
+        bytes_copy(ip + 16, destination_ip, 4);
+    }
+    write_be16(ip + 10, checksum(ip, 20));
+    u8 *udp = ip + 20;
+    write_be16(udp, DHCP_CLIENT_PORT);
+    write_be16(udp + 2, DHCP_SERVER_PORT);
+    write_be16(udp + 4, (u16)(8u + DHCP_PAYLOAD_SIZE));
+    u8 *dhcp = udp + 8;
+    dhcp[0] = 1;
+    dhcp[1] = 1;
+    dhcp[2] = 6;
+    dhcp[4] = (u8)(xid >> 24);
+    dhcp[5] = (u8)(xid >> 16);
+    dhcp[6] = (u8)(xid >> 8);
+    dhcp[7] = (u8)xid;
+    write_be16(dhcp + 10, broadcast ? 0x8000 : 0);
+    bytes_copy(dhcp + 12, guest_ip, 4);
+    bytes_copy(dhcp + 28, mac_address, 6);
+    dhcp[236] = 0x63;
+    dhcp[237] = 0x82;
+    dhcp[238] = 0x53;
+    dhcp[239] = 0x63;
+    u32 offset = 240;
+    dhcp[offset++] = 53;
+    dhcp[offset++] = 1;
+    dhcp[offset++] = 3;
+    dhcp[offset++] = 55;
+    dhcp[offset++] = 6;
+    dhcp[offset++] = 1;
+    dhcp[offset++] = 3;
+    dhcp[offset++] = 6;
+    dhcp[offset++] = 15;
+    dhcp[offset++] = 51;
+    dhcp[offset++] = 54;
+    dhcp[offset++] = 255;
+    return send_frame(frame, sizeof(frame));
+}
+
+static int dhcp_wait(u8 message_type, u32 xid, dhcp_reply *reply) {
+    u64 deadline = timer_ticks() + DHCP_TIMEOUT_TICKS;
+    while (timer_ticks() <= deadline) {
+        u8 frame[2048];
+        u16 length = 0;
+        if (!receive_frame_now(frame, &length)) {
+            __asm__ __volatile__("pause");
+            continue;
+        }
+        dhcp_reply candidate;
+        if (dhcp_parse_reply(frame, length, xid, &candidate) &&
+            candidate.message_type == message_type) {
+            *reply = candidate;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static u32 dhcp_new_transaction(void) {
+    u32 xid = (u32)dns_entropy() ^ (u32)timer_ticks() ^ 0x5a465553u;
+    return xid ? xid : 0x5a465553u;
+}
+
+static void dhcp_apply_ack(const dhcp_reply *ack) {
+    u64 now = timer_ticks();
+    bytes_copy(guest_ip, ack->yiaddr, 4);
+    if (ack->has_subnet) bytes_copy(subnet_mask, ack->subnet, 4);
+    if (ack->has_router) bytes_copy(gateway_ip, ack->router, 4);
+    if (ack->has_dns) bytes_copy(dns_server_ip, ack->dns, 4);
+    if (ack->has_server) bytes_copy(dhcp_server_id, ack->server_id, 4);
+    bytes_copy(dhcp_server_mac, ack->server_mac, 6);
+    if (dhcp_lease_override_seconds)
+        dhcp_lease_seconds = dhcp_lease_override_seconds;
+    else if (ack->has_lease)
+        dhcp_lease_seconds = ack->lease_seconds;
+    u32 lease = dhcp_lease_seconds;
+    if (lease == 0 || lease == 0xffffffffu) {
+        dhcp_renew_at = dhcp_rebind_at = dhcp_expire_at = 0;
+    } else {
+        u32 t1 = ack->has_t1 ? ack->t1_seconds : lease / 2u;
+        u32 t2 = ack->has_t2 ? ack->t2_seconds :
+                 (u32)(((u64)lease * 7u) / 8u);
+        if (dhcp_renew_override_seconds) {
+            t1 = dhcp_renew_override_seconds;
+            if (t1 >= lease) t2 = t1;
+        }
+        dhcp_renew_at = now + (u64)t1 * 100u;
+        dhcp_rebind_at = now + (u64)t2 * 100u;
+        dhcp_expire_at = now + (u64)lease * 100u;
+    }
+    if (dhcp_dns_override_set) bytes_copy(dns_server_ip, dhcp_dns_override, 4);
+    dhcp_acquired = 1;
+    dhcp_state = DHCP_STATE_IDLE;
+    dhcp_state_deadline = 0;
+    net_routes_update();
+}
+
+static int net_dhcp_acquire(void) {
+    u32 xid = dhcp_new_transaction();
+    dhcp_reply offer;
+    int got_offer = 0;
+    for (u32 attempt = 0; attempt < 2; ++attempt) {
+        if (!dhcp_send(1, xid, 0, 0)) {
+            debug_write("ZX Fusion: DHCP discover transmit failed\r\n");
+            continue;
+        }
+        debug_write("ZX Fusion: DHCP discover sent\r\n");
+        if (dhcp_wait(2, xid, &offer)) {
+            got_offer = 1;
+            break;
+        }
+    }
+    if (!got_offer) {
+        debug_write("ZX Fusion: DHCP offer not received\r\n");
+        return 0;
+    }
+    if (!offer.has_server) {
+        debug_write("ZX Fusion: DHCP offer missing server id\r\n");
+        return 0;
+    }
+    debug_write("ZX Fusion: DHCP offer received\r\n");
+    dhcp_reply ack;
+    int got_ack = 0;
+    for (u32 attempt = 0; attempt < 2; ++attempt) {
+        if (!dhcp_send(3, xid, offer.yiaddr, offer.server_id)) {
+            debug_write("ZX Fusion: DHCP request transmit failed\r\n");
+            continue;
+        }
+        debug_write("ZX Fusion: DHCP request sent\r\n");
+        if (dhcp_wait(5, xid, &ack)) {
+            got_ack = 1;
+            break;
+        }
+    }
+    if (!got_ack) {
+        debug_write("ZX Fusion: DHCP ACK not received\r\n");
+        return 0;
+    }
+    int assigned = 0;
+    for (u32 i = 0; i < 4; ++i)
+        if (ack.yiaddr[i]) assigned = 1;
+    if (!assigned) {
+        debug_write("ZX Fusion: DHCP ACK had no address\r\n");
+        return 0;
+    }
+    dhcp_apply_ack(&ack);
+    debug_write("ZX Fusion: DHCP lease ip=");
+    debug_write_ipv4(guest_ip);
+    debug_write(" mask=");
+    debug_write_ipv4(subnet_mask);
+    debug_write(" gateway=");
+    debug_write_ipv4(gateway_ip);
+    debug_write(" dns=");
+    debug_write_ipv4(dns_server_ip);
+    debug_write("\r\n");
+    return 1;
+}
+
+static int dhcp_mac_is_zero(const u8 mac[6]) {
+    for (u32 i = 0; i < 6; ++i)
+        if (mac[i]) return 0;
+    return 1;
+}
+
+static int dhcp_ipv4_is_zero(const u8 address[4]) {
+    for (u32 i = 0; i < 4; ++i)
+        if (address[i]) return 0;
+    return 1;
+}
+
+static void dhcp_clear_lease(void) {
+    bytes_zero(guest_ip, 4);
+    bytes_zero(subnet_mask, 4);
+    bytes_zero(gateway_ip, 4);
+    bytes_zero(dns_server_ip, 4);
+    bytes_zero(dhcp_offer_ip, 4);
+    bytes_zero(dhcp_offer_server, 4);
+    dhcp_acquired = 0;
+    dhcp_lease_seconds = 0;
+    dhcp_renew_at = dhcp_rebind_at = dhcp_expire_at = 0;
+    dhcp_state_deadline = 0;
+    dhcp_state = DHCP_STATE_IDLE;
+    net_routes_update();
+}
+
+static void dhcp_start_discovery(u64 now) {
+    dhcp_transaction = dhcp_new_transaction();
+    if (dhcp_send(1, dhcp_transaction, 0, 0))
+        debug_write("ZX Fusion: DHCP discover sent\r\n");
+    else
+        debug_write("ZX Fusion: DHCP discover transmit failed\r\n");
+    dhcp_state = DHCP_STATE_DISCOVERING;
+    dhcp_state_deadline = now + 100u;
+}
+
+static void dhcp_start_renewal(u64 now, int rebind) {
+    static const u8 broadcast_mac[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    static const u8 broadcast_ip[4] = {255, 255, 255, 255};
+    dhcp_transaction = dhcp_new_transaction();
+    int broadcast = rebind || dhcp_mac_is_zero(dhcp_server_mac) ||
+                    dhcp_ipv4_is_zero(dhcp_server_id);
+    const u8 *destination_mac = broadcast ? broadcast_mac : dhcp_server_mac;
+    const u8 *destination_ip = broadcast ? broadcast_ip : dhcp_server_id;
+    if (dhcp_send_renew(dhcp_transaction, destination_mac, destination_ip,
+                        broadcast)) {
+        debug_write(broadcast ? "ZX Fusion: DHCP rebind request sent\r\n" :
+                                "ZX Fusion: DHCP renew request sent\r\n");
+    } else {
+        debug_write(broadcast ? "ZX Fusion: DHCP rebind transmit failed\r\n" :
+                                "ZX Fusion: DHCP renew transmit failed\r\n");
+    }
+    dhcp_state = broadcast ? DHCP_STATE_REBINDING : DHCP_STATE_RENEWING;
+    dhcp_state_deadline = now + 100u;
+}
+
+static void dhcp_poll(u64 now) {
+    if (!ready) return;
+    if (dhcp_state == DHCP_STATE_IDLE) {
+        if (!dhcp_acquired || dhcp_lease_seconds == 0 ||
+            dhcp_lease_seconds == 0xffffffffu || dhcp_expire_at == 0)
+            return;
+        if (now >= dhcp_expire_at) {
+            debug_write("ZX Fusion: DHCP lease expired\r\n");
+            dhcp_clear_lease();
+            dhcp_start_discovery(now);
+        } else if (now >= dhcp_rebind_at) {
+            dhcp_start_renewal(now, 1);
+        } else if (now >= dhcp_renew_at) {
+            dhcp_start_renewal(now, 0);
+        }
+        return;
+    }
+    if (dhcp_state == DHCP_STATE_DISCOVERING) {
+        if (now >= dhcp_state_deadline)
+            dhcp_start_discovery(now);
+        return;
+    }
+    if (dhcp_state == DHCP_STATE_REQUESTING) {
+        if (now >= dhcp_state_deadline) {
+            if (dhcp_send(3, dhcp_transaction, dhcp_offer_ip, dhcp_offer_server))
+                debug_write("ZX Fusion: DHCP request sent\r\n");
+            dhcp_state_deadline = now + 100u;
+        }
+        return;
+    }
+    if (dhcp_state == DHCP_STATE_RENEWING ||
+        dhcp_state == DHCP_STATE_REBINDING) {
+        if (now >= dhcp_expire_at) {
+            debug_write("ZX Fusion: DHCP lease expired\r\n");
+            dhcp_clear_lease();
+            dhcp_start_discovery(now);
+        } else if (dhcp_state == DHCP_STATE_RENEWING &&
+                   now >= dhcp_rebind_at) {
+            dhcp_start_renewal(now, 1);
+        } else if (now >= dhcp_state_deadline) {
+            dhcp_start_renewal(now, dhcp_state == DHCP_STATE_REBINDING);
+        }
+    }
+}
+
+static void handle_dhcp_response(const u8 *frame, u16 length, u64 now) {
+    if (dhcp_state == DHCP_STATE_IDLE) return;
+    dhcp_reply reply;
+    if (!dhcp_parse_reply(frame, length, dhcp_transaction, &reply)) return;
+    if (dhcp_state == DHCP_STATE_DISCOVERING &&
+        reply.message_type == 2 && reply.has_server) {
+        bytes_copy(dhcp_offer_ip, reply.yiaddr, 4);
+        bytes_copy(dhcp_offer_server, reply.server_id, 4);
+        if (dhcp_send(3, dhcp_transaction, dhcp_offer_ip, dhcp_offer_server))
+            debug_write("ZX Fusion: DHCP request sent\r\n");
+        dhcp_state = DHCP_STATE_REQUESTING;
+        dhcp_state_deadline = now + 100u;
+        return;
+    }
+    if (reply.message_type == 6) {
+        debug_write("ZX Fusion: DHCP NAK received\r\n");
+        dhcp_clear_lease();
+        dhcp_start_discovery(now);
+        return;
+    }
+    if (reply.message_type == 5 &&
+        (dhcp_state == DHCP_STATE_REQUESTING ||
+         dhcp_state == DHCP_STATE_RENEWING ||
+         dhcp_state == DHCP_STATE_REBINDING)) {
+        int was_requesting = dhcp_state == DHCP_STATE_REQUESTING;
+        int was_rebinding = dhcp_state == DHCP_STATE_REBINDING;
+        dhcp_apply_ack(&reply);
+        if (was_requesting)
+            debug_write("ZX Fusion: DHCP lease reacquired\r\n");
+        else if (was_rebinding)
+            debug_write("ZX Fusion: DHCP rebind ACK\r\n");
+        else
+            debug_write("ZX Fusion: DHCP renew ACK\r\n");
+    }
+}
+
+void net_configure_dhcp(void) {
+    net_apply_defaults();
+    if (!net_dhcp_acquire())
+        debug_write("ZX Fusion: DHCP unavailable; using static network configuration\r\n");
+    net_routes_update();
+}
+
 int net_init(void) {
     ready = 0;
     u8 bus, slot, function;
@@ -441,6 +1036,7 @@ int net_init(void) {
     mmio_write(REG_TCTL, (1u << 1) | (1u << 3) | (0x10u << 4) | (0x40u << 12));
     mmio_write(REG_RCTL, (1u << 1) | (1u << 15) | (1u << 26));
     ready = 1;
+    net_apply_defaults();
     return 1;
 }
 
@@ -450,6 +1046,53 @@ void net_get_mac(u8 mac[6]) {
     if (mac == 0) return;
     for (u32 i = 0; i < 6; ++i) mac[i] = mac_address[i];
 }
+
+void net_get_ip(u8 address[4]) {
+    if (address) bytes_copy(address, guest_ip, 4);
+}
+
+void net_get_netmask(u8 mask[4]) {
+    if (mask) bytes_copy(mask, subnet_mask, 4);
+}
+
+void net_get_gateway(u8 address[4]) {
+    if (address) bytes_copy(address, gateway_ip, 4);
+}
+
+void net_get_dns(u8 address[4]) {
+    if (address) bytes_copy(address, dns_server_ip, 4);
+}
+
+unsigned int net_get_prefix(void) { return net_mask_prefix(subnet_mask); }
+
+void net_configure_static(const unsigned char address[4],
+                          const unsigned char netmask[4],
+                          const unsigned char gateway[4],
+                          const unsigned char dns[4]) {
+    dhcp_reset_state();
+    bytes_copy(guest_ip, address, 4);
+    bytes_copy(subnet_mask, netmask, 4);
+    bytes_copy(gateway_ip, gateway, 4);
+    bytes_copy(dns_server_ip, dns, 4);
+    dhcp_acquired = 0;
+    net_routes_update();
+}
+
+void net_override_dns(const unsigned char dns[4]) {
+    bytes_copy(dhcp_dns_override, dns, 4);
+    dhcp_dns_override_set = 1;
+    bytes_copy(dns_server_ip, dns, 4);
+}
+
+void net_set_renew_override(unsigned int seconds) {
+    dhcp_renew_override_seconds = seconds;
+}
+
+void net_set_lease_override(unsigned int seconds) {
+    dhcp_lease_override_seconds = seconds;
+}
+
+int net_dhcp_acquired(void) { return dhcp_acquired != 0; }
 
 static int resolve_arp(const u8 target_ip[4], u8 target_mac[6]) {
     u8 request[42] = {0};
@@ -491,10 +1134,7 @@ static int resolve_arp(const u8 target_ip[4], u8 target_mac[6]) {
 int net_ping(const u8 address[4], u64 *elapsed_ticks) {
     if (!ready || address == 0) return 0;
     u8 next_hop[4];
-    if (address[0] == 10 && address[1] == 0 && address[2] == 2)
-        bytes_copy(next_hop, address, 4);
-    else
-        bytes_copy(next_hop, gateway_ip, 4);
+    net_route_next_hop(address, next_hop);
     u8 destination_mac[6];
     if (!resolve_arp(next_hop, destination_mac)) return 0;
 
@@ -540,10 +1180,29 @@ int net_ping(const u8 address[4], u64 *elapsed_ticks) {
     return 0;
 }
 
+static u32 status_append_ip(u8 *payload, u32 length, const u8 address[4]) {
+    for (u32 i = 0; i < 4; ++i) {
+        if (i != 0) payload[length++] = '.';
+        u8 digits[3];
+        u32 count = 0;
+        u32 value = address[i];
+        do {
+            digits[count++] = (u8)('0' + value % 10);
+            value /= 10;
+        } while (value);
+        while (count) payload[length++] = digits[--count];
+    }
+    return length;
+}
+
 static u32 make_status_payload(u8 *payload) {
-    static const char prefix[] = "ZXFUSION/1 READY IP=10.0.2.15 UPTIME_TICKS=";
+    static const char prefix[] = "ZXFUSION/1 READY IP=";
     u32 length = sizeof(prefix) - 1;
     for (u32 i = 0; i < length; ++i) payload[i] = (u8)prefix[i];
+    length = status_append_ip(payload, length, guest_ip);
+    static const char suffix[] = " UPTIME_TICKS=";
+    for (u32 i = 0; i < sizeof(suffix) - 1; ++i)
+        payload[length++] = (u8)suffix[i];
     u64 ticks = timer_ticks();
     u8 reverse[20];
     u32 digits = 0;
@@ -682,10 +1341,7 @@ int net_tcp_connect(const unsigned char address[4], unsigned short port,
                     unsigned int owner_pid) {
     if (!ready || !address || !port || !owner_pid) return -1;
     u8 next_hop[4], peer_mac[6];
-    if (address[0] == 10 && address[1] == 0 && address[2] == 2)
-        bytes_copy(next_hop, address, 4);
-    else
-        bytes_copy(next_hop, gateway_ip, 4);
+    net_route_next_hop(address, next_hop);
     if (!resolve_arp(next_hop, peer_mac)) {
         debug_write("ZX Fusion: TCP connect ARP resolution failed\r\n");
         return -1;
@@ -1265,8 +1921,9 @@ int net_dns_resolve(const unsigned char *hostname, unsigned int hostname_length,
     write_be16(query + 2, 0x0100); /* standard query, recursion desired */
     write_be16(query + 4, 1);
 
-    u8 dns_mac[6];
-    if (!resolve_arp(dns_server_ip, dns_mac)) {
+    u8 dns_hop[4], dns_mac[6];
+    net_route_next_hop(dns_server_ip, dns_hop);
+    if (!resolve_arp(dns_hop, dns_mac)) {
         debug_write("ZX Fusion: DNS ARP resolution failed\r\n");
         return 0;
     }
@@ -1390,6 +2047,7 @@ static void tcp_poll_connection(tcp_connection *connection, u64 now) {
 void net_poll(void) {
     if (!ready) return;
     u64 now = timer_ticks();
+    dhcp_poll(now);
     tcp_poll_connection(&status_tcp, now);
     for (u32 i = 0; i < TCP_CONNECTION_LIMIT; ++i)
         tcp_poll_connection(&tcp_connections[i], now);
@@ -1397,6 +2055,7 @@ void net_poll(void) {
     u16 length;
     for (unsigned int packets = 0; packets < 4; ++packets) {
         if (!receive_frame_now(frame, &length)) break;
+        handle_dhcp_response(frame, length, now);
         handle_arp_request(frame, length);
         handle_status_datagram(frame, length);
         handle_dns_response(frame, length);

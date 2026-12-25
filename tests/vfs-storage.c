@@ -55,9 +55,63 @@ int main(int argc, char **argv) {
     assert(vfs_close(11, fd) == -1);
     assert(vfs_copy_file(path, "/HOME/VFSCHECK/COPY.BIN"));
     assert(!vfs_copy_file(path, "/HOME/VFSCHECK/COPY.BIN"));
+    assert(vfs_copy_file_overwrite(path, "/HOME/VFSCHECK/COPY.BIN"));
+    {
+        zx_u32 overwritten_size;
+        assert(vfs_file_size("/HOME/VFSCHECK/COPY.BIN", &overwritten_size) &&
+               overwritten_size == 327680);
+    }
+    assert(!vfs_copy_file_overwrite(path, path));
+    assert(!vfs_copy_file_overwrite(path, "/HOME/VFSCHECK"));
     assert(vfs_rename_path(path, "/HOME/VFSCHECK/RENAMED.BIN"));
     assert(vfs_move_file("/HOME/VFSCHECK/RENAMED.BIN", "/TMP/VFSMOVE.BIN"));
     assert(vfs_move_file("/TMP/VFSMOVE.BIN", path));
+    assert(vfs_replace_file("/HOME/VFSCHECK/MOVE_SRC.BIN", "src", 3));
+    assert(vfs_replace_file("/HOME/VFSCHECK/MOVE_DST.BIN", "dst", 3));
+    assert(!vfs_move_file_overwrite("/HOME/VFSCHECK/MOVE_SRC.BIN", "/HOME/VFSCHECK"));
+    assert(!vfs_move_file_overwrite("/HOME/VFSCHECK/MOVE_DST.BIN",
+                                    "/HOME/VFSCHECK/MOVE_DST.BIN"));
+    assert(vfs_move_file_overwrite("/HOME/VFSCHECK/MOVE_SRC.BIN",
+                                   "/HOME/VFSCHECK/MOVE_DST.BIN"));
+    {
+        char moved[4] = {0};
+        zx_u32 moved_size;
+        assert(!vfs_file_size("/HOME/VFSCHECK/MOVE_SRC.BIN", &moved_size));
+        assert(vfs_file_size("/HOME/VFSCHECK/MOVE_DST.BIN", &moved_size) &&
+               moved_size == 3);
+        assert(vfs_read_at("/HOME/VFSCHECK/MOVE_DST.BIN", 0, moved, 3) == 3 &&
+               !memcmp(moved, "src", 3));
+    }
+    int rfd = vfs_open(11, "/HOME/VFSCHECK/RESIZE.BIN",
+                       ZX_O_READ | ZX_O_WRITE | ZX_O_CREATE | ZX_O_TRUNC);
+    assert(rfd >= 3);
+    assert(vfs_write(11, rfd, "abc", 3) == 3);
+    assert(vfs_resize(11, rfd, 40000));
+    {
+        zx_u32 resized_size;
+        unsigned char tail = 0xff;
+        assert(vfs_file_size("/HOME/VFSCHECK/RESIZE.BIN", &resized_size) &&
+               resized_size == 40000);
+        assert(vfs_seek(11, rfd, 39999, ZX_SEEK_SET) == 39999);
+        assert(vfs_read(11, rfd, &tail, 1) == 1 && tail == 0);
+    }
+    assert(vfs_resize(11, rfd, 2));
+    {
+        zx_u32 resized_size;
+        unsigned char bytes[4] = {0};
+        assert(vfs_file_size("/HOME/VFSCHECK/RESIZE.BIN", &resized_size) &&
+               resized_size == 2);
+        assert(vfs_seek(11, rfd, 0, ZX_SEEK_SET) == 0);
+        assert(vfs_read(11, rfd, bytes, sizeof(bytes)) == 2 &&
+               bytes[0] == 'a' && bytes[1] == 'b');
+    }
+    assert(vfs_resize(11, rfd, 2));
+    assert(!vfs_resize(11, 999, 1));
+    assert(vfs_close(11, rfd) == 0);
+    rfd = vfs_open(11, "/HOME/VFSCHECK/RESIZE.BIN", ZX_O_READ);
+    assert(rfd >= 3);
+    assert(!vfs_resize(11, rfd, 5));
+    assert(vfs_close(11, rfd) == 0);
     assert(vfs_replace_file("/HOME/VFSCHECK/ATOM.BIN", "atomic", 6));
     assert(vfs_replace_file("/HOME/VFSCHECK/ATOM.BIN", "next", 4));
     assert(vfs_open(11, "/MNT/VDISK/FAIL.BIN", ZX_O_WRITE | ZX_O_CREATE) == -1);
@@ -78,11 +132,13 @@ int main(int argc, char **argv) {
     assert(vfs_delete_path("/TMP/READONLY.BIN"));
     assert(vfs_delete_path(path));
     assert(vfs_delete_path("/HOME/VFSCHECK/COPY.BIN"));
+    assert(vfs_delete_path("/HOME/VFSCHECK/MOVE_DST.BIN"));
     assert(vfs_delete_path("/HOME/VFSCHECK/ATOM.BIN"));
+    assert(vfs_delete_path("/HOME/VFSCHECK/RESIZE.BIN"));
     assert(vfs_delete_path("/HOME/VFSCHECK"));
     disk_count = 2;
     assert(vfs_init() && !vfs_home_available());
     assert(vfs_directory_exists("/HOME"));
     for (int i = 0; i < 3; ++i) fclose(disks[i]);
-    puts("VFS PASS: mount routing, owners, busy paths, 320 KiB I/O, seek, copy/move, append, remount, read-only metadata");
+    puts("VFS PASS: mount routing, owners, busy paths, 320 KiB I/O, seek, resize, copy/move overwrite, append, remount, read-only metadata");
 }

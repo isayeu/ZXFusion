@@ -11,6 +11,15 @@ zx_write:
 .global zx_exit
 .type zx_exit, @function
 zx_exit:
+    xorl %edi, %edi
+    movq $ZX_SYS_EXIT, %rax
+    int $0x80
+1:
+    jmp 1b
+
+.global zx_exit_status
+.type zx_exit_status, @function
+zx_exit_status:
     movq $ZX_SYS_EXIT, %rax
     int $0x80
 1:
@@ -37,6 +46,41 @@ zx_spawn:
     int $0x80
     ret
 
+.global zx_spawn_args
+.type zx_spawn_args, @function
+zx_spawn_args:
+    movq $ZX_SYS_SPAWN_ARGS, %rax
+    int $0x80
+    ret
+
+.global zx_wait_once
+.type zx_wait_once, @function
+zx_wait_once:
+    movq $ZX_SYS_WAIT, %rax
+    int $0x80
+    ret
+
+.global zx_kill
+.type zx_kill, @function
+zx_kill:
+    movq $ZX_SYS_KILL, %rax
+    int $0x80
+    ret
+
+.global zx_set_priority
+.type zx_set_priority, @function
+zx_set_priority:
+    movq $ZX_SYS_SET_PRIORITY, %rax
+    int $0x80
+    ret
+
+.global zx_get_priority
+.type zx_get_priority, @function
+zx_get_priority:
+    movq $ZX_SYS_GET_PRIORITY, %rax
+    int $0x80
+    ret
+
 .global zx_pty_create
 .type zx_pty_create, @function
 zx_pty_create:
@@ -48,6 +92,13 @@ zx_pty_create:
 .type zx_spawn_pty, @function
 zx_spawn_pty:
     movq $ZX_SYS_SPAWN_PTY, %rax
+    int $0x80
+    ret
+
+.global zx_spawn_pty_args
+.type zx_spawn_pty_args, @function
+zx_spawn_pty_args:
+    movq $ZX_SYS_SPAWN_PTY_ARGS, %rax
     int $0x80
     ret
 
@@ -83,6 +134,20 @@ zx_pty_key:
 .type zx_get_pid, @function
 zx_get_pid:
     movq $ZX_SYS_GET_PID, %rax
+    int $0x80
+    ret
+
+.global zx_get_argv
+.type zx_get_argv, @function
+zx_get_argv:
+    movq $ZX_SYS_GET_ARGS, %rax
+    int $0x80
+    ret
+
+.global zx_get_env
+.type zx_get_env, @function
+zx_get_env:
+    movq $ZX_SYS_GET_ENV, %rax
     int $0x80
     ret
 
@@ -132,6 +197,13 @@ zx_dns_resolve:
 .type zx_ping, @function
 zx_ping:
     movq $ZX_SYS_NET_PING, %rax
+    int $0x80
+    ret
+
+.global zx_net_get_config
+.type zx_net_get_config, @function
+zx_net_get_config:
+    movq $ZX_SYS_NET_CONFIG, %rax
     int $0x80
     ret
 
@@ -370,6 +442,21 @@ zx_copy_file:
 .type zx_move_file, @function
 zx_move_file:
     movq $ZX_SYS_MOVE_FILE, %rax
+    int $0x80
+    ret
+
+
+.global zx_copy_file_overwrite
+.type zx_copy_file_overwrite, @function
+zx_copy_file_overwrite:
+    movq $ZX_SYS_COPY_FILE_OVERWRITE, %rax
+    int $0x80
+    ret
+
+.global zx_move_file_overwrite
+.type zx_move_file_overwrite, @function
+zx_move_file_overwrite:
+    movq $ZX_SYS_MOVE_FILE_OVERWRITE, %rax
     int $0x80
     ret
 
@@ -658,6 +745,13 @@ zx_file_write:
 .type zx_file_seek, @function
 zx_file_seek:
     movq $ZX_SYS_FILE_SEEK, %rax
+    int $0x80
+    ret
+
+.global zx_file_resize
+.type zx_file_resize, @function
+zx_file_resize:
+    movq $ZX_SYS_FILE_RESIZE, %rax
     int $0x80
     ret
 

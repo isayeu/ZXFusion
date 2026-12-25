@@ -1,6 +1,7 @@
 #include "interrupts.h"
 #include "ac97.h"
 #include "ahci.h"
+#include "acpi.h"
 
 static volatile zx_u64 ticks;
 /* Byte-sized indices wrap naturally, so the queue must have 256 slots. */
@@ -9,6 +10,26 @@ static volatile unsigned char queue_head;
 static volatile unsigned char queue_tail;
 static volatile int timer_reported;
 static volatile int keyboard_reported;
+
+#define HPET_GCAP 0x000u
+#define HPET_GCFG 0x010u
+#define HPET_MAIN 0x0f0u
+#define HPET_T0_CFG 0x100u
+#define HPET_T0_CMP 0x108u
+#define HPET_CFG_ENABLE 0x001u
+#define HPET_CFG_LEGACY 0x002u
+#define HPET_TN_LEVEL 0x002u
+#define HPET_TN_ENABLE 0x004u
+#define HPET_TN_PERIODIC 0x008u
+#define HPET_TN_SETVAL 0x040u
+#define HPET_TN_32BIT 0x100u
+#define HPET_TN_INT_ROUTE_MASK 0x3e00u
+#define HPET_TN_FSB 0x4000u
+#define HPET_GCAP_COUNT_SIZE (1ULL << 13)
+
+static unsigned long long hpet_base_address;
+static unsigned long long hpet_frequency;
+static int hpet_active;
 
 static void debug_write(const char *text) {
     while (*text) {
@@ -42,7 +63,29 @@ int pc_speaker_tone(unsigned int frequency_hz) {
     return 1;
 }
 
+static unsigned int mmio_read32(unsigned long long address) {
+    return *(volatile unsigned int *)(unsigned long long)address;
+}
+
+static unsigned long long mmio_read64(unsigned long long address) {
+    return *(volatile unsigned long long *)(unsigned long long)address;
+}
+
+static void mmio_write32(unsigned long long address, unsigned int value) {
+    *(volatile unsigned int *)(unsigned long long)address = value;
+}
+
+static void mmio_write64(unsigned long long address, unsigned long long value) {
+    *(volatile unsigned long long *)(unsigned long long)address = value;
+}
+
+static unsigned long long timer_frequency_hz(void) {
+    return hpet_active ? hpet_frequency : 1193182ULL;
+}
+
 static zx_u64 timer_clocks(void) {
+    if (hpet_active)
+        return (zx_u64)mmio_read64(hpet_base_address + HPET_MAIN);
     for (;;) {
         zx_u64 first = timer_ticks();
         outb(0x43, 0x00); /* Latch PIT channel 0 without changing its mode. */
@@ -58,13 +101,13 @@ int pc_speaker_beep_us(unsigned int frequency_hz, unsigned int duration_us) {
     if (frequency_hz == 0 || duration_us == 0 ||
         !pc_speaker_tone(frequency_hz)) return 0;
 
-    const unsigned long long pit_hz = 1193182ull;
+    const unsigned long long timer_hz = timer_frequency_hz();
     unsigned long long duration_clocks =
-        ((unsigned long long)duration_us * pit_hz + 500000ull) / 1000000ull;
+        ((unsigned long long)duration_us * timer_hz + 500000ull) / 1000000ull;
     if (duration_clocks == 0) duration_clocks = 1;
     unsigned long long target = timer_clocks() + duration_clocks;
     /* HLT until the last two 100 Hz ticks, then spin for sub-tick precision. */
-    unsigned long long margin = 2ull * (pit_hz / 100ull);
+    unsigned long long margin = 2ull * (timer_hz / 100ull);
     while (target > timer_clocks() + margin)
         __asm__ __volatile__("sti; hlt; cli" : : : "memory");
     /* Keep ticks flowing during the final sub-tick spin. */
@@ -106,14 +149,60 @@ static void pit_start_100hz(void) {
     outb(0x40, (unsigned char)(divisor >> 8));
 }
 
+static int hpet_start(void) {
+    unsigned long long base = 0;
+    hpet_active = 0;
+    if (!acpi_hpet_base(&base) || !base) return 0;
+    unsigned long long capabilities = mmio_read64(base + HPET_GCAP);
+    unsigned long long period_fs = (capabilities >> 32) & 0xffffffffULL;
+    unsigned int timers = (unsigned int)((capabilities >> 8) & 0x1fu);
+    if (!period_fs || !timers || !(capabilities & HPET_GCAP_COUNT_SIZE))
+        return 0;
+    unsigned long long hz = 1000000000000000ULL / period_fs;
+    if (hz < 100) return 0;
+
+    unsigned int general = mmio_read32(base + HPET_GCFG);
+    general &= ~(HPET_CFG_ENABLE | HPET_CFG_LEGACY);
+    mmio_write32(base + HPET_GCFG, general);
+    unsigned int timer = mmio_read32(base + HPET_T0_CFG);
+    timer &= ~(HPET_TN_LEVEL | HPET_TN_ENABLE | HPET_TN_PERIODIC |
+               HPET_TN_SETVAL | HPET_TN_FSB | HPET_TN_INT_ROUTE_MASK);
+    mmio_write32(base + HPET_T0_CFG, timer);
+    mmio_write64(base + HPET_MAIN, 0);
+
+    timer |= HPET_TN_ENABLE | HPET_TN_PERIODIC | HPET_TN_SETVAL |
+             HPET_TN_32BIT;
+    mmio_write32(base + HPET_T0_CFG, timer);
+    unsigned int delta = (unsigned int)((hz + 50) / 100);
+    if (!delta) delta = 1;
+    mmio_write32(base + HPET_T0_CMP, delta);
+    mmio_write32(base + HPET_T0_CMP, delta);
+    general = mmio_read32(base + HPET_GCFG);
+    general |= HPET_CFG_ENABLE | HPET_CFG_LEGACY;
+    mmio_write32(base + HPET_GCFG, general);
+    hpet_base_address = base;
+    hpet_frequency = hz;
+    hpet_active = 1;
+    debug_write("ZX Fusion: HPET timer active at 100 Hz\r\n");
+    return 1;
+}
+
+int system_timer_is_hpet(void) {
+    return hpet_active;
+}
+
 void interrupts_init(void) {
     ticks = 0;
     queue_head = 0;
     queue_tail = 0;
     timer_reported = 0;
     keyboard_reported = 0;
+    hpet_active = 0;
     pic_remap();
-    pit_start_100hz();
+    if (!hpet_start()) {
+        debug_write("ZX Fusion: HPET unavailable; using PIT timer\r\n");
+        pit_start_100hz();
+    }
 }
 
 void interrupts_enable_irq(unsigned int line) {
@@ -136,7 +225,8 @@ zx_u64 irq_dispatch(zx_u64 vector, zx_u64 frame_pointer) {
     if (vector == 32) {
         if (!timer_reported) {
             timer_reported = 1;
-            debug_write("ZX Fusion: PIT timer IRQ received\r\n");
+            debug_write(hpet_active ? "ZX Fusion: HPET timer IRQ received\r\n" :
+                                      "ZX Fusion: PIT timer IRQ received\r\n");
         }
         ++ticks;
         scheduled_frame = scheduler_tick(frame_pointer);

@@ -4,6 +4,7 @@
 #include "elf64.h"
 #include "ahci.h"
 #include "ac97.h"
+#include "acpi.h"
 #include "vfs.h"
 #include "net.h"
 #include "../abi/syscall.h"
@@ -17,9 +18,31 @@
 
 typedef unsigned short zx_u16;
 
+/* Read by interrupts.S.  Non-zero only when CR4.SMAP is active. */
+volatile unsigned char smap_active;
+
 static void debug_write(const char *text) {
     while (*text != '\0') {
         __asm__ __volatile__("outb %0, $0xe9" : : "a"(*text++));
+    }
+}
+
+static void debug_write_ipv4(const unsigned char address[4]) {
+    for (unsigned int i = 0; i < 4; ++i) {
+        if (i != 0) debug_write(".");
+        char text[4] = {0, 0, 0, 0};
+        unsigned int value = address[i];
+        if (value >= 100) {
+            text[0] = (char)('0' + value / 100);
+            text[1] = (char)('0' + (value / 10) % 10);
+            text[2] = (char)('0' + value % 10);
+        } else if (value >= 10) {
+            text[0] = (char)('0' + value / 10);
+            text[1] = (char)('0' + value % 10);
+        } else {
+            text[0] = (char)('0' + value);
+        }
+        debug_write(text);
     }
 }
 
@@ -97,7 +120,13 @@ static int app_console_fullscreen;
 static volatile int app_active;
 static volatile int app_faulted;
 static volatile zx_u64 app_fault_vector;
-enum { ZX_PROCESS_LIMIT = 4, ZX_PROCESS_STACK_SIZE = 16384 };
+enum { ZX_PROCESS_LIMIT = 8, ZX_PROCESS_STACK_SIZE = 16384 };
+#define ZX_PROCESS_ARGS_MAX 256
+#define ZX_PROCESS_ENV_MAX 256
+/* Double-NUL-terminated argv/env vectors: each string is NUL-terminated and
+   the vector ends with an additional empty string. */
+static const char default_environment[] =
+    "HOME=/HOME\0PATH=/USR/BIN\0USER=zx\0";
 #define ZX_USER_STACK_BOTTOM 0x00bf8000ULL
 #define ZX_USER_STACK_TOP    0x00c00000ULL
 enum { ZX_PROCESS_FREE, ZX_PROCESS_READY, ZX_PROCESS_RUNNING,
@@ -107,6 +136,12 @@ typedef struct {
     zx_u64 rdi, rsi, rbp, rbx, rdx, rcx, rax;
     zx_u64 vector, error, rip, cs, rflags, user_rsp, ss;
 } zx_interrupt_frame;
+#define ZX_CHILD_RESULT_LIMIT 16
+typedef struct {
+    zx_u32 pid;
+    unsigned int kind;
+    unsigned int value;
+} zx_child_result;
 typedef struct {
     zx_address_space address_space;
     elf64_lazy_range lazy_ranges[ELF64_LAZY_RANGE_LIMIT];
@@ -115,12 +150,23 @@ typedef struct {
     zx_u64 kernel_stack_top;
     zx_u64 wake_tick;
     zx_u32 pid;
+    zx_u32 parent_pid;
+    unsigned int priority;
     zx_u32 terminal_handle;
     unsigned char state;
     unsigned char faulted;
     unsigned char foreground;
     unsigned char foreground_root;
+    unsigned char exit_published;
+    unsigned int exit_kind;
+    unsigned int exit_status;
     char name[32];
+    char arguments[ZX_PROCESS_ARGS_MAX];
+    char environment[ZX_PROCESS_ENV_MAX];
+    unsigned int arguments_length;
+    unsigned int environment_length;
+    zx_child_result child_results[ZX_CHILD_RESULT_LIMIT];
+    unsigned int child_result_count;
 } zx_process;
 
 enum { ZX_PTY_LIMIT = 4 };
@@ -160,7 +206,10 @@ zx_u64 scheduler_syscall_exit(zx_u64 frame_pointer);
 zx_u64 scheduler_fault(zx_u64 frame_pointer);
 zx_u64 scheduler_syscall_switch(zx_u64 frame_pointer);
 int scheduler_has_live_processes(void);
-static int process_spawn(const char *path);
+static int process_spawn(const char *path, const char *arguments,
+                         unsigned int arguments_length,
+                         const char *environment,
+                         unsigned int environment_length);
 static zx_pty *terminal_owned(unsigned int handle, unsigned int owner_pid);
 
 static int current_process_is_sshd(void) {
@@ -194,6 +243,51 @@ static int current_process_can_write_zx48_log(const char *path, zx_u64 size) {
     return 1;
 }
 
+static int cpu_disable_osxsave(void) {
+    zx_u64 cr4;
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    if ((cr4 & (1ULL << 18)) == 0) return 0;
+    cr4 &= ~(1ULL << 18);
+    __asm__ __volatile__("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    return 1;
+}
+
+static void cpu_enable_smep_smap(void) {
+    unsigned int max_leaf, ebx, ecx, edx;
+    __asm__ __volatile__("cpuid"
+                         : "=a"(max_leaf), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                         : "a"(0u));
+    (void)ebx; (void)ecx; (void)edx;
+    if (max_leaf < 7u) {
+        debug_write("ZX Fusion: CPU has no leaf 7; SMEP/SMAP unavailable\r\n");
+        return;
+    }
+    unsigned int leaf7_ebx, leaf7_eax, leaf7_ecx, leaf7_edx;
+    __asm__ __volatile__("cpuid"
+                         : "=a"(leaf7_eax), "=b"(leaf7_ebx),
+                           "=c"(leaf7_ecx), "=d"(leaf7_edx)
+                         : "a"(7u), "c"(0u));
+    (void)leaf7_eax; (void)leaf7_ecx; (void)leaf7_edx;
+    int smep_supported = (leaf7_ebx & (1u << 7)) != 0;
+    int smap_supported = (leaf7_ebx & (1u << 20)) != 0;
+    zx_u64 cr4;
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    zx_u64 wanted = cr4;
+    if (smep_supported) wanted |= 1ULL << 20;
+    if (smap_supported) wanted |= 1ULL << 21;
+    if (wanted != cr4)
+        __asm__ __volatile__("mov %0, %%cr4" : : "r"(wanted) : "memory");
+    smap_active = (smap_supported && (wanted & (1ULL << 21))) ? 1 : 0;
+    if (smep_supported)
+        debug_write("ZX Fusion: SMEP enabled in CR4\r\n");
+    else
+        debug_write("ZX Fusion: CPU lacks SMEP; SMEP not enabled\r\n");
+    if (smap_active)
+        debug_write("ZX Fusion: SMAP enabled in CR4\r\n");
+    else
+        debug_write("ZX Fusion: CPU lacks SMAP; SMAP not enabled\r\n");
+}
+
 static int cpu_has_rdrand(void) {
     zx_u32 eax = 1, ebx, ecx = 0, edx;
     __asm__ __volatile__("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
@@ -221,7 +315,8 @@ static void console_clear(void);
 static void console_refresh_input(void);
 static void app_refresh_input(void);
 static void app_update_input_cursor(void);
-static void run_application(const char *name);
+static void run_application(const char *name, const char *arguments,
+                            unsigned int arguments_length);
 static int keyboard_translate_scancode(unsigned char scan);
 static int string_equal(const char *a, const char *b) {
     while (*a && *a == *b) { ++a; ++b; }
@@ -396,12 +491,85 @@ static void process_reap(unsigned int index) {
     processes[index].pid = 0;
 }
 
+static zx_process *process_find_pid(zx_u32 pid, int include_zombie) {
+    if (!pid) return 0;
+    for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i) {
+        zx_process *process = &processes[i];
+        if (process->state == ZX_PROCESS_FREE) continue;
+        if (process->state == ZX_PROCESS_ZOMBIE && !include_zombie) continue;
+        if (process->pid == pid) return process;
+    }
+    return 0;
+}
+
+static void process_record_child_result(zx_u32 parent_pid, zx_u32 child_pid,
+                                        unsigned int kind,
+                                        unsigned int value) {
+    if (!parent_pid) return;
+    zx_process *parent = process_find_pid(parent_pid, 0);
+    if (!parent) return;
+    if (parent->child_result_count == ZX_CHILD_RESULT_LIMIT) {
+        for (unsigned int i = 1; i < parent->child_result_count; ++i)
+            parent->child_results[i - 1] = parent->child_results[i];
+        --parent->child_result_count;
+    }
+    zx_child_result *result =
+        &parent->child_results[parent->child_result_count++];
+    result->pid = child_pid;
+    result->kind = kind;
+    result->value = value;
+}
+
+static void process_publish_exit(unsigned int index, unsigned int kind,
+                                 unsigned int value) {
+    if (index >= ZX_PROCESS_LIMIT) return;
+    zx_process *process = &processes[index];
+    if (process->state == ZX_PROCESS_FREE || process->exit_published) return;
+    process->exit_kind = kind;
+    process->exit_status = value;
+    process->exit_published = 1;
+    process_record_child_result(process->parent_pid, process->pid, kind, value);
+}
+
+static int process_take_child_result(zx_process *parent, zx_u32 pid,
+                                     unsigned int *kind, unsigned int *value,
+                                     zx_u32 *child_pid) {
+    for (unsigned int i = 0; i < parent->child_result_count; ++i) {
+        zx_child_result *result = &parent->child_results[i];
+        if (pid && result->pid != pid) continue;
+        if (child_pid) *child_pid = result->pid;
+        if (kind) *kind = result->kind;
+        if (value) *value = result->value;
+        for (unsigned int j = i + 1; j < parent->child_result_count; ++j)
+            parent->child_results[j - 1] = parent->child_results[j];
+        --parent->child_result_count;
+        return 1;
+    }
+    return 0;
+}
+
+static int process_has_live_child(zx_u32 parent_pid, zx_u32 wanted_pid) {
+    for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i) {
+        zx_process *process = &processes[i];
+        if (process->state != ZX_PROCESS_READY &&
+            process->state != ZX_PROCESS_RUNNING &&
+            process->state != ZX_PROCESS_SLEEPING) continue;
+        if (process->parent_pid != parent_pid) continue;
+        if (wanted_pid && process->pid != wanted_pid) continue;
+        return 1;
+    }
+    return 0;
+}
+
 /* Load a process into an independent CR3 and prepare the same interrupt frame
    used by the PIT path. The image buffer is only a staging area; ELF pages are
    owned by the new address space after this function returns. */
 static int process_create(const char *path, unsigned int *slot_out,
                           unsigned int terminal_handle, int foreground,
-                          int foreground_root) {
+                          int foreground_root, const char *arguments,
+                          unsigned int arguments_length,
+                          const char *environment,
+                          unsigned int environment_length) {
     unsigned int slot = ZX_PROCESS_LIMIT;
     for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i)
         if (processes[i].state == ZX_PROCESS_FREE) { slot = i; break; }
@@ -426,6 +594,60 @@ static int process_create(const char *path, unsigned int *slot_out,
     process->terminal_handle = terminal_handle;
     process->foreground = foreground != 0;
     process->foreground_root = foreground_root != 0;
+    process->parent_pid = current_process >= 0 &&
+        current_process < ZX_PROCESS_LIMIT ?
+        processes[current_process].pid : 0;
+    process->priority = current_process >= 0 &&
+        current_process < ZX_PROCESS_LIMIT ?
+        processes[current_process].priority : 0;
+    process->exit_published = 0;
+    process->exit_kind = 0;
+    process->exit_status = 0;
+    process->child_result_count = 0;
+    process->arguments_length = 0;
+    process->environment_length = 0;
+    unsigned int path_length = 0;
+    while (path[path_length]) ++path_length;
+    if (path_length + 2 > sizeof(process->arguments)) return -1;
+    for (unsigned int i = 0; i < path_length; ++i)
+        process->arguments[i] = path[i];
+    process->arguments[path_length] = '\0';
+    if (arguments && arguments_length) {
+        if (arguments_length < 2 ||
+            arguments[arguments_length - 1] != '\0' ||
+            arguments[arguments_length - 2] != '\0' ||
+            arguments_length > sizeof(process->arguments) - path_length - 1)
+            return -1;
+        for (unsigned int i = 0; i < arguments_length; ++i)
+            process->arguments[path_length + 1 + i] = arguments[i];
+        process->arguments_length = path_length + 1 + arguments_length;
+    } else {
+        process->arguments[path_length + 1] = '\0';
+        process->arguments_length = path_length + 2;
+    }
+    if (environment && environment_length) {
+        if (environment_length < 2 ||
+            environment[environment_length - 1] != '\0' ||
+            environment[environment_length - 2] != '\0' ||
+            environment_length > sizeof(process->environment))
+            return -1;
+        for (unsigned int i = 0; i < environment_length; ++i)
+            process->environment[i] = environment[i];
+        process->environment_length = environment_length;
+    } else if (current_process >= 0 && current_process < ZX_PROCESS_LIMIT &&
+               processes[current_process].environment_length) {
+        unsigned int length = processes[current_process].environment_length;
+        if (length > sizeof(process->environment)) return -1;
+        for (unsigned int i = 0; i < length; ++i)
+            process->environment[i] = processes[current_process].environment[i];
+        process->environment_length = length;
+    } else {
+        unsigned int length = sizeof(default_environment);
+        if (length > sizeof(process->environment)) return -1;
+        for (unsigned int i = 0; i < length; ++i)
+            process->environment[i] = default_environment[i];
+        process->environment_length = length;
+    }
     if (!paging_address_space_create(&process->address_space)) {
         debug_write("ZX Fusion: process address space allocation failed\r\n");
         return -1;
@@ -483,23 +705,34 @@ static int process_create(const char *path, unsigned int *slot_out,
     return (int)slot;
 }
 
-static int process_spawn(const char *path) {
+static int process_spawn(const char *path, const char *arguments,
+                         unsigned int arguments_length,
+                         const char *environment,
+                         unsigned int environment_length) {
     unsigned int slot;
     int foreground = current_process >= 0 && current_process < ZX_PROCESS_LIMIT &&
         processes[current_process].foreground;
-    if (process_create(path, &slot, 0, foreground, 0) < 0) return -1;
+    if (process_create(path, &slot, 0, foreground, 0, arguments,
+                       arguments_length, environment, environment_length) < 0)
+        return -1;
     if (current_process >= 0 && current_process < ZX_PROCESS_LIMIT)
         paging_address_space_activate(&processes[current_process].address_space);
     return (int)processes[slot].pid;
 }
 
-static int process_spawn_terminal(const char *path, unsigned int handle) {
+static int process_spawn_terminal(const char *path, unsigned int handle,
+                                  const char *arguments,
+                                  unsigned int arguments_length,
+                                  const char *environment,
+                                  unsigned int environment_length) {
     if (!current_process_is_sshd() || current_process < 0 ||
         current_process >= ZX_PROCESS_LIMIT) return -1;
     zx_pty *terminal = terminal_owned(handle, processes[current_process].pid);
     if (!terminal || terminal->child_pid) return -1;
     unsigned int slot;
-    if (process_create(path, &slot, handle, 0, 0) < 0) return -1;
+    if (process_create(path, &slot, handle, 0, 0, arguments,
+                       arguments_length, environment, environment_length) < 0)
+        return -1;
     terminal->child_slot = slot;
     terminal->child_pid = processes[slot].pid;
     paging_address_space_activate(&processes[current_process].address_space);
@@ -673,14 +906,18 @@ static int terminal_put_char(zx_pty *terminal, int ch) {
 }
 
 static int scheduler_pick_next(int from) {
+    int best = -1;
+    unsigned int best_priority = 0;
     for (unsigned int offset = 1; offset <= ZX_PROCESS_LIMIT; ++offset) {
         unsigned int i = (unsigned int)((from + (int)offset + ZX_PROCESS_LIMIT) %
                                         ZX_PROCESS_LIMIT);
-        if (processes[i].state == ZX_PROCESS_READY) return (int)i;
+        if (processes[i].state != ZX_PROCESS_READY) continue;
+        if (best < 0 || processes[i].priority > best_priority) {
+            best = (int)i;
+            best_priority = processes[i].priority;
+        }
     }
-    if (from >= 0 && from < ZX_PROCESS_LIMIT &&
-        processes[from].state == ZX_PROCESS_READY) return from;
-    return -1;
+    return best;
 }
 
 static zx_u64 scheduler_select(int old_index) {
@@ -829,6 +1066,8 @@ zx_u64 scheduler_syscall_exit(zx_u64 frame_pointer) {
     int foreground_root = process_is_foreground_root((unsigned int)old);
     terminal_owner_cleanup(processes[old].pid);
     net_tcp_close_owner(processes[old].pid);
+    process_publish_exit((unsigned int)old, processes[old].exit_kind,
+                         processes[old].exit_status);
     processes[old].state = ZX_PROCESS_ZOMBIE;
     if (foreground_root) return return_to_shell_from_foreground();
     return scheduler_select(old);
@@ -843,6 +1082,9 @@ zx_u64 scheduler_fault(zx_u64 frame_pointer) {
     net_tcp_close_owner(processes[old].pid);
     processes[old].faulted = 1;
     if (foreground_root) app_faulted = 1;
+    zx_interrupt_frame *fault_frame = (zx_interrupt_frame *)frame_pointer;
+    process_publish_exit((unsigned int)old, ZX_PROCESS_STATUS_FAULTED,
+                         fault_frame ? fault_frame->vector : 0);
     processes[old].state = ZX_PROCESS_ZOMBIE;
     if (foreground_root) return return_to_shell_from_foreground();
     return scheduler_select(old);
@@ -898,6 +1140,45 @@ static int process_user_range_mapped(zx_u64 address, zx_u64 length) {
 static int process_user_range_writable(zx_u64 address, zx_u64 length) {
     return process_ensure_user_range(address, length, 1) &&
            paging_user_range_writable(address, length);
+}
+
+static int copy_user_string_list(zx_u64 address, char *destination,
+                                 unsigned int capacity, unsigned int *length) {
+    if (!address) {
+        *length = 0;
+        return 1;
+    }
+    if (!process_user_range_mapped(address, 1)) return 0;
+    if (((const char *)address)[0] == '\0') {
+        *length = 0;
+        return 1;
+    }
+    int previous_zero = 0;
+    for (unsigned int i = 0; i < capacity; ++i) {
+        if (!process_user_range_mapped(address + i, 1)) return 0;
+        char ch = ((const char *)address)[i];
+        destination[i] = ch;
+        if (ch == '\0') {
+            if (previous_zero && i > 0) {
+                *length = i + 1;
+                return 1;
+            }
+            previous_zero = 1;
+        } else {
+            previous_zero = 0;
+        }
+    }
+    return 0;
+}
+
+static int copy_user_path(zx_u64 address, char *path, unsigned int capacity) {
+    if (!address) return 0;
+    for (unsigned int i = 0; i + 1 < capacity; ++i) {
+        if (!process_user_range_mapped(address + i, 1)) return 0;
+        path[i] = ((const char *)address)[i];
+        if (path[i] == '\0') return 1;
+    }
+    return 0;
 }
 
 int exception_dispatch(zx_u64 vector, zx_u64 error, zx_u64 rip, zx_u64 cr2,
@@ -1825,6 +2106,22 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         zx_u64 elapsed = 0;
         return net_ping(address, &elapsed) ? elapsed : (zx_u64)-1;
     }
+    if (number == ZX_SYS_NET_CONFIG) {
+        if (!net_is_ready() || argument1 == 0 ||
+            !process_user_range_writable(argument1, sizeof(zx_net_config)))
+            return (zx_u64)-1;
+        zx_net_config config;
+        net_get_ip(config.address);
+        net_get_netmask(config.netmask);
+        net_get_gateway(config.gateway);
+        net_get_dns(config.dns);
+        net_get_mac(config.mac);
+        config.prefix = net_get_prefix();
+        config.dhcp = net_dhcp_acquired() ? 1u : 0u;
+        for (unsigned int i = 0; i < sizeof(config); ++i)
+            ((unsigned char *)argument1)[i] = ((unsigned char *)&config)[i];
+        return 0;
+    }
     if (number == ZX_SYS_DNS_RESOLVE) {
         if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
             argument1 == 0 || argument2 == 0 || argument2 > 253 ||
@@ -1960,6 +2257,22 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         process->state = ZX_PROCESS_SLEEPING;
         return 0;
     }
+    if (number == ZX_SYS_GET_ARGS || number == ZX_SYS_GET_ENV) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT)
+            return (zx_u64)-1;
+        zx_process *process = &processes[current_process];
+        const char *source = number == ZX_SYS_GET_ARGS ?
+            process->arguments : process->environment;
+        unsigned int length = number == ZX_SYS_GET_ARGS ?
+            process->arguments_length : process->environment_length;
+        if (argument2 == 0) return length;
+        if (argument1 == 0 || argument2 < length ||
+            !process_user_range_writable(argument1, length))
+            return (zx_u64)-1;
+        for (unsigned int i = 0; i < length; ++i)
+            ((char *)argument1)[i] = source[i];
+        return length;
+    }
     if (number == ZX_SYS_SPAWN) {
         char path[64];
         char resolved_path[64];
@@ -1972,7 +2285,104 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         }
         if (i + 1 >= sizeof(path) || path[i] != '\0' ||
             !normalize_path(path, resolved_path)) return (zx_u64)-1;
-        return (zx_u64)process_spawn(resolved_path);
+        return (zx_u64)process_spawn(resolved_path, 0, 0, 0, 0);
+    }
+    if (number == ZX_SYS_SPAWN_ARGS) {
+        char path[64], resolved_path[64];
+        char arguments[ZX_PROCESS_ARGS_MAX], environment[ZX_PROCESS_ENV_MAX];
+        unsigned int arguments_length = 0, environment_length = 0;
+        if (!copy_user_path(argument1, path, sizeof(path)) ||
+            !normalize_path(path, resolved_path) ||
+            !copy_user_string_list(argument2, arguments, sizeof(arguments),
+                                   &arguments_length) ||
+            !copy_user_string_list(argument3, environment, sizeof(environment),
+                                   &environment_length))
+            return (zx_u64)-1;
+        return (zx_u64)process_spawn(resolved_path, arguments, arguments_length,
+                                     environment, environment_length);
+    }
+    if (number == ZX_SYS_WAIT) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 > 0xffffffffULL) return (zx_u64)-1;
+        if (argument2 &&
+            !process_user_range_writable(argument2, sizeof(zx_process_status)))
+            return (zx_u64)-1;
+        zx_process *parent = &processes[current_process];
+        zx_u32 child_pid = 0;
+        unsigned int kind = 0, value = 0;
+        if (process_take_child_result(parent, (zx_u32)argument1,
+                                      &kind, &value, &child_pid)) {
+            if (argument2) {
+                unsigned int *status = (unsigned int *)argument2;
+                status[0] = kind;
+                status[1] = value;
+            }
+            return child_pid;
+        }
+        return process_has_live_child(parent->pid, (zx_u32)argument1) ?
+            0 : (zx_u64)-1;
+    }
+    if (number == ZX_SYS_KILL) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || argument1 > 0xffffffffULL) return (zx_u64)-1;
+        zx_u32 target_pid = (zx_u32)argument1;
+        unsigned int target = ZX_PROCESS_LIMIT;
+        for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i) {
+            if (processes[i].state == ZX_PROCESS_FREE ||
+                processes[i].state == ZX_PROCESS_ZOMBIE) continue;
+            if (processes[i].pid == target_pid) {
+                target = i;
+                break;
+            }
+        }
+        if (target == ZX_PROCESS_LIMIT || target == (unsigned int)current_process ||
+            processes[target].parent_pid != processes[current_process].pid)
+            return (zx_u64)-1;
+        terminal_owner_cleanup(processes[target].pid);
+        net_tcp_close_owner(processes[target].pid);
+        process_publish_exit(target, ZX_PROCESS_STATUS_KILLED, 0);
+        processes[target].state = ZX_PROCESS_ZOMBIE;
+        return 0;
+    }
+    if (number == ZX_SYS_SET_PRIORITY) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 > 0xffffffffULL || argument2 > ZX_PRIORITY_MAX)
+            return (zx_u64)-1;
+        zx_process *caller = &processes[current_process];
+        zx_u32 pid = (zx_u32)argument1;
+        unsigned int target = ZX_PROCESS_LIMIT;
+        if (pid == 0 || pid == caller->pid) {
+            target = (unsigned int)current_process;
+        } else {
+            for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i) {
+                if (processes[i].state == ZX_PROCESS_FREE ||
+                    processes[i].state == ZX_PROCESS_ZOMBIE) continue;
+                if (processes[i].pid == pid &&
+                    processes[i].parent_pid == caller->pid) {
+                    target = i;
+                    break;
+                }
+            }
+        }
+        if (target == ZX_PROCESS_LIMIT) return (zx_u64)-1;
+        processes[target].priority = (unsigned int)argument2;
+        return 0;
+    }
+    if (number == ZX_SYS_GET_PRIORITY) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 > 0xffffffffULL)
+            return (zx_u64)-1;
+        zx_process *caller = &processes[current_process];
+        zx_u32 pid = (zx_u32)argument1;
+        if (pid == 0 || pid == caller->pid) return caller->priority;
+        for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i) {
+            if (processes[i].state == ZX_PROCESS_FREE ||
+                processes[i].state == ZX_PROCESS_ZOMBIE) continue;
+            if (processes[i].pid == pid &&
+                processes[i].parent_pid == caller->pid)
+                return processes[i].priority;
+        }
+        return (zx_u64)-1;
     }
     if (number == ZX_SYS_PTY_CREATE) {
         if (!current_process_is_sshd() || current_process < 0 ||
@@ -2003,7 +2413,28 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         }
         if (i + 1 >= sizeof(path) || path[i] ||
             !normalize_path(path, resolved_path)) return (zx_u64)-1;
-        return (zx_u64)process_spawn_terminal(resolved_path, (unsigned int)argument2);
+        return (zx_u64)process_spawn_terminal(resolved_path,
+                                              (unsigned int)argument2,
+                                              0, 0, 0, 0);
+    }
+    if (number == ZX_SYS_SPAWN_PTY_ARGS) {
+        if (argument1 == 0 || argument2 == 0 || argument2 > 0x7fffffffULL ||
+            current_process < 0 || current_process >= ZX_PROCESS_LIMIT)
+            return (zx_u64)-1;
+        char path[64], resolved_path[64];
+        char arguments[ZX_PROCESS_ARGS_MAX], environment[ZX_PROCESS_ENV_MAX];
+        unsigned int arguments_length = 0, environment_length = 0;
+        if (!copy_user_path(argument1, path, sizeof(path)) ||
+            !normalize_path(path, resolved_path) ||
+            !copy_user_string_list(argument3, arguments, sizeof(arguments),
+                                   &arguments_length) ||
+            !copy_user_string_list(argument4, environment, sizeof(environment),
+                                   &environment_length))
+            return (zx_u64)-1;
+        return (zx_u64)process_spawn_terminal(resolved_path,
+                                              (unsigned int)argument2,
+                                              arguments, arguments_length,
+                                              environment, environment_length);
     }
     if (number == ZX_SYS_PTY_WRITE || number == ZX_SYS_PTY_READ) {
         if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
@@ -2041,8 +2472,11 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
                                           processes[current_process].pid);
         if (!terminal) return (zx_u64)-1;
         terminal->input_closed = 1;
-        if (terminal_child_alive(terminal))
+        if (terminal_child_alive(terminal)) {
+            process_publish_exit(terminal->child_slot,
+                                 ZX_PROCESS_STATUS_KILLED, 0);
             processes[terminal->child_slot].state = ZX_PROCESS_ZOMBIE;
+        }
         terminal->active = 0;
         return 0;
     }
@@ -2092,8 +2526,11 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
     if (number == ZX_SYS_EXIT) {
         debug_write("ZX Fusion: user application exited\r\n");
         zx_text_bright = zx_text_inverse = 0;
-        if (current_process >= 0 && current_process < ZX_PROCESS_LIMIT)
+        if (current_process >= 0 && current_process < ZX_PROCESS_LIMIT) {
+            processes[current_process].exit_kind = ZX_PROCESS_STATUS_EXITED;
+            processes[current_process].exit_status = (unsigned int)argument1;
             processes[current_process].state = ZX_PROCESS_ZOMBIE;
+        }
         return 1;
     }
     if (number == ZX_SYS_GET_KEY) {
@@ -2946,6 +3383,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         return file_manager_state_size;
     }
     if (number == ZX_SYS_COPY_FILE || number == ZX_SYS_MOVE_FILE ||
+        number == ZX_SYS_COPY_FILE_OVERWRITE || number == ZX_SYS_MOVE_FILE_OVERWRITE ||
         number == ZX_SYS_RENAME_PATH) {
         char source[64], destination[64], resolved_source[64], resolved_destination[64];
         if (argument1 == 0 || argument2 == 0) return (zx_u64)-1;
@@ -2962,11 +3400,17 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         }
         if (!normalize_path(source, resolved_source) ||
             !normalize_path(destination, resolved_destination)) return (zx_u64)-1;
-        int success = number == ZX_SYS_COPY_FILE ?
-            vfs_copy_file(resolved_source, resolved_destination) :
-            number == ZX_SYS_MOVE_FILE ?
-            vfs_move_file(resolved_source, resolved_destination) :
-            vfs_rename_path(resolved_source, resolved_destination);
+        int success;
+        if (number == ZX_SYS_COPY_FILE)
+            success = vfs_copy_file(resolved_source, resolved_destination);
+        else if (number == ZX_SYS_COPY_FILE_OVERWRITE)
+            success = vfs_copy_file_overwrite(resolved_source, resolved_destination);
+        else if (number == ZX_SYS_MOVE_FILE)
+            success = vfs_move_file(resolved_source, resolved_destination);
+        else if (number == ZX_SYS_MOVE_FILE_OVERWRITE)
+            success = vfs_move_file_overwrite(resolved_source, resolved_destination);
+        else
+            success = vfs_rename_path(resolved_source, resolved_destination);
         return success ? 0 : (zx_u64)-1;
     }
     if (number == ZX_SYS_MAKE_DIRECTORY) {
@@ -2993,7 +3437,8 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         if (i == sizeof(path) || !normalize_path(path, resolved_path)) return (zx_u64)-1;
         return vfs_delete_path(resolved_path) ? 0 : (zx_u64)-1;
     }
-    if (number >= ZX_SYS_FILE_OPEN && number <= ZX_SYS_FILE_CLOSE) {
+    if ((number >= ZX_SYS_FILE_OPEN && number <= ZX_SYS_FILE_CLOSE) ||
+        number == ZX_SYS_FILE_RESIZE) {
         if (!disk_ready || current_process < 0 || current_process >= ZX_PROCESS_LIMIT)
             return (zx_u64)-1;
         zx_u32 owner = processes[current_process].pid;
@@ -3018,6 +3463,10 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
             return (zx_u64)vfs_open(owner, resolved, (unsigned int)argument2);
         }
         if (argument1 > 0x7fffffffu) return (zx_u64)-1;
+        if (number == ZX_SYS_FILE_RESIZE) {
+            if (argument2 > 0xffffffffu) return (zx_u64)-1;
+            return vfs_resize(owner, (int)argument1, (zx_u32)argument2) ? 0 : (zx_u64)-1;
+        }
         if (number == ZX_SYS_FILE_CLOSE) return (zx_u64)vfs_close(owner, (int)argument1);
         if (number == ZX_SYS_FILE_SEEK) {
             if (argument3 > ZX_SEEK_END) return (zx_u64)-1;
@@ -3033,7 +3482,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
     if (number == ZX_SYS_REPLACE_FILE) {
         char path[64], resolved_path[64];
         static const char home_prefix[] = "/HOME/";
-        if (argument1 == 0 || argument3 > ZX_SYS_READ_MAX ||
+        if (argument1 == 0 || argument3 > ZX_SYS_READ_LARGE_MAX ||
             (argument3 && (argument2 == 0 ||
              !process_user_range_mapped(argument2, argument3)))) return (zx_u64)-1;
         unsigned int i = 0;
@@ -3090,7 +3539,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         char path[64];
         char resolved_path[64];
         zx_u64 transfer_limit = number == ZX_SYS_READ_FILE ?
-            ZX_SYS_READ_MAX : ZX_SYS_FILE_MAX;
+            ZX_SYS_READ_LARGE_MAX : ZX_SYS_FILE_MAX;
         if (argument1 == 0 || argument3 == 0 || argument3 > transfer_limit)
             return (zx_u64)-1;
         unsigned int path_length = 0;
@@ -3148,7 +3597,8 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
     return 0;
 }
 
-static void run_application(const char *name) {
+static void run_application(const char *name, const char *arguments,
+                            unsigned int arguments_length) {
     for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i) {
         if (processes[i].state != ZX_PROCESS_FREE && processes[i].foreground_root) {
             console_error("FOREGROUND APPLICATION ALREADY RUNNING");
@@ -3162,9 +3612,14 @@ static void run_application(const char *name) {
         ++name_length;
     }
     next_application[name_length] = '\0';
+    int use_arguments = 1;
     for (;;) {
         unsigned int root_slot;
-        int created = process_create(next_application, &root_slot, 0, 1, 1);
+        int created = process_create(next_application, &root_slot, 0, 1, 1,
+                                     use_arguments ? arguments : 0,
+                                     use_arguments ? arguments_length : 0,
+                                     0, 0);
+        use_arguments = 0;
         if (created < 0) {
             console_error("USER APPLICATION LOAD FAILED");
             return;
@@ -3494,6 +3949,28 @@ static void append_decimal(char *buffer, unsigned int *length, zx_u64 value) {
     while (count) buffer[(*length)++] = digits[--count];
 }
 
+static void append_text(char *buffer, unsigned int *length, const char *text) {
+    while (*text) buffer[(*length)++] = *text++;
+}
+
+static void append_ipv4(char *buffer, unsigned int *length,
+                        const unsigned char address[4]) {
+    for (unsigned int i = 0; i < 4; ++i) {
+        if (i != 0) buffer[(*length)++] = '.';
+        append_decimal(buffer, length, address[i]);
+    }
+}
+
+static void append_mac(char *buffer, unsigned int *length,
+                       const unsigned char mac[6]) {
+    static const char hex[] = "0123456789abcdef";
+    for (unsigned int i = 0; i < 6; ++i) {
+        buffer[(*length)++] = hex[mac[i] >> 4];
+        buffer[(*length)++] = hex[mac[i] & 15];
+        if (i != 5) buffer[(*length)++] = ':';
+    }
+}
+
 static int normalize_path(const char *argument, char result[64]) {
     char combined[128];
     unsigned int length = 0;
@@ -3580,7 +4057,7 @@ static int sshd_service_start(void) {
     if (sshd_process_slot() >= 0) return 1;
     static const char path[] = "/USR/BIN/SSHD.ELF";
     unsigned int slot;
-    if (process_create(path, &slot, 0, 0, 0) < 0) return 0;
+    if (process_create(path, &slot, 0, 0, 0, 0, 0, 0, 0) < 0) return 0;
     console_ok("SSHD BACKGROUND SERVICE STARTED ON PORT 2322");
     return 1;
 }
@@ -3643,6 +4120,206 @@ static int shell_parse_ipv4(const char *text, unsigned char address[4]) {
     return 1;
 }
 
+static int shell_parse_u32(const char *text, unsigned int *value) {
+    if (!text || !*text) return 0;
+    unsigned int result = 0;
+    unsigned int digits = 0;
+    while (*text) {
+        if (*text < '0' || *text > '9') return 0;
+        unsigned int digit = (unsigned int)(*text - '0');
+        if (result > (0xffffffffu - digit) / 10u) return 0;
+        result = result * 10u + digit;
+        ++text;
+        if (++digits > 10) return 0;
+    }
+    *value = result;
+    return 1;
+}
+
+static int shell_copy_argument(const char *argument, char *result,
+                               unsigned int capacity) {
+    while (*argument == ' ' || *argument == '\t') ++argument;
+    unsigned int length = 0;
+    while (argument[length] && argument[length] != ' ' &&
+           argument[length] != '\t') ++length;
+    if (!length || length + 1u > capacity) return 0;
+    for (unsigned int i = 0; i < length; ++i) result[i] = argument[i];
+    result[length] = '\0';
+    return 1;
+}
+
+static unsigned int shell_text_length(const char *text) {
+    unsigned int length = 0;
+    while (text[length]) ++length;
+    return length;
+}
+
+static int shell_take_argument(const char **cursor, char *result,
+                               unsigned int capacity) {
+    const char *text = *cursor;
+    while (*text == ' ' || *text == '\t') ++text;
+    if (!*text) {
+        *cursor = text;
+        return 0;
+    }
+    char quote = 0;
+    if (*text == '"' || *text == '\'') quote = *text++;
+    unsigned int length = 0;
+    while (*text && ((quote && *text != quote) ||
+                     (!quote && *text != ' ' && *text != '\t'))) {
+        if (length + 1u >= capacity) return -1;
+        result[length++] = *text++;
+    }
+    if (quote && *text != quote) return -1;
+    if (quote) ++text;
+    if (!length) return -1;
+    result[length] = '\0';
+    if (*text && *text != ' ' && *text != '\t') return -1;
+    *cursor = text;
+    return 1;
+}
+
+static int shell_parse_run(const char *arguments, char *path,
+                           unsigned int path_capacity, char *flat,
+                           unsigned int flat_capacity,
+                           unsigned int *flat_length) {
+    const char *cursor = arguments;
+    if (shell_take_argument(&cursor, path, path_capacity) != 1) return 0;
+    unsigned int used = 0;
+    int count = 0;
+    for (;;) {
+        char token[64];
+        int result = shell_take_argument(&cursor, token, sizeof(token));
+        if (result == 0) break;
+        if (result < 0) return 0;
+        unsigned int length = shell_text_length(token);
+        if (used + length + 2u > flat_capacity) return 0;
+        for (unsigned int i = 0; i < length; ++i) flat[used++] = token[i];
+        flat[used++] = '\0';
+        ++count;
+    }
+    if (!count) {
+        *flat_length = 0;
+        return 1;
+    }
+    if (used + 1u > flat_capacity) return 0;
+    flat[used++] = '\0';
+    *flat_length = used;
+    return 1;
+}
+
+static int shell_parse_ip_object(const char *arguments, char object[16]) {
+    while (*arguments) {
+        while (*arguments == ' ' || *arguments == '\t') ++arguments;
+        if (!*arguments) break;
+        const char *start = arguments;
+        while (*arguments && *arguments != ' ' && *arguments != '\t')
+            ++arguments;
+        unsigned int length = (unsigned int)(arguments - start);
+        if (start[0] == '-') continue;
+        if (length == 0 || length >= 16) return 0;
+        for (unsigned int i = 0; i < length; ++i) object[i] = start[i];
+        object[length] = '\0';
+        return 1;
+    }
+    return 0;
+}
+
+static void shell_ip_usage(void) {
+    console_text("USAGE: IP [-C] A|L|R");
+    console_text(" A / ADDR / ADDRESS  SHOW INTERFACE ADDRESS");
+    console_text(" L / LINK            SHOW LINK/ETHER");
+    console_text(" R / ROUTE           SHOW ROUTES");
+}
+
+static void shell_run_ip(void) {
+    char object[16];
+    if (!shell_parse_ip_object(input_line + 2, object)) {
+        shell_ip_usage();
+        return;
+    }
+    if (shell_word_is(object, "help") || shell_word_is(object, "?")) {
+        shell_ip_usage();
+        return;
+    }
+    int show_address = shell_word_is(object, "a") ||
+                       shell_word_is(object, "addr") ||
+                       shell_word_is(object, "address");
+    int show_link = shell_word_is(object, "l") ||
+                    shell_word_is(object, "link");
+    int show_route = shell_word_is(object, "r") ||
+                     shell_word_is(object, "route") ||
+                     shell_word_is(object, "ro");
+    if (!show_address && !show_link && !show_route) {
+        shell_ip_usage();
+        return;
+    }
+    if (!net_is_ready()) {
+        console_error("NETWORK DEVICE IS NOT READY");
+        return;
+    }
+    unsigned char ip[4], mask[4], gateway[4], mac[6];
+    net_get_ip(ip);
+    net_get_netmask(mask);
+    net_get_gateway(gateway);
+    net_get_mac(mac);
+    unsigned int prefix = net_get_prefix();
+    if (show_address || show_link) {
+        console_text("1: eth0: <BROADCAST,MULTICAST,UP> mtu 1500");
+        char line[160];
+        unsigned int length = 0;
+        append_text(line, &length, "    link/ether ");
+        append_mac(line, &length, mac);
+        append_text(line, &length, " brd ff:ff:ff:ff:ff:ff");
+        line[length] = '\0';
+        console_text(line);
+    }
+    if (show_address) {
+        unsigned char broadcast[4];
+        for (unsigned int i = 0; i < 4; ++i)
+            broadcast[i] = (unsigned char)(ip[i] | (unsigned char)~mask[i]);
+        char line[160];
+        unsigned int length = 0;
+        append_text(line, &length, "    inet ");
+        append_ipv4(line, &length, ip);
+        line[length++] = '/';
+        append_decimal(line, &length, prefix);
+        append_text(line, &length, " brd ");
+        append_ipv4(line, &length, broadcast);
+        append_text(line, &length, " scope global");
+        if (net_dhcp_acquired()) append_text(line, &length, " dynamic");
+        append_text(line, &length, " eth0");
+        line[length] = '\0';
+        console_text(line);
+    }
+    if (show_route) {
+        int has_gateway = 0;
+        for (unsigned int i = 0; i < 4; ++i)
+            if (gateway[i]) has_gateway = 1;
+        char line[160];
+        unsigned int length;
+        if (has_gateway) {
+            length = 0;
+            append_text(line, &length, "default via ");
+            append_ipv4(line, &length, gateway);
+            append_text(line, &length, " dev eth0");
+            line[length] = '\0';
+            console_text(line);
+        }
+        unsigned char network[4];
+        for (unsigned int i = 0; i < 4; ++i)
+            network[i] = (unsigned char)(ip[i] & mask[i]);
+        length = 0;
+        append_ipv4(line, &length, network);
+        line[length++] = '/';
+        append_decimal(line, &length, prefix);
+        append_text(line, &length, " dev eth0 proto kernel scope link src ");
+        append_ipv4(line, &length, ip);
+        line[length] = '\0';
+        console_text(line);
+    }
+}
+
 static void run_command(void) {
     if (input_length == 0) return;
     if (input_length == 4 && input_line[0] == 'h' && input_line[1] == 'e' &&
@@ -3662,15 +4339,18 @@ static void run_command(void) {
         console_text("ZXFM  START TWO-PANEL FILE MANAGER");
         console_text("PLAYWAV [PATH] PLAY WAV/OGG/STC");
         console_text("SSHD  START TEMPORARY SSH SERVICE PLACEHOLDER");
-        console_text("RUN NAME  CURRENT DIRECTORY OR /USR/BIN");
-        console_text("RUN PATH  START ELF BY PATH");
+        console_text("SHUTDOWN  POWER OFF VIA ACPI");
+        console_text("REBOOT    RESTART VIA ACPI OR KEYBOARD CONTROLLER");
+        console_text("RUN NAME [ARGS]  CURRENT DIRECTORY OR /USR/BIN");
+        console_text("RUN PATH [ARGS]  START ELF BY PATH");
         console_text("RUN /USR/BIN/DRAW.ELF  GRAPHICS PAINT APP");
         console_text("CLEAR CLEAR THE SCREEN");
         console_text("MEM   SHOW PHYSICAL MEMORY");
         console_text("UPTIME SHOW TIME SINCE BOOT");
         console_text("HOSTNAME SHOW SYSTEM NAME FROM /ETC/HOSTNAME");
         console_text("NET   SHOW ETHERNET DEVICE STATUS");
-        console_text("PING IPv4  SEND ICMP ECHO REQUEST");
+        console_text("IP [-C] A|L|R  SHOW ADDRESSES/LINKS/ROUTES");
+        console_text("PING HOST|IPv4  SEND ICMP ECHO REQUEST");
     } else if (input_length == 5 && input_line[0] == 'c' && input_line[1] == 'l' &&
                input_line[2] == 'e' && input_line[3] == 'a' && input_line[4] == 'r') {
         console_clear();
@@ -3800,8 +4480,8 @@ static void run_command(void) {
         } else {
             int success = is_mkdir ? vfs_create_directory(source) :
                           is_rm ? vfs_delete_path(source) :
-                          is_copy ? vfs_copy_file(source, destination) :
-                                    vfs_move_file(source, destination);
+                          is_copy ? vfs_copy_file_overwrite(source, destination) :
+                                    vfs_move_file_overwrite(source, destination);
             if (success) console_ok(is_mkdir ? "DIRECTORY CREATED" :
                                     is_rm ? "PATH DELETED" :
                                     is_copy ? "FILE COPIED" : "FILE MOVED");
@@ -3810,28 +4490,44 @@ static void run_command(void) {
                                is_copy ? "COPY FAILED - CHECK PATH OR DISK SPACE" :
                                          "MOVE FAILED - BOOT DISK FILES ONLY");
         }
+    } else if (shell_command_prefix("ip")) {
+        shell_run_ip();
     } else if (shell_command_prefix("ping")) {
-        const char *argument = input_line + 4;
-        while (*argument == ' ') ++argument;
-        unsigned char address[4];
-        if (*argument == '\0' || !shell_parse_ipv4(argument, address)) {
-            console_error("USAGE: PING A.B.C.D");
+        char hostname[254];
+        if (!shell_copy_argument(input_line + 4, hostname, sizeof(hostname))) {
+            console_error("USAGE: PING HOST|A.B.C.D");
         } else if (!net_is_ready()) {
             console_error("NETWORK DEVICE IS NOT READY");
         } else {
-            zx_u64 elapsed = 0;
-            if (net_ping(address, &elapsed)) {
-                if (elapsed == 0) {
-                    console_ok("PING REPLY RTT: <10 MS");
-                } else {
-                    char message[64] = "PING REPLY RTT MS: ";
-                    unsigned int length = 19;
-                    append_decimal(message, &length, elapsed * 10);
-                    message[length] = '\0';
-                    console_ok(message);
-                }
+            unsigned char address[4];
+            if (!shell_parse_ipv4(hostname, address) &&
+                !net_dns_resolve((const unsigned char *)hostname,
+                                 shell_text_length(hostname), address)) {
+                console_error("PING FAILED - UNKNOWN HOST");
             } else {
-                console_error("PING FAILED - NO ARP OR ICMP REPLY");
+                char banner[320];
+                unsigned int banner_length = 0;
+                append_text(banner, &banner_length, "PING ");
+                append_text(banner, &banner_length, hostname);
+                append_text(banner, &banner_length, " (");
+                append_ipv4(banner, &banner_length, address);
+                append_text(banner, &banner_length, ")");
+                banner[banner_length] = '\0';
+                console_text(banner);
+                zx_u64 elapsed = 0;
+                if (net_ping(address, &elapsed)) {
+                    if (elapsed == 0) {
+                        console_ok("PING REPLY RTT: <10 MS");
+                    } else {
+                        char message[64] = "PING REPLY RTT MS: ";
+                        unsigned int length = 19;
+                        append_decimal(message, &length, elapsed * 10);
+                        message[length] = '\0';
+                        console_ok(message);
+                    }
+                } else {
+                    console_error("PING FAILED - NO ARP OR ICMP REPLY");
+                }
             }
         }
     } else if (input_length == 3 && input_line[0] == 'n' && input_line[1] == 'e' &&
@@ -3850,7 +4546,25 @@ static void run_command(void) {
                 if (i != 5) ++offset;
             }
             console_text(message);
-            console_text("IP: 10.0.2.15/24  GATEWAY: 10.0.2.2");
+            unsigned char ip[4], mask[4], gateway[4], dns[4];
+            net_get_ip(ip);
+            net_get_netmask(mask);
+            net_get_gateway(gateway);
+            net_get_dns(dns);
+            char config[160];
+            unsigned int config_length = 0;
+            append_text(config, &config_length, "IP: ");
+            append_ipv4(config, &config_length, ip);
+            append_text(config, &config_length, "  MASK: ");
+            append_ipv4(config, &config_length, mask);
+            append_text(config, &config_length, "  GATEWAY: ");
+            append_ipv4(config, &config_length, gateway);
+            append_text(config, &config_length, "  DNS: ");
+            append_ipv4(config, &config_length, dns);
+            append_text(config, &config_length,
+                        net_dhcp_acquired() ? "  DHCP" : "  STATIC");
+            config[config_length] = '\0';
+            console_text(config);
         }
     } else if ((input_length == 8 && input_line[0] == 'h' && input_line[1] == 'o' &&
                 input_line[2] == 's' && input_line[3] == 't' && input_line[4] == 'n' &&
@@ -3897,12 +4611,12 @@ static void run_command(void) {
                 input_line[2] == 's' && input_line[3] == 'i' && input_line[4] == 'c') ||
                (input_length == 5 && input_line[0] == 'B' && input_line[1] == 'A' &&
                 input_line[2] == 'S' && input_line[3] == 'I' && input_line[4] == 'C')) {
-        run_application("/USR/BIN/BASIC.ELF");
+        run_application("/USR/BIN/BASIC.ELF", 0, 0);
     } else if ((input_length == 4 && input_line[0] == 'z' && input_line[1] == 'x' &&
                 input_line[2] == 'f' && input_line[3] == 'm') ||
                (input_length == 4 && input_line[0] == 'Z' && input_line[1] == 'X' &&
                 input_line[2] == 'F' && input_line[3] == 'M')) {
-        run_application("/USR/BIN/ZXFM.ELF");
+        run_application("/USR/BIN/ZXFM.ELF", 0, 0);
     } else if ((input_length >= 7 && input_line[0] == 'p' && input_line[1] == 'l' &&
                 input_line[2] == 'a' && input_line[3] == 'y' && input_line[4] == 'w' &&
                 input_line[5] == 'a' && input_line[6] == 'v' &&
@@ -3919,7 +4633,7 @@ static void run_command(void) {
             console_error("USAGE: PLAYWAV [PATH]");
         } else if (parsed == 0) {
             playwav_startup_path[0] = '\0';
-            run_application("/USR/BIN/PLAYWAV.ELF");
+            run_application("/USR/BIN/PLAYWAV.ELF", 0, 0);
         } else {
             char candidate[64];
             if (!normalize_path(first, candidate)) {
@@ -3931,9 +4645,16 @@ static void run_command(void) {
                     ++i;
                 }
                 playwav_startup_path[i] = '\0';
-                run_application("/USR/BIN/PLAYWAV.ELF");
+                run_application("/USR/BIN/PLAYWAV.ELF", 0, 0);
             }
         }
+    } else if (shell_command_prefix("shutdown") ||
+               shell_command_prefix("poweroff")) {
+        if (acpi_poweroff()) console_text("POWERING OFF");
+        else console_error("ACPI POWEROFF UNAVAILABLE OR FAILED");
+    } else if (shell_command_prefix("reboot")) {
+        if (acpi_reboot()) console_text("REBOOT REQUESTED");
+        else console_error("REBOOT FAILED");
     } else if (shell_command_prefix("sshd")) {
         const char *action = input_line + 4;
         while (*action == ' ') ++action;
@@ -3956,37 +4677,52 @@ static void run_command(void) {
         const char *argument = input_line + 3;
         while (*argument == ' ') ++argument;
         if (*argument == '\0') {
-            run_application("/USR/BIN/HELLO.ELF");
+            run_application("/USR/BIN/HELLO.ELF", 0, 0);
         } else {
-            char candidate[64];
-            if (!normalize_path(argument, candidate)) {
-                console_error("INVALID APPLICATION PATH");
+            char path_argument[64];
+            char app_arguments[ZX_PROCESS_ARGS_MAX];
+            unsigned int app_arguments_length = 0;
+            if (!shell_parse_run(argument, path_argument, sizeof(path_argument),
+                                 app_arguments, sizeof(app_arguments),
+                                 &app_arguments_length)) {
+                console_error("USAGE: RUN [APPLICATION] [ARGS]");
             } else {
-                int has_slash = 0;
-                for (unsigned int i = 0; argument[i]; ++i)
-                    if (argument[i] == '/') has_slash = 1;
-                if (!has_slash) {
-                    zx_u32 image_size = 0;
-                    if (!disk_ready || !vfs_read_app(candidate, app_image,
-                                                       sizeof(app_image), &image_size)) {
-                        static const char system_bin[] = "/USR/BIN/";
-                        char system_path[64];
-                        unsigned int length = sizeof(system_bin) - 1;
-                        for (unsigned int i = 0; i < length; ++i) system_path[i] = system_bin[i];
-                        unsigned int i = 0;
-                        while (argument[i] && length + 1 < sizeof(system_path))
-                            system_path[length++] = argument[i++];
-                        if (argument[i] != '\0') {
-                            console_error("APPLICATION NAME TOO LONG");
+                char candidate[64];
+                if (!normalize_path(path_argument, candidate)) {
+                    console_error("INVALID APPLICATION PATH");
+                } else {
+                    int has_slash = 0;
+                    for (unsigned int i = 0; path_argument[i]; ++i)
+                        if (path_argument[i] == '/') has_slash = 1;
+                    if (!has_slash) {
+                        zx_u32 image_size = 0;
+                        if (!disk_ready || !vfs_read_app(candidate, app_image,
+                                                           sizeof(app_image), &image_size)) {
+                            static const char system_bin[] = "/USR/BIN/";
+                            char system_path[64];
+                            unsigned int length = sizeof(system_bin) - 1;
+                            for (unsigned int i = 0; i < length; ++i) system_path[i] = system_bin[i];
+                            unsigned int i = 0;
+                            while (path_argument[i] && length + 1 < sizeof(system_path))
+                                system_path[length++] = path_argument[i++];
+                            if (path_argument[i] != '\0') {
+                                console_error("APPLICATION NAME TOO LONG");
+                            } else {
+                                system_path[length] = '\0';
+                                run_application(system_path,
+                                                app_arguments_length ? app_arguments : 0,
+                                                app_arguments_length);
+                            }
                         } else {
-                            system_path[length] = '\0';
-                            run_application(system_path);
+                            run_application(candidate,
+                                            app_arguments_length ? app_arguments : 0,
+                                            app_arguments_length);
                         }
                     } else {
-                        run_application(candidate);
+                        run_application(candidate,
+                                        app_arguments_length ? app_arguments : 0,
+                                        app_arguments_length);
                     }
-                } else {
-                    run_application(candidate);
                 }
             }
         }
@@ -4027,7 +4763,7 @@ static void console_timer_indicator(zx_u64 phase) {
     if (!console_ready || phase == previous_phase) return;
     previous_phase = phase;
     zx_u32 y = console_height - 24;
-    draw_text(console_pixels, console_stride, 32, y, "PIT TIMER 100 HZ", 1, 0x0000d8ff);
+    draw_text(console_pixels, console_stride, 32, y, "SYSTEM TIMER 100 HZ", 1, 0x0000d8ff);
     fill_rect(console_pixels, console_stride, console_width - 32, y, 10, 10,
               (phase & 1) ? 0x00304050 : 0x0000e890);
 }
@@ -4088,19 +4824,22 @@ static int keyboard_translate_event(unsigned char scan, unsigned char *pressed) 
             keyboard_held_character[key_index] = 0;
             return '\0';
         }
+        int shift = left_shift_down || right_shift_down;
         int key = '\0';
         if (code == 0x1c) key = '\n';
         else if (code == 0x35) key = '/';
-        else if (code == 0x48) key = ZX_KEY_UP;
-        else if (code == 0x50) key = ZX_KEY_DOWN;
-        else if (code == 0x4b) key = ZX_KEY_LEFT;
-        else if (code == 0x4d) key = ZX_KEY_RIGHT;
+        else if (code == 0x48) key = shift ? ZX_KEY_SHIFT_UP : ZX_KEY_UP;
+        else if (code == 0x50) key = shift ? ZX_KEY_SHIFT_DOWN : ZX_KEY_DOWN;
+        else if (code == 0x4b) key = shift ? ZX_KEY_SHIFT_LEFT : ZX_KEY_LEFT;
+        else if (code == 0x4d) key = shift ? ZX_KEY_SHIFT_RIGHT : ZX_KEY_RIGHT;
         else if (code == 0x47) key = ZX_KEY_HOME;
         else if (code == 0x4f) key = ZX_KEY_END;
-        else if (code == 0x52) key = ZX_KEY_INSERT;
+        else if (code == 0x52)
+            key = (left_ctrl_down || right_ctrl_down) ? ZX_KEY_COPY :
+                  shift ? ZX_KEY_PASTE : ZX_KEY_INSERT;
         else if (code == 0x49) key = ZX_KEY_PAGEUP;
         else if (code == 0x51) key = ZX_KEY_PAGEDOWN;
-        else if (code == 0x53) key = ZX_KEY_DELETE;
+        else if (code == 0x53) key = shift ? ZX_KEY_CUT : ZX_KEY_DELETE;
         keyboard_held[key_index] = 1;
         keyboard_held_character[key_index] = (unsigned char)(
             code == 0x48 ? '7' : code == 0x50 ? '6' :
@@ -4138,8 +4877,13 @@ static int keyboard_translate_event(unsigned char scan, unsigned char *pressed) 
     if (code == 0x41) return ZX_KEY_F7;
     if (code == 0x42) return ZX_KEY_F8;
     if (code == 0x43) return ZX_KEY_F9;
+    if (code == 0x44) return ZX_KEY_F10;
     if ((left_ctrl_down || right_ctrl_down) && code == 0x2e)
         return ZX_KEY_BREAK; /* Ctrl+C */
+    if ((left_ctrl_down || right_ctrl_down) && code == 0x2c)
+        return 26; /* Ctrl+Z */
+    if ((left_ctrl_down || right_ctrl_down) && code == 0x15)
+        return 25; /* Ctrl+Y */
     int shift_down = left_shift_down || right_shift_down;
     if (shift_down) {
         if (code == 0x06) { keyboard_held_character[key_index] = '5'; return ZX_KEY_LEFT; }
@@ -4285,7 +5029,8 @@ static void shell_consider_completion(shell_completion *state, const char *name,
 static void shell_complete_input(void) {
     static const char *commands[] = {
         "help", "clear", "ls", "df", "cat", "mkdir", "rm", "cp", "mv",
-        "pwd", "cd", "basic", "zxfm", "sshd", "run", "mem", "uptime", "hostname", "net", "ping"
+        "pwd", "cd", "basic", "zxfm", "sshd", "run", "mem", "uptime", "hostname", "net", "ip", "ping",
+        "shutdown", "poweroff", "reboot"
     };
     unsigned int token_start = input_cursor;
     while (token_start && input_line[token_start - 1] != ' ') --token_start;
@@ -4494,6 +5239,149 @@ static void keyboard_handle(unsigned char scan) {
     console_refresh_input();
 }
 
+static char *shell_trim_text(char *text) {
+    while (*text == ' ' || *text == '\t') ++text;
+    unsigned int length = 0;
+    while (text[length]) ++length;
+    while (length &&
+           (text[length - 1] == ' ' || text[length - 1] == '\t' ||
+            text[length - 1] == '\r')) --length;
+    text[length] = '\0';
+    return text;
+}
+
+static int shell_ipv4_is_zero(const unsigned char address[4]) {
+    for (unsigned int i = 0; i < 4; ++i)
+        if (address[i]) return 0;
+    return 1;
+}
+
+static int shell_netmask_valid(const unsigned char mask[4]) {
+    int zero_seen = 0;
+    int one_seen = 0;
+    for (unsigned int i = 0; i < 4; ++i) {
+        for (unsigned int bit = 0; bit < 8; ++bit) {
+            if (mask[i] & (unsigned char)(1u << (7u - bit))) {
+                if (zero_seen) return 0;
+                one_seen = 1;
+            } else {
+                zero_seen = 1;
+            }
+        }
+    }
+    return one_seen;
+}
+
+static void net_config_apply(void) {
+    if (!net_is_ready()) return;
+    char buffer[2048];
+    zx_u32 size = 0;
+    if (!vfs_read_fixed_file("/ETC/NETWORK.CFG", buffer, sizeof(buffer) - 1u,
+                             &size) || size == 0) {
+        debug_write("ZX Fusion: no network config, using DHCP\r\n");
+        net_configure_dhcp();
+        return;
+    }
+    if (size >= sizeof(buffer)) size = sizeof(buffer) - 1u;
+    buffer[size] = '\0';
+    int mode_static = 0;
+    int mode_dhcp = 1;
+    int have_address = 0, have_netmask = 0;
+    int have_gateway = 0, have_dns = 0;
+    int have_renew_seconds = 0;
+    int have_lease_seconds = 0;
+    unsigned int renew_seconds = 0;
+    unsigned int lease_seconds = 0;
+    int config_error = 0;
+    unsigned char address[4] = {0, 0, 0, 0};
+    unsigned char netmask[4] = {0, 0, 0, 0};
+    unsigned char gateway[4] = {0, 0, 0, 0};
+    unsigned char dns[4] = {0, 0, 0, 0};
+    unsigned int position = 0;
+    while (position < size) {
+        unsigned int start = position;
+        while (position < size && buffer[position] != '\n') ++position;
+        unsigned int end = position;
+        if (position < size && buffer[position] == '\n') ++position;
+        if (end > start && buffer[end - 1] == '\r') --end;
+        buffer[end] = '\0';
+        char *line = shell_trim_text(buffer + start);
+        if (*line == '\0' || *line == '#') continue;
+        char *equals = line;
+        while (*equals && *equals != '=') ++equals;
+        if (*equals != '=') continue;
+        *equals = '\0';
+        char *key = shell_trim_text(line);
+        char *value = shell_trim_text(equals + 1);
+        if (shell_word_is(key, "mode")) {
+            if (shell_word_is(value, "dhcp")) {
+                mode_dhcp = 1;
+                mode_static = 0;
+            } else if (shell_word_is(value, "static")) {
+                mode_dhcp = 0;
+                mode_static = 1;
+            } else {
+                config_error = 1;
+            }
+        } else if (shell_word_is(key, "address")) {
+            if (shell_parse_ipv4(value, address)) have_address = 1;
+            else config_error = 1;
+        } else if (shell_word_is(key, "netmask")) {
+            if (shell_parse_ipv4(value, netmask)) have_netmask = 1;
+            else config_error = 1;
+        } else if (shell_word_is(key, "gateway")) {
+            if (shell_parse_ipv4(value, gateway)) have_gateway = 1;
+            else config_error = 1;
+        } else if (shell_word_is(key, "dns")) {
+            if (shell_parse_ipv4(value, dns)) have_dns = 1;
+            else config_error = 1;
+        } else if (shell_word_is(key, "renew_seconds")) {
+            if (shell_parse_u32(value, &renew_seconds))
+                have_renew_seconds = 1;
+            else
+                config_error = 1;
+        } else if (shell_word_is(key, "lease_seconds")) {
+            if (shell_parse_u32(value, &lease_seconds))
+                have_lease_seconds = 1;
+            else
+                config_error = 1;
+        }
+    }
+    if (mode_static && !config_error && have_address && have_netmask &&
+        !shell_ipv4_is_zero(address) && shell_netmask_valid(netmask)) {
+        net_set_renew_override(0);
+        net_set_lease_override(0);
+        net_configure_static(address, netmask, gateway, dns);
+        debug_write("ZX Fusion: network config static ip=");
+        debug_write_ipv4(address);
+        debug_write(" mask=");
+        debug_write_ipv4(netmask);
+        debug_write(" gateway=");
+        debug_write_ipv4(gateway);
+        debug_write(" dns=");
+        debug_write_ipv4(dns);
+        debug_write("\r\n");
+    } else if (mode_dhcp && !config_error) {
+        net_set_lease_override(have_lease_seconds ? lease_seconds : 0u);
+        net_set_renew_override(have_renew_seconds ? renew_seconds : 0u);
+        net_configure_dhcp();
+        if (have_dns) {
+            net_override_dns(dns);
+            debug_write("ZX Fusion: network config dhcp dns=");
+            debug_write_ipv4(dns);
+            debug_write("\r\n");
+        } else {
+            debug_write("ZX Fusion: network config dhcp\r\n");
+        }
+    } else {
+        debug_write("ZX Fusion: invalid network config, using DHCP\r\n");
+        net_set_lease_override(0);
+        net_set_renew_override(0);
+        net_configure_dhcp();
+    }
+    (void)have_gateway;
+}
+
 void kernel_main(zx_boot_info *boot) {
     debug_write("ZX Fusion: kernel entered after ExitBootServices\r\n");
     if (boot != 0) {
@@ -4501,6 +5389,10 @@ void kernel_main(zx_boot_info *boot) {
     console_init(boot);
     console_ok("UEFI HANDOFF COMPLETE");
     arch_init();
+    if (cpu_disable_osxsave())
+        debug_write("ZX Fusion: CR4.OSXSAVE cleared; AVX/XSAVE disabled in ABI\r\n");
+    else
+        debug_write("ZX Fusion: CR4.OSXSAVE already clear; AVX/XSAVE disabled in ABI\r\n");
     cpu_rdrand_available = cpu_has_rdrand();
     if (cpu_rdrand_available) console_ok("CPU RDRAND READY");
     else debug_write("ZX Fusion: CPU RDRAND unavailable; random syscall disabled\r\n");
@@ -4509,6 +5401,8 @@ void kernel_main(zx_boot_info *boot) {
     console_ok("IDT READY: EXCEPTIONS AND IRQ 0-15");
     paging_init();
     console_ok("PAGING ACTIVE: 4K/2M IDENTITY MAP");
+    cpu_enable_smep_smap();
+    (void)acpi_init(boot != 0 ? boot->acpi_rsdp : 0);
     pmm_init(boot);
     void *probe_page = pmm_alloc_page();
     if (probe_page != 0) {
@@ -4522,7 +5416,8 @@ void kernel_main(zx_boot_info *boot) {
     console_ok("ZX FUSION KERNEL READY");
     interrupts_init();
     console_ok("PIC REMAPPED: IRQ0/IRQ1");
-    console_ok("PIT TIMER: 100 HZ");
+    console_ok(system_timer_is_hpet() ? "HPET TIMER: 100 HZ" :
+                                           "PIT TIMER: 100 HZ");
     console_ok("PS/2 KEYBOARD READY");
     __asm__ __volatile__("sti" : : : "memory");
     if (net_init()) {
@@ -4548,6 +5443,7 @@ void kernel_main(zx_boot_info *boot) {
         disk_ready = 1;
         debug_write("ZX Fusion: AHCI disk and GPT/FAT16 ready\r\n");
         console_ok("DISK READY: AHCI GPT FAT16");
+        net_config_apply();
         if (vfs_vdisk_available()) {
             debug_write("ZX Fusion: VDISK snapshot mounted as FAT16\r\n");
             console_ok("VDISK READY: FAT16 SNAPSHOT");
@@ -4565,6 +5461,7 @@ void kernel_main(zx_boot_info *boot) {
     } else {
         debug_write("ZX Fusion: AHCI or FAT16 initialization failed\r\n");
         console_error("DISK NOT READY - SYSTEM APPS UNAVAILABLE");
+        if (net_is_ready()) net_configure_dhcp();
     }
     console_prompt();
     console_timer_indicator(0);

@@ -57,6 +57,14 @@
 #define ZX_KEY_BREAK 0x10e
 #define ZX_KEY_F2 0x10f
 #define ZX_KEY_F9 0x110
+#define ZX_KEY_F10 0x114
+#define ZX_KEY_SHIFT_UP 0x115
+#define ZX_KEY_SHIFT_DOWN 0x116
+#define ZX_KEY_SHIFT_LEFT 0x117
+#define ZX_KEY_SHIFT_RIGHT 0x118
+#define ZX_KEY_COPY 0x119
+#define ZX_KEY_CUT 0x11a
+#define ZX_KEY_PASTE 0x11b
 #define ZX_KEY_PAGEUP 0x111
 #define ZX_KEY_PAGEDOWN 0x112
 #define ZX_KEY_INSERT 0x113
@@ -65,6 +73,7 @@
 #define ZX_SYS_WRITE_MAX 95
 #define ZX_SYS_FILE_MAX 32768
 #define ZX_SYS_READ_MAX 262144
+#define ZX_SYS_READ_LARGE_MAX 2097152u
 #define ZX_SYS_DIR_MAX 512
 #define ZX_SYS_DISK_SPACE 37
 #define ZX_SYS_YIELD 38
@@ -125,6 +134,22 @@
 #define ZX_SYS_GFX_BORDER_RASTER_DETAIL 92
 #define ZX_SYS_GFX_BORDER_RASTER_FULL 93
 #define ZX_SYS_GFX_SCALE 94
+#define ZX_SYS_COPY_FILE_OVERWRITE 95
+#define ZX_SYS_MOVE_FILE_OVERWRITE 96
+#define ZX_SYS_FILE_RESIZE 97
+#define ZX_SYS_NET_CONFIG 98
+#define ZX_SYS_GET_ARGS 99
+#define ZX_SYS_GET_ENV 100
+#define ZX_SYS_SPAWN_ARGS 101
+#define ZX_SYS_SPAWN_PTY_ARGS 102
+#define ZX_SYS_WAIT 103
+#define ZX_SYS_KILL 104
+#define ZX_SYS_SET_PRIORITY 105
+#define ZX_SYS_GET_PRIORITY 106
+#define ZX_PRIORITY_MAX 7u
+#define ZX_PROCESS_STATUS_EXITED 0u
+#define ZX_PROCESS_STATUS_KILLED 1u
+#define ZX_PROCESS_STATUS_FAULTED 2u
 #define ZX_O_READ 1u
 #define ZX_O_WRITE 2u
 #define ZX_O_CREATE 4u
@@ -157,6 +182,21 @@ typedef struct __attribute__((packed)) {
     unsigned char right[192];
     unsigned char scan[ZX_BORDER_FULL_LINES * ZX_BORDER_SCAN_STRIDE];
 } zx_border_full_frame;
+
+typedef struct __attribute__((packed)) {
+    unsigned char address[4];
+    unsigned char netmask[4];
+    unsigned char gateway[4];
+    unsigned char dns[4];
+    unsigned char mac[6];
+    unsigned int prefix;
+    unsigned int dhcp;
+} zx_net_config;
+
+typedef struct {
+    unsigned int kind;
+    unsigned int value;
+} zx_process_status;
 #endif
 
 #endif

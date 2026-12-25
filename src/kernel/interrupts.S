@@ -8,6 +8,7 @@
 .extern scheduler_syscall_switch
 .extern scheduler_has_live_processes
 .extern scheduler_idle_safe
+.extern smap_active
 
 /* Keep the GPR frame layout stable for the scheduler. Its x87/SSE image lives
    immediately below the frame, aligned to 16 bytes, above all C call frames. */
@@ -92,6 +93,10 @@ IRQ_STUB 47
 
 isr_common:
     cld
+    cmpb $0, smap_active(%rip)
+    je 6f
+    clac
+6:
     pushq %rax
     pushq %rcx
     pushq %rdx
@@ -146,6 +151,10 @@ isr_schedule_fault:
 
 irq_common:
     cld
+    cmpb $0, smap_active(%rip)
+    je 6f
+    clac
+6:
     pushq %rax
     pushq %rcx
     pushq %rdx
@@ -210,6 +219,10 @@ user_enter:
 .global syscall_stub
 syscall_stub:
     cld
+    cmpb $0, smap_active(%rip)
+    je 7f
+    clac
+7:
     pushq %rax
     pushq %rcx
     pushq %rdx
@@ -242,7 +255,15 @@ syscall_stub:
     movq 104(%rsp), %r8
     movq %rsp, %r12
     SAVE_INTERRUPT_FPU
+    cmpb $0, smap_active(%rip)
+    je 8f
+    stac
+8:
     call syscall_dispatch
+    cmpb $0, smap_active(%rip)
+    je 9f
+    clac
+9:
     movq %rax, 112(%r12) /* Save the syscall result in the interrupted user frame. */
     cmpq $ZX_SYS_EXIT, %r15
     je syscall_schedule_exit

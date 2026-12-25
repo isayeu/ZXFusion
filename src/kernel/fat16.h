@@ -8,6 +8,7 @@ int fat16_select_volume(unsigned int disk);
 int fat16_file_size(const char *path, zx_u32 *size);
 int fat16_read_at(const char *path, zx_u32 offset, void *buffer, zx_u32 size);
 int fat16_write_at(const char *path, zx_u32 offset, const void *buffer, zx_u32 size);
+int fat16_resize_file(const char *path, zx_u32 size);
 int fat16_vdisk_available(void);
 int fat16_read_app(const char *path, void *buffer, zx_u32 capacity, zx_u32 *size);
 int fat16_read_fixed_file(const char *path, void *buffer, zx_u32 capacity, zx_u32 *size);

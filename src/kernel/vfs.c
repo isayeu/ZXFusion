@@ -18,6 +18,7 @@ static const zx_vfs_driver fat_driver = {
 .file_size = fat16_file_size,
 .read_at = fat16_read_at,
 .write_at = fat16_write_at,
+.resize_file = fat16_resize_file,
 .move_file = fat16_move_file, .rename_path = fat16_rename_path,
 .copy_metadata = fat16_copy_metadata
 };
@@ -170,11 +171,19 @@ int vfs_write_at(const char *path, zx_u32 offset, const void *buffer, zx_u32 siz
  return m->ops->write_at(local, offset, buffer, size);
 }
 
-int vfs_copy_file(const char *source, const char *destination) {
+static int copy_file_impl(const char *source, const char *destination, int overwrite) {
     static unsigned char buffer[4096];
+    char a[64], b[64];
+    mount *src = resolve(source, a), *dst = resolve(destination, b);
     zx_u32 size, exists;
-    if (!vfs_file_size(source, &size) || vfs_file_size(destination, &exists) ||
-        !vfs_replace_file(destination, 0, 0)) return 0;
+    if (!src || !dst || !a[1] || !b[1] || !vfs_file_size(source, &size)) return 0;
+    if (overwrite) {
+        if (src->disk == dst->disk && src->ops == dst->ops && same(a, b)) return 0;
+        if (vfs_directory_exists(destination)) return 0;
+    } else if (vfs_file_size(destination, &exists)) {
+        return 0;
+    }
+    if (!vfs_replace_file(destination, 0, 0)) return 0;
     for (zx_u32 offset = 0; offset < size;) {
         zx_u32 count = size - offset;
         if (count > sizeof(buffer)) count = sizeof(buffer);
@@ -184,23 +193,49 @@ int vfs_copy_file(const char *source, const char *destination) {
         }
         offset += count;
     }
-    char a[64], b[64];
-    mount *src=resolve(source,a), *dst=resolve(destination,b);
-    if (!src || !dst || (src->ops == dst->ops && src->ops->copy_metadata &&
-        !src->ops->copy_metadata(src->disk,a,dst->disk,b))) {
+    if (src->ops == dst->ops && src->ops->copy_metadata &&
+        !src->ops->copy_metadata(src->disk, a, dst->disk, b)) {
         (void)vfs_delete_path(destination); return 0;
     }
     return 1;
 }
-int vfs_move_file(const char *source, const char *destination) {
+
+int vfs_copy_file(const char *source, const char *destination) {
+    return copy_file_impl(source, destination, 0);
+}
+
+int vfs_copy_file_overwrite(const char *source, const char *destination) {
+    return copy_file_impl(source, destination, 1);
+}
+
+static int move_file_impl(const char *source, const char *destination, int overwrite) {
     char a[64], b[64];
     mount *src = resolve(source, a), *dst = resolve(destination, b);
     if (!src || !dst || src->readonly || dst->readonly || !a[1] || !b[1] ||
         busy(source) || busy(destination)) return 0;
-    if (src->disk == dst->disk && src->ops == dst->ops)
+    int same_volume = src->disk == dst->disk && src->ops == dst->ops;
+    if (same_volume && same(a, b)) return 0;
+    if (same_volume) {
+        if (overwrite) {
+            if (vfs_directory_exists(destination)) return 0;
+            zx_u32 exists;
+            if (vfs_file_size(destination, &exists) && !vfs_delete_path(destination))
+                return 0;
+        }
         return src->ops->move_file(a, b);
-    return vfs_copy_file(source, destination) && vfs_delete_path(source);
+    }
+    return (overwrite ? vfs_copy_file_overwrite(source, destination) :
+                        vfs_copy_file(source, destination)) && vfs_delete_path(source);
 }
+
+int vfs_move_file(const char *source, const char *destination) {
+    return move_file_impl(source, destination, 0);
+}
+
+int vfs_move_file_overwrite(const char *source, const char *destination) {
+    return move_file_impl(source, destination, 1);
+}
+
 int vfs_rename_path(const char *source, const char *destination) {
     char a[64], b[64];
     mount *src = resolve(source, a), *dst = resolve(destination, b);
@@ -262,6 +297,18 @@ int vfs_write(zx_u32 owner, int fd, const void *buffer, zx_u32 size) {
     if (count > 0) h->position += (zx_u32)count;
     return count;
 }
+int vfs_resize(zx_u32 owner, int fd, zx_u32 size) {
+    handle *h = get_handle(owner, fd);
+    char local[64];
+    if (!h || !(h->flags & ZX_O_WRITE)) return 0;
+    mount *m = resolve(h->path, local);
+    if (!m || m->readonly) return 0;
+    for (unsigned int i = 0; i < HANDLE_COUNT; ++i)
+        if (handles[i].owner && &handles[i] != h && same(handles[i].path, h->path))
+            return 0;
+    return m->ops->resize_file(local, size);
+}
+
 long long vfs_seek(zx_u32 owner, int fd, long long offset, unsigned int whence) {
     handle *h = get_handle(owner, fd);
     zx_u32 size;

@@ -26,14 +26,31 @@ int zx_write(const char *text, zx_size_t length);
 
 /* End the current application and return to the shell. */
 __attribute__((noreturn)) void zx_exit(void);
+__attribute__((noreturn)) void zx_exit_status(int status);
 
 /* Cooperative scheduling and process creation. sleep uses 100 Hz PIT ticks. */
 void zx_yield(void);
 int zx_sleep(unsigned long ticks);
 int zx_spawn(const char *path);
+/* Spawn with an extra double-NUL-terminated argv/env vector. Pass 0 for an
+ * empty vector; a null environment inherits the caller's environment. */
+int zx_spawn_args(const char *path, const char *arguments,
+                  const char *environment);
+/* Wait for a child (pid 0 means any child). Returns the child PID and fills
+ * the status structure; blocks by polling until the child exits. */
+int zx_wait(int pid, zx_process_status *status);
+/* Terminate a direct child process. Returns 0 on success. */
+int zx_kill(int pid);
+/* Set or query a process priority (0..ZX_PRIORITY_MAX; higher runs first).
+ * pid 0 selects the caller; a positive pid may name the caller or a direct
+ * child. */
+int zx_set_priority(int pid, int priority);
+int zx_get_priority(int pid);
 /* SSHD-managed text terminal: attach a child process and exchange bytes. */
 int zx_pty_create(void);
 int zx_spawn_pty(const char *path, unsigned int terminal);
+int zx_spawn_pty_args(const char *path, unsigned int terminal,
+                      const char *arguments, const char *environment);
 int zx_pty_write(unsigned int terminal, const unsigned char *data,
                  unsigned int length);
 int zx_pty_read(unsigned int terminal, unsigned char *data,
@@ -41,6 +58,10 @@ int zx_pty_read(unsigned int terminal, unsigned char *data,
 int zx_pty_close(unsigned int terminal);
 int zx_pty_key(unsigned int terminal, int key);
 int zx_get_pid(void);
+/* Return the double-NUL-terminated argv (including argv[0]) or environment
+ * vector for this process. Returns the byte count, or -1 on a short buffer. */
+int zx_get_argv(char *buffer, zx_size_t capacity);
+int zx_get_env(char *buffer, zx_size_t capacity);
 
 /* Process up to four queued network frames; call from cooperative app loops. */
 int zx_net_poll(void);
@@ -57,6 +78,8 @@ int zx_dns_resolve(const unsigned char *hostname, unsigned int hostname_length,
                    unsigned char address[4]);
 /* Send an ICMP echo request; return round-trip time in PIT ticks, or -1. */
 int zx_ping(const unsigned char address[4]);
+/* Read the active IPv4/mask/gateway/DNS configuration and DHCP source. */
+int zx_net_get_config(zx_net_config *config);
 int zx_tcp_accept(void); /* 1 when accepted, 0 while pending, -1 on error */
 /* Returns 0 when empty, -2 at peer EOF, or a positive byte count. */
 int zx_tcp_receive(unsigned char *buffer, unsigned int capacity);
@@ -97,7 +120,7 @@ int zx_put_char(int character);
 /* Read a whole VFS file; the legacy write below replaces an equal-sized file. */
 int zx_read_file(const char *path, char *buffer, zx_size_t capacity);
 int zx_write_file(const char *path, const char *buffer, zx_size_t length);
-/* Atomically create or replace up to ZX_SYS_READ_MAX bytes in /HOME.
+/* Atomically create or replace up to ZX_SYS_READ_LARGE_MAX bytes in /HOME.
  * System applications have narrowly scoped additional paths (ZX48.LOG). */
 int zx_replace_file(const char *path, const char *buffer, zx_size_t length);
 int zx_set_file_metadata(const char *path, unsigned int flags,
@@ -122,6 +145,8 @@ int zx_file_manager_save(const void *state, zx_size_t length);
 int zx_file_manager_restore(void *state, zx_size_t capacity);
 int zx_copy_file(const char *source, const char *destination);
 int zx_move_file(const char *source, const char *destination);
+int zx_copy_file_overwrite(const char *source, const char *destination);
+int zx_move_file_overwrite(const char *source, const char *destination);
 int zx_rename_path(const char *source, const char *destination);
 int zx_make_directory(const char *path);
 int zx_delete_path(const char *path);
@@ -175,11 +200,12 @@ int zx_keyboard_state(unsigned char state[ZX_KEYBOARD_STATE_BYTES]);
  * Returns 1 and consumes pending Ctrl+C, 0 otherwise, or -1 on failure. */
 int zx_keyboard_poll(unsigned char state[ZX_KEYBOARD_STATE_BYTES]);
 /* Process-owned file descriptors. Transfers are bounded by ZX_FILE_IO_MAX;
- * seek is restricted to [0, file size], writes can extend at EOF. */
+ * seek is restricted to [0, file size], writes and resize can extend at EOF. */
 int zx_file_open(const char *path, unsigned int flags);
 int zx_file_read(int fd, void *buffer, unsigned int length);
 int zx_file_write(int fd, const void *buffer, unsigned int length);
 long long zx_file_seek(int fd, long long offset, unsigned int whence);
+int zx_file_resize(int fd, zx_size_t size);
 int zx_file_close(int fd);
 /* Current local game controls: ZX_GAME_RIGHT/LEFT/DOWN/UP/FIRE. */
 int zx_game_controls(void);

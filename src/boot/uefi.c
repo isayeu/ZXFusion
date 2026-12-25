@@ -18,6 +18,7 @@ typedef void *EFI_HANDLE;
 
 typedef struct { UINT64 signature; UINT32 revision, header_size, crc32, reserved; } EFI_TABLE_HEADER;
 typedef struct { UINT32 data1; UINT16 data2, data3; UINT8 data4[8]; } EFI_GUID;
+typedef struct { EFI_GUID vendor_guid; void *vendor_table; } EFI_CONFIGURATION_TABLE;
 
 typedef struct {
     UINT32 version, horizontal_resolution, vertical_resolution, pixel_format;
@@ -40,6 +41,8 @@ typedef struct {
     EFI_HANDLE standard_error_handle; void *std_err;
     void *runtime_services;
     void *boot_services;
+    UINTN number_of_table_entries;
+    EFI_CONFIGURATION_TABLE *configuration_table;
 } EFI_SYSTEM_TABLE_PREFIX;
 
 typedef EFI_STATUS(EFIAPI *TEXT_OUT)(void *, const CHAR16 *);
@@ -53,11 +56,30 @@ typedef EFI_STATUS(EFIAPI *LOCATE_PROTOCOL)(EFI_GUID *, void *, void **);
 static EFI_GUID loaded_image_guid = {0x5b1b31a1,0x9562,0x11d2,{0x8e,0x3f,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
 static EFI_GUID filesystem_guid = {0x964e5b22,0x6459,0x11d2,{0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
 static EFI_GUID gop_guid = {0x9042a9de,0x23dc,0x4a38,{0x96,0xfb,0x7a,0xde,0xd0,0x80,0x51,0x6a}};
+static EFI_GUID acpi20_guid = {0x8868e871,0xe4f1,0x11d3,{0xbc,0x22,0x00,0x80,0xc7,0x3c,0x88,0x81}};
+static EFI_GUID acpi10_guid = {0xeb9d2d30,0x2d88,0x11d3,{0x9a,0x16,0x00,0x90,0x27,0x3f,0xc1,0x4d}};
 
 static void debug_write(const char *s) {
     while (*s) { UINT8 c = (UINT8)*s++; __asm__ __volatile__("outb %0, $0xe9" : : "a"(c)); }
 }
 static void *bs_fn(void *bs, UINTN index) { return ((void **)((UINT8 *)bs + sizeof(EFI_TABLE_HEADER)))[index]; }
+static int guid_equal(const EFI_GUID *left, const EFI_GUID *right) {
+    const UINT8 *a = (const UINT8 *)left;
+    const UINT8 *b = (const UINT8 *)right;
+    for (UINTN i = 0; i < sizeof(EFI_GUID); ++i)
+        if (a[i] != b[i]) return 0;
+    return 1;
+}
+static void *find_acpi_rsdp(EFI_SYSTEM_TABLE_PREFIX *st) {
+    if (!st || !st->configuration_table) return 0;
+    for (UINTN pass = 0; pass < 2; ++pass) {
+        EFI_GUID *wanted = pass == 0 ? &acpi20_guid : &acpi10_guid;
+        for (UINTN i = 0; i < st->number_of_table_entries; ++i)
+            if (guid_equal(&st->configuration_table[i].vendor_guid, wanted))
+                return st->configuration_table[i].vendor_table;
+    }
+    return 0;
+}
 static EFI_STATUS allocate_pages(void *bs, UINT64 address, UINTN pages) {
     return ((ALLOCATE_PAGES)bs_fn(bs, 2))(ALLOCATE_ADDRESS, LOADER_DATA, pages, &address);
 }
@@ -104,6 +126,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE_PREFIX *st) {
     for (UINTN i = 0; i < kernel_size; ++i) kernel_dst[i] = kernel_src[i];
 
     zx_boot_info info = {0};
+    info.acpi_rsdp = (UINT64)find_acpi_rsdp(st);
     GOP *gop = 0;
     LOCATE_PROTOCOL locate = (LOCATE_PROTOCOL)bs_fn(bs, 37);
     if (locate && !EFI_ERROR(locate(&gop_guid, 0, (void **)&gop)) && gop && gop->mode && gop->mode->info) {

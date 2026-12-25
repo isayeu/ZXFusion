@@ -2,8 +2,22 @@
 #define ZX_FUSION_NET_H
 
 int net_init(void);
+void net_configure_dhcp(void);
 int net_is_ready(void);
 void net_get_mac(unsigned char mac[6]);
+void net_get_ip(unsigned char address[4]);
+void net_get_netmask(unsigned char mask[4]);
+void net_get_gateway(unsigned char address[4]);
+void net_get_dns(unsigned char address[4]);
+unsigned int net_get_prefix(void);
+void net_configure_static(const unsigned char address[4],
+                          const unsigned char netmask[4],
+                          const unsigned char gateway[4],
+                          const unsigned char dns[4]);
+void net_override_dns(const unsigned char dns[4]);
+void net_set_renew_override(unsigned int seconds);
+void net_set_lease_override(unsigned int seconds);
+int net_dhcp_acquired(void);
 int net_ping(const unsigned char address[4], unsigned long long *elapsed_ticks);
 int net_dns_resolve(const unsigned char *hostname, unsigned int hostname_length,
                     unsigned char address[4]);

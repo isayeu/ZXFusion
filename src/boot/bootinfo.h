@@ -15,6 +15,7 @@ typedef struct {
     zx_u64 memory_map_size;
     zx_u64 descriptor_size;
     zx_u32 descriptor_version;
+    zx_u64 acpi_rsdp;
 } zx_boot_info;
 
 #endif

@@ -5,6 +5,13 @@
 .section .text
 .global _start
 _start:
+    pushq %rbx
+    movl $1, %eax
+    xorl %ecx, %ecx
+    cpuid
+    testl $0x08000000, %ecx
+    popq %rbx
+    jnz failure
     movdqa pattern(%rip), %xmm0
     movdqa pattern(%rip), %xmm15
     ldmxcsr rounding(%rip)
@@ -63,7 +70,7 @@ report:
 .balign 16
 pattern: .quad 0x0123456789abcdef, 0xfedcba9876543210
 rounding: .long 0x3f80
-success: .ascii "FPU CONTEXT PASS: LAZY FAULT, IRQ, SYSCALL, SLEEP"
+success: .ascii "FPU CONTEXT PASS: LAZY FAULT, IRQ, SYSCALL, SLEEP, AVX OFF"
 success_end:
 failed: .ascii "FPU CONTEXT FAIL"
 failed_end:
