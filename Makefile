@@ -28,6 +28,10 @@ APP_PROCESS_DEMO := $(BUILD_DIR)/PROCS.ELF
 APP_SSHD := $(BUILD_DIR)/SSHD.ELF
 APP_ZX48 := $(BUILD_DIR)/ZX48.ELF
 APP_PLAYWAV := $(BUILD_DIR)/PLAYWAV.ELF
+APP_ARGS := $(BUILD_DIR)/ARGS.ELF
+APP_SLOTS := $(BUILD_DIR)/SLOTS.ELF
+APP_WAITTEST := $(BUILD_DIR)/WAITTEST.ELF
+APP_PRIOTEST := $(BUILD_DIR)/PRIOTEST.ELF
 OGG_TREMOR_SRCS := block.c codebook.c floor0.c floor1.c info.c mapping0.c \
 	mdct.c registry.c res012.c sharedbook.c synthesis.c window.c vorbisfile.c
 OGG_LIBOGG_SRCS := bitwise.c framing.c
@@ -56,7 +60,7 @@ USER_CHACHAPOLY_OBJ := $(BUILD_DIR)/ssh-chachapoly-user.o
 
 all: image
 
-image: crypto $(EFI_APP) $(KERNEL_BIN) $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_SSHD) $(APP_ZX48) $(APP_PLAYWAV)
+image: crypto $(EFI_APP) $(KERNEL_BIN) $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_SSHD) $(APP_ZX48) $(APP_PLAYWAV) $(APP_ARGS) $(APP_SLOTS) $(APP_WAITTEST) $(APP_PRIOTEST)
 	python3 scripts/make-z80-demo.py
 	python3 scripts/make-zx48-plus3-demo.py
 	python3 scripts/make-zx48-16k-demo.py
@@ -361,6 +365,30 @@ $(BUILD_DIR)/process-demo-user.o: src/user/process_demo.c src/user/include/zxos.
 		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
+$(BUILD_DIR)/args-user.o: src/user/args.c src/user/include/zxos.h src/abi/syscall.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
+
+$(BUILD_DIR)/slots-user.o: src/user/slots.c src/user/include/zxos.h src/abi/syscall.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
+
+$(BUILD_DIR)/waittest-user.o: src/user/waittest.c src/user/include/zxos.h src/abi/syscall.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
+
+$(BUILD_DIR)/priotest-user.o: src/user/priotest.c src/user/include/zxos.h src/abi/syscall.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
+
 $(USER_RUNTIME_OBJ): src/user/runtime.S
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -c $< -o $@
@@ -497,6 +525,18 @@ $(APP_PROTECT): $(BUILD_DIR)/protect-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_O
 
 $(APP_PROCESS_DEMO): $(BUILD_DIR)/process-demo-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
 	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/process-demo-user.o
+
+$(APP_ARGS): $(BUILD_DIR)/args-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/args-user.o
+
+$(APP_SLOTS): $(BUILD_DIR)/slots-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/slots-user.o
+
+$(APP_WAITTEST): $(BUILD_DIR)/waittest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/waittest-user.o
+
+$(APP_PRIOTEST): $(BUILD_DIR)/priotest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/priotest-user.o
 
 $(BUILD_DIR)/zx48-user.o: src/user/zx48.c src/user/zx48_tap_stream.h src/user/z80/z80.h src/user/zx48_timing.h src/user/zx48_tap.h src/user/zx48_pulse.h src/user/zx48_tzx.h src/user/zx48_z80.h src/user/zx48_log.h src/user/zx48_paging.h src/user/zx48_fdc.h src/user/upd765.h src/user/include/zxos.h src/abi/syscall.h src/user/beeper_mixer.h
 	@mkdir -p $(BUILD_DIR)

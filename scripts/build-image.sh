@@ -16,6 +16,10 @@ APP_PROCESS_DEMO="$BUILD_DIR/PROCS.ELF"
 APP_SSHD="$BUILD_DIR/SSHD.ELF"
 APP_ZX48="$BUILD_DIR/ZX48.ELF"
 APP_PLAYWAV="$BUILD_DIR/PLAYWAV.ELF"
+APP_ARGS="$BUILD_DIR/ARGS.ELF"
+APP_SLOTS="$BUILD_DIR/SLOTS.ELF"
+APP_WAITTEST="$BUILD_DIR/WAITTEST.ELF"
+APP_PRIOTEST="$BUILD_DIR/PRIOTEST.ELF"
 HISTORY_FILE="$BUILD_DIR/SHELL.HST"
 SSHD_LOG_FILE="$BUILD_DIR/SSHD.LOG"
 ZX48_LOG_FILE="$BUILD_DIR/ZX48.LOG"
@@ -33,7 +37,7 @@ for tool in sfdisk mkfs.fat mmd mcopy flock; do
   fi
 done
 
-if [[ ! -f "$EFI_APP" || ! -f "$KERNEL_BIN" || ! -f "$APP_HELLO" || ! -f "$APP_BASIC" || ! -f "$APP_DRAW" || ! -f "$APP_ZXFM" || ! -f "$APP_PROTECT" || ! -f "$APP_PROCESS_DEMO" || ! -f "$APP_SSHD" || ! -f "$APP_ZX48" || ! -f "$APP_PLAYWAV" ]]; then
+if [[ ! -f "$EFI_APP" || ! -f "$KERNEL_BIN" || ! -f "$APP_HELLO" || ! -f "$APP_BASIC" || ! -f "$APP_DRAW" || ! -f "$APP_ZXFM" || ! -f "$APP_PROTECT" || ! -f "$APP_PROCESS_DEMO" || ! -f "$APP_SSHD" || ! -f "$APP_ZX48" || ! -f "$APP_PLAYWAV" || ! -f "$APP_ARGS" || ! -f "$APP_SLOTS" || ! -f "$APP_WAITTEST" || ! -f "$APP_PRIOTEST" || ! -f "$NETWORK_CONFIG_FILE" ]]; then
   echo "UEFI loader, kernel or native app images not found; run 'make image' first." >&2
   exit 1
 fi
@@ -235,6 +239,10 @@ mcopy -o -i "$IMAGE_PARTITION" "$APP_PROCESS_DEMO" ::/USR/BIN/PROCS.ELF
 mcopy -o -i "$IMAGE_PARTITION" "$APP_SSHD" ::/USR/BIN/SSHD.ELF
 mcopy -o -i "$IMAGE_PARTITION" "$APP_ZX48" ::/USR/BIN/ZX48.ELF
 mcopy -o -i "$IMAGE_PARTITION" "$APP_PLAYWAV" ::/USR/BIN/PLAYWAV.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_ARGS" ::/USR/BIN/ARGS.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_SLOTS" ::/USR/BIN/SLOTS.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_WAITTEST" ::/USR/BIN/WAITTEST.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_PRIOTEST" ::/USR/BIN/PRIOTEST.ELF
 if [[ -f "$SSHD_LOG_FILE" ]]; then
   mcopy -o -i "$IMAGE_PARTITION" "$SSHD_LOG_FILE" ::/VAR/LOG/SSHD.LOG
 fi
