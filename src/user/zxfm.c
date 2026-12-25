@@ -12,8 +12,12 @@
 #define MC_YELLOW 14
 #define MC_WHITE 15
 #define MC_BRIGHT_BLUE 9
+#define MC_GREEN 4
 #define MC_ATTR(foreground, background) ((foreground) | ((background) << 4))
 #define MC_STATE_MAGIC 0x5a58464du
+#define MC_DISK_STATE_PATH "/HOME/ZXFM.STA"
+#define MC_DISK_STATE_MAGIC 0x5a584644u
+#define MC_DISK_STATE_VERSION 1u
 
 typedef struct {
     char path[64];
@@ -31,11 +35,22 @@ typedef struct {
     char paths[2][64];
 } mc_session_state;
 
+typedef struct {
+    unsigned int magic;
+    unsigned int version;
+    int active_panel;
+    char paths[2][64];
+    char selected_names[2][16];
+    unsigned int marked_count[2];
+    char marked_names[2][MC_MAX_ENTRIES][16];
+} mc_disk_state;
+
 static mc_panel panels[2];
 static unsigned char marked[2][MC_MAX_ENTRIES];
+static mc_disk_state disk_state;
 static int active_panel;
 static char status_line[64] = "ARROWS MOVE  TAB SWITCH  ENTER OPEN  F3 VIEW";
-static char file_buffer[ZX_SYS_READ_MAX];
+static char file_buffer[ZX_SYS_READ_LARGE_MAX];
 static unsigned int draw_row;
 
 static int is_basic_file(const zx_dir_entry *entry);
@@ -51,6 +66,9 @@ static int is_ogg_file(const zx_dir_entry *entry);
 static int is_key(int key, char upper, char lower);
 static void copy_text(char *target, const char *source, unsigned int capacity);
 static int make_child_path(char result[64], const char *parent, const char *name);
+static int panel_is_vdisk(const mc_panel *panel);
+static int save_disk_state(void);
+static int load_disk_state(void);
 
 static int save_session_state(void) {
     mc_session_state state;
@@ -62,7 +80,9 @@ static int save_session_state(void) {
             state.marked[panel][i] = marked[panel][i];
         copy_text(state.paths[panel], panels[panel].path, sizeof(state.paths[panel]));
     }
-    return zx_file_manager_save(&state, sizeof(state));
+    int saved = zx_file_manager_save(&state, sizeof(state));
+    (void)save_disk_state();
+    return saved;
 }
 
 static unsigned int text_length(const char *text) {
@@ -78,6 +98,22 @@ static void copy_text(char *target, const char *source, unsigned int capacity) {
         ++i;
     }
     target[i] = '\0';
+}
+
+static int text_equal_ci(const char *left, const char *right) {
+    unsigned int i = 0;
+    while (left[i] && right[i]) {
+        char a = left[i], b = right[i];
+        if (a >= 'a' && a <= 'z') a = (char)(a - ('a' - 'A'));
+        if (b >= 'a' && b <= 'z') b = (char)(b - ('a' - 'A'));
+        if (a != b) return 0;
+        ++i;
+    }
+    return left[i] == right[i];
+}
+
+static int path_is_home(const char *path) {
+    return text_equal_ci(path, "/HOME");
 }
 
 static void set_status(const char *text) {
@@ -113,6 +149,16 @@ static int reload_panel(mc_panel *panel) {
         set_status("DIRECTORY READ FAILED");
         return 0;
     }
+    if (path_is_home(panel->path)) {
+        int out = 0;
+        for (int i = 0; i < panel->count; ++i) {
+            if (!panel->entries[i].is_directory &&
+                text_equal_ci(panel->entries[i].name, "ZXFM.STA")) continue;
+            if (out != i) panel->entries[out] = panel->entries[i];
+            ++out;
+        }
+        panel->count = out;
+    }
     if (panel->selected >= panel->count)
         panel->selected = panel->count == 0 ? 0 : panel->count - 1;
     panel->first_visible = panel->selected >= MC_SCREEN_ROWS
@@ -123,6 +169,125 @@ static int reload_panel(mc_panel *panel) {
 static void clear_marks(mc_panel *panel) {
     unsigned int panel_index = panel == &panels[1] ? 1u : 0u;
     for (unsigned int i = 0; i < MC_MAX_ENTRIES; ++i) marked[panel_index][i] = 0;
+}
+
+static int disk_text_valid(const char *text, unsigned int capacity) {
+    for (unsigned int i = 0; i < capacity; ++i)
+        if (!text[i]) return 1;
+    return 0;
+}
+
+static int disk_name_equals(const char *left, const char *right) {
+    unsigned int i = 0;
+    while (left[i] && right[i]) {
+        if (left[i] != right[i]) return 0;
+        ++i;
+    }
+    return left[i] == right[i];
+}
+
+static int save_disk_state(void) {
+    for (unsigned int i = 0; i < sizeof(disk_state); ++i)
+        ((unsigned char *)&disk_state)[i] = 0;
+    disk_state.magic = MC_DISK_STATE_MAGIC;
+    disk_state.version = MC_DISK_STATE_VERSION;
+    disk_state.active_panel = active_panel;
+    for (unsigned int panel = 0; panel < 2; ++panel) {
+        copy_text(disk_state.paths[panel], panels[panel].path,
+                  sizeof(disk_state.paths[panel]));
+        if (panels[panel].selected >= 0 &&
+            panels[panel].selected < panels[panel].count) {
+            copy_text(disk_state.selected_names[panel],
+                      panels[panel].entries[panels[panel].selected].name,
+                      sizeof(disk_state.selected_names[panel]));
+        }
+        unsigned int count = 0;
+        for (int index = 0; index < panels[panel].count &&
+                            count < MC_MAX_ENTRIES; ++index) {
+            if (!marked[panel][index] ||
+                panels[panel].entries[index].is_directory) continue;
+            copy_text(disk_state.marked_names[panel][count],
+                      panels[panel].entries[index].name,
+                      sizeof(disk_state.marked_names[panel][count]));
+            ++count;
+        }
+        disk_state.marked_count[panel] = count;
+    }
+    int fd = zx_file_open(MC_DISK_STATE_PATH,
+        ZX_O_WRITE | ZX_O_CREATE | ZX_O_TRUNC);
+    if (fd < 0) return 0;
+    int written = zx_file_write(fd, &disk_state,
+                                (unsigned int)sizeof(disk_state));
+    (void)zx_file_close(fd);
+    return written == (int)sizeof(disk_state);
+}
+
+static int load_disk_state(void) {
+    int fd = zx_file_open(MC_DISK_STATE_PATH, ZX_O_READ);
+    if (fd < 0) return 0;
+    int amount = zx_file_read(fd, &disk_state,
+                              (unsigned int)sizeof(disk_state));
+    (void)zx_file_close(fd);
+    if (amount != (int)sizeof(disk_state)) return 0;
+    if (disk_state.magic != MC_DISK_STATE_MAGIC ||
+        disk_state.version != MC_DISK_STATE_VERSION ||
+        (disk_state.active_panel != 0 && disk_state.active_panel != 1))
+        return 0;
+    zx_dir_entry probe[1];
+    for (unsigned int panel = 0; panel < 2; ++panel) {
+        if (!disk_text_valid(disk_state.paths[panel],
+                             sizeof(disk_state.paths[panel])) ||
+            disk_state.paths[panel][0] != '/' ||
+            zx_list_directory(disk_state.paths[panel], probe, 1) < 0)
+            return 0;
+        if (!disk_text_valid(disk_state.selected_names[panel],
+                             sizeof(disk_state.selected_names[panel])))
+            return 0;
+        if (disk_state.marked_count[panel] > MC_MAX_ENTRIES) return 0;
+        for (unsigned int mark = 0;
+             mark < disk_state.marked_count[panel]; ++mark) {
+            if (!disk_text_valid(disk_state.marked_names[panel][mark],
+                                 sizeof(disk_state.marked_names[panel][mark])) ||
+                !disk_state.marked_names[panel][mark][0])
+                return 0;
+        }
+    }
+    active_panel = disk_state.active_panel;
+    for (unsigned int panel = 0; panel < 2; ++panel) {
+        copy_text(panels[panel].path, disk_state.paths[panel],
+                  sizeof(panels[panel].path));
+        panels[panel].selected = 0;
+        panels[panel].first_visible = 0;
+        clear_marks(&panels[panel]);
+    }
+    if (!reload_panel(&panels[0]) || !reload_panel(&panels[1])) return 0;
+    for (unsigned int panel = 0; panel < 2; ++panel) {
+        unsigned int selected = 0;
+        if (disk_state.selected_names[panel][0]) {
+            for (int index = 0; index < panels[panel].count; ++index) {
+                if (disk_name_equals(panels[panel].entries[index].name,
+                                     disk_state.selected_names[panel])) {
+                    selected = (unsigned int)index;
+                    break;
+                }
+            }
+        }
+        panels[panel].selected = (int)selected;
+        panels[panel].first_visible = selected >= MC_SCREEN_ROWS ?
+            (int)(selected - MC_SCREEN_ROWS + 1) : 0;
+        for (int index = 0; index < panels[panel].count; ++index) {
+            if (panels[panel].entries[index].is_directory) continue;
+            for (unsigned int mark = 0;
+                 mark < disk_state.marked_count[panel]; ++mark) {
+                if (disk_name_equals(panels[panel].entries[index].name,
+                                     disk_state.marked_names[panel][mark])) {
+                    marked[panel][index] = 1;
+                    break;
+                }
+            }
+        }
+    }
+    return 1;
 }
 
 static unsigned int marked_count(unsigned int panel_index) {
@@ -295,7 +460,7 @@ static void draw_screen(void) {
     set_line_text(line, 0, "ARROWS MOVE  TAB PANEL  ENTER OPEN  BACKSPACE PARENT  R REFRESH", MC_LINE_WIDTH);
     emit_line(line, MC_LINE_WIDTH, MC_WHITE, MC_BLUE);
     blank_line(line);
-    set_line_text(line, 0, "F2 REN  F3 VIEW  F4 EDIT  F5 COPY  F6 MOVE  F7 NEW  F8 DEL  F9 INFO  SPACE MARK  ESC QUIT", MC_LINE_WIDTH);
+    set_line_text(line, 0, "F2 REN F3 VIEW F4 EDIT F5 COPY F6 MOVE F7 NEW F8 DEL F9 INFO F10 MENU SPACE MARK ESC QUIT", MC_LINE_WIDTH);
     emit_line(line, MC_LINE_WIDTH, MC_BLACK, MC_CYAN);
 }
 
@@ -395,6 +560,24 @@ static int confirm_delete(const char *name, int directory) {
     }
 }
 
+static int confirm_overwrite(const char *name) {
+    draw_modal_border(8, 1);
+    draw_modal_row(9, "OVERWRITE EXISTING FILE?", MC_WHITE, MC_BLUE);
+    draw_modal_row(10, name, MC_YELLOW, MC_BLUE);
+    draw_modal_row(11, "Y: OVERWRITE", MC_WHITE, MC_BLUE);
+    draw_modal_row(12, "N / ESC: SKIP", MC_WHITE, MC_BLUE);
+    draw_modal_border(13, 1);
+    for (;;) {
+        int key = zx_get_key();
+        if (key == 0) {
+            __asm__ __volatile__("pause");
+            continue;
+        }
+        if (key == ZX_KEY_ESCAPE || is_key(key, 'N', 'n')) return 0;
+        if (is_key(key, 'Y', 'y')) return 1;
+    }
+}
+
 #define MC_TREE_DEPTH 16
 static zx_dir_entry directory_entries[MC_MAX_ENTRIES];
 
@@ -404,6 +587,51 @@ static int same_text(const char *left, const char *right) {
         ++right;
     }
     return *left == *right;
+}
+
+static int same_path(const char *left, const char *right) {
+    while (*left && *right) {
+        char a = *left++, b = *right++;
+        if (a >= 'a' && a <= 'z') a = (char)(a - 'a' + 'A');
+        if (b >= 'a' && b <= 'z') b = (char)(b - 'a' + 'A');
+        if (a != b) return 0;
+    }
+    return *left == *right;
+}
+
+static int panel_entry_index(const mc_panel *panel, const char *name) {
+    for (int i = 0; i < panel->count; ++i)
+        if (same_text(panel->entries[i].name, name)) return i;
+    return -1;
+}
+
+static void transfer_one(int move, const char *source, const char *destination,
+                         const char *name, const mc_panel *target_panel,
+                         unsigned int *completed, unsigned int *failed,
+                         unsigned int *skipped) {
+    if (same_path(source, destination)) {
+        ++*failed;
+        return;
+    }
+    int destination_index = panel_entry_index(target_panel, name);
+    if (destination_index >= 0) {
+        if (target_panel->entries[destination_index].is_directory) {
+            ++*failed;
+            return;
+        }
+        if (!confirm_overwrite(name)) {
+            ++*skipped;
+            return;
+        }
+        if (zx_delete_path(destination) < 0) {
+            ++*failed;
+            return;
+        }
+    }
+    int result = move ? zx_move_file(source, destination)
+                      : zx_copy_file(source, destination);
+    if (result < 0) ++*failed;
+    else ++*completed;
 }
 
 static int delete_directory_tree(const char *path, unsigned int depth) {
@@ -548,6 +776,30 @@ static void parent_directory(mc_panel *panel) {
     (void)reload_panel(panel);
 }
 
+typedef struct {
+    int fd;
+    unsigned char buffer[512];
+    unsigned int offset;
+    unsigned int length;
+    int eof;
+} mc_view_reader;
+
+static int view_read(mc_view_reader *reader, unsigned char *ch) {
+    if (reader->offset >= reader->length) {
+        if (reader->eof) return 0;
+        int count = zx_file_read(reader->fd, reader->buffer,
+                                 (unsigned int)sizeof(reader->buffer));
+        if (count <= 0) {
+            reader->eof = 1;
+            return 0;
+        }
+        reader->offset = 0;
+        reader->length = (unsigned int)count;
+    }
+    *ch = reader->buffer[reader->offset++];
+    return 1;
+}
+
 static void show_file(const mc_panel *panel) {
     if (panel->count <= 0 || panel->selected >= panel->count) return;
     const zx_dir_entry *entry = &panel->entries[panel->selected];
@@ -597,8 +849,8 @@ static void show_file(const mc_panel *panel) {
         while (zx_get_key() == 0) __asm__ __volatile__("pause");
         return;
     }
-    int size = zx_read_file(path, file_buffer, sizeof(file_buffer));
-    if (size < 0) {
+    int fd = zx_file_open(path, ZX_O_READ);
+    if (fd < 0) {
         set_status("FILE READ FAILED");
         return;
     }
@@ -614,19 +866,26 @@ static void show_file(const mc_panel *panel) {
     set_line_text(line, 0, prompt, MC_LINE_WIDTH);
     emit_line(line, MC_LINE_WIDTH, MC_WHITE, MC_BRIGHT_BLUE);
 
-    unsigned int offset = 0;
-    for (unsigned int rows = 0; rows < 19 && offset < (unsigned int)size; ++rows) {
+    mc_view_reader reader;
+    reader.fd = fd;
+    reader.offset = 0;
+    reader.length = 0;
+    reader.eof = 0;
+    unsigned char current = 0;
+    int have = view_read(&reader, &current);
+    for (unsigned int rows = 0; rows < 19 && have; ++rows) {
         blank_line(line);
         unsigned int length = 0;
-        while (offset < (unsigned int)size && file_buffer[offset] != '\n' &&
-               length < MC_LINE_WIDTH - 1) {
-            char ch = file_buffer[offset++];
-            if (ch == '\r') continue;
-            line[length++] = ch >= 32 && ch <= 126 ? ch : '.';
+        while (have && current != '\n' && length < MC_LINE_WIDTH - 1) {
+            if (current != '\r')
+                line[length++] = current >= 32 && current <= 126 ?
+                                 (char)current : '.';
+            have = view_read(&reader, &current);
         }
-        if (offset < (unsigned int)size && file_buffer[offset] == '\n') ++offset;
         emit_line(line, MC_LINE_WIDTH, MC_WHITE, MC_BLUE);
+        if (have && current == '\n') have = view_read(&reader, &current);
     }
+    (void)zx_file_close(fd);
     while (zx_get_key() == 0) __asm__ __volatile__("pause");
 }
 
@@ -669,7 +928,8 @@ static unsigned int append_number(char *buffer, unsigned int offset, unsigned in
     return offset;
 }
 
-static void set_transfer_status(int move, unsigned int completed, unsigned int failed) {
+static void set_transfer_status(int move, unsigned int completed,
+                                 unsigned int failed, unsigned int skipped) {
     char text[64];
     unsigned int offset = 0;
     const char *prefix = move ? "MOVE " : "COPY ";
@@ -680,6 +940,13 @@ static void set_transfer_status(int move, unsigned int completed, unsigned int f
     offset = append_number(text, offset, failed);
     const char *suffix = " FAILED";
     while (*suffix) text[offset++] = *suffix++;
+    if (skipped != 0) {
+        const char *skip_prefix = ", ";
+        while (*skip_prefix) text[offset++] = *skip_prefix++;
+        offset = append_number(text, offset, skipped);
+        const char *skip_suffix = " SKIPPED";
+        while (*skip_suffix) text[offset++] = *skip_suffix++;
+    }
     text[offset] = '\0';
     set_status(text);
 }
@@ -848,7 +1115,11 @@ static void copy_or_move(int move) {
     mc_panel *source_panel = &panels[active_panel];
     mc_panel *target_panel = &panels[active_panel ^ 1];
     unsigned int marked_total = marked_count((unsigned int)active_panel);
-    unsigned int completed = 0, failed = 0;
+    unsigned int completed = 0, failed = 0, skipped = 0;
+    if (panel_is_vdisk(target_panel)) {
+        set_status("VDISK IS READ ONLY");
+        return;
+    }
     if (marked_total != 0) {
         for (int i = 0; i < source_panel->count; ++i) {
             if (!marked[active_panel][i]) continue;
@@ -859,10 +1130,8 @@ static void copy_or_move(int move) {
                 ++failed;
                 continue;
             }
-            int result = move ? zx_move_file(source, destination)
-                             : zx_copy_file(source, destination);
-            if (result < 0) ++failed;
-            else ++completed;
+            transfer_one(move, source, destination, source_panel->entries[i].name,
+                         target_panel, &completed, &failed, &skipped);
         }
     } else {
         char source[64], destination[64];
@@ -872,20 +1141,20 @@ static void copy_or_move(int move) {
             set_status("SELECT A FILE AND DESTINATION PANEL");
             return;
         }
-        int result = move ? zx_move_file(source, destination)
-                          : zx_copy_file(source, destination);
-        if (result < 0) failed = 1;
-        else completed = 1;
+        transfer_one(move, source, destination,
+                     source_panel->entries[source_panel->selected].name,
+                     target_panel, &completed, &failed, &skipped);
     }
     if (completed == 0 && failed == 0) {
-        set_status("NO FILES TO TRANSFER");
+        if (skipped != 0) set_status("TRANSFER CANCELLED");
+        else set_status("NO FILES TO TRANSFER");
         return;
     }
     (void)reload_panel(target_panel);
     clear_marks(source_panel);
     clear_marks(target_panel);
     if (move && completed != 0) (void)reload_panel(source_panel);
-    set_transfer_status(move, completed, failed);
+    set_transfer_status(move, completed, failed, skipped);
 }
 
 static int panel_is_vdisk(const mc_panel *panel) {
@@ -1018,17 +1287,35 @@ typedef struct {
     unsigned int view_col;
     unsigned int goal_col;
     unsigned int cursor_col;
+    unsigned int selection_anchor;
+    int selection_active;
     int modified;
     int insert_mode;
     int crlf;
+    int syntax_basic;
     int have_search;
     int read_only;
     int ever_saved;
 } zxfm_editor;
 
+enum { EDIT_HISTORY_INSERT, EDIT_HISTORY_DELETE, EDIT_HISTORY_REPLACE };
+typedef struct {
+    unsigned int position;
+    unsigned char old_char;
+    unsigned char new_char;
+    unsigned char kind;
+} edit_history_entry;
+#define EDIT_HISTORY_MAX 256
+static edit_history_entry edit_history[EDIT_HISTORY_MAX];
+static unsigned int edit_history_count;
+static unsigned int edit_history_index;
+#define EDIT_CLIPBOARD_MAX 65536
+static char edit_clipboard[EDIT_CLIPBOARD_MAX];
+static unsigned int edit_clipboard_length;
+
 static zxfm_editor editor;
 static const char editor_help[] =
-    "F2 SAVE  F3 FIND  F5 GOTO  F6 INS/OVR  F7 NEXT  F9 HELP  ESC EXIT";
+    "F2 SAVE F3 FIND F5 GOTO F6 INS/OVR F7 NEXT F8 SAVEAS F9 HELP ^Z UNDO ^Y REDO ESC EXIT";
 
 static int edit_path_is_home(const char *path) {
     static const char prefix[] = "/HOME/";
@@ -1038,6 +1325,28 @@ static int edit_path_is_home(const char *path) {
         if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
         if (ch != prefix[i]) return 0;
     }
+    return 1;
+}
+
+static int edit_path_is_basic(const char *path) {
+    unsigned int length = text_length(path);
+    if (length < 4 || path[length - 4] != '.') return 0;
+    unsigned int base = length - 3;
+    for (unsigned int i = 0; i < 3; ++i) {
+        char ch = path[base + i];
+        if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+        if (ch != "BAS"[i]) return 0;
+    }
+    return 1;
+}
+
+static int edit_parent_directory(const char *path, char result[64]) {
+    unsigned int length = text_length(path);
+    while (length > 1 && path[length - 1] != '/') --length;
+    if (length > 1) --length;
+    if (length >= 64) return 0;
+    for (unsigned int i = 0; i < length; ++i) result[i] = path[i];
+    result[length] = '\0';
     return 1;
 }
 
@@ -1119,6 +1428,328 @@ static void edit_locate(unsigned int offset) {
     editor.cursor_line_start = start;
 }
 
+static void edit_history_clear(void) {
+    edit_history_count = 0;
+    edit_history_index = 0;
+}
+
+static void edit_history_record(unsigned char kind, unsigned int position,
+                                unsigned char old_char, unsigned char new_char) {
+    if (edit_history_index < edit_history_count)
+        edit_history_count = edit_history_index;
+    if (edit_history_count == EDIT_HISTORY_MAX) {
+        for (unsigned int i = 1; i < EDIT_HISTORY_MAX; ++i)
+            edit_history[i - 1] = edit_history[i];
+        --edit_history_count;
+        if (edit_history_index > 0) --edit_history_index;
+    }
+    edit_history_entry *entry = &edit_history[edit_history_count++];
+    entry->position = position;
+    entry->old_char = old_char;
+    entry->new_char = new_char;
+    entry->kind = kind;
+    edit_history_index = edit_history_count;
+}
+
+static void edit_buffer_insert(unsigned int position, unsigned char ch) {
+    for (unsigned int i = editor.length; i > position; --i)
+        file_buffer[i] = file_buffer[i - 1u];
+    file_buffer[position] = (char)ch;
+    ++editor.length;
+}
+
+static unsigned char edit_buffer_delete(unsigned int position) {
+    unsigned char removed = (unsigned char)file_buffer[position];
+    for (unsigned int i = position; i + 1u < editor.length; ++i)
+        file_buffer[i] = file_buffer[i + 1u];
+    --editor.length;
+    return removed;
+}
+
+static void edit_selection_clear(void);
+
+static void edit_undo(void) {
+    if (edit_history_index == 0) {
+        edit_message("NOTHING TO UNDO");
+        return;
+    }
+    edit_selection_clear();
+    edit_history_entry *entry = &edit_history[--edit_history_index];
+    unsigned int cursor;
+    if (entry->kind == EDIT_HISTORY_INSERT) {
+        (void)edit_buffer_delete(entry->position);
+        cursor = entry->position;
+    } else if (entry->kind == EDIT_HISTORY_DELETE) {
+        edit_buffer_insert(entry->position, entry->old_char);
+        cursor = entry->position;
+    } else {
+        file_buffer[entry->position] = (char)entry->old_char;
+        cursor = entry->position;
+    }
+    editor.cursor = cursor;
+    edit_locate(cursor);
+    editor.goal_col = edit_display_col(editor.cursor_line_start, cursor);
+    editor.modified = 1;
+    edit_message("UNDO");
+}
+
+static void edit_redo(void) {
+    if (edit_history_index >= edit_history_count) {
+        edit_message("NOTHING TO REDO");
+        return;
+    }
+    edit_selection_clear();
+    edit_history_entry *entry = &edit_history[edit_history_index++];
+    unsigned int cursor;
+    if (entry->kind == EDIT_HISTORY_INSERT) {
+        edit_buffer_insert(entry->position, entry->new_char);
+        cursor = entry->position + 1u;
+    } else if (entry->kind == EDIT_HISTORY_DELETE) {
+        (void)edit_buffer_delete(entry->position);
+        cursor = entry->position;
+    } else {
+        file_buffer[entry->position] = (char)entry->new_char;
+        cursor = entry->position + 1u;
+    }
+    editor.cursor = cursor;
+    edit_locate(cursor);
+    editor.goal_col = edit_display_col(editor.cursor_line_start, cursor);
+    editor.modified = 1;
+    edit_message("REDO");
+}
+
+static void edit_selection_range(unsigned int *start, unsigned int *end) {
+    if (editor.cursor < editor.selection_anchor) {
+        *start = editor.cursor;
+        *end = editor.selection_anchor;
+    } else {
+        *start = editor.selection_anchor;
+        *end = editor.cursor;
+    }
+}
+
+static void edit_selection_clear(void) {
+    editor.selection_active = 0;
+}
+
+static void edit_selection_begin(void) {
+    if (!editor.selection_active) {
+        editor.selection_anchor = editor.cursor;
+        editor.selection_active = 1;
+    }
+}
+
+static void edit_selection_finish(void) {
+    if (editor.selection_active && editor.cursor == editor.selection_anchor)
+        editor.selection_active = 0;
+}
+
+static void edit_delete_selection(void) {
+    if (!editor.selection_active) return;
+    unsigned int start, end;
+    edit_selection_range(&start, &end);
+    for (unsigned int pos = end; pos > start; --pos) {
+        unsigned char removed = (unsigned char)file_buffer[pos - 1u];
+        edit_history_record(EDIT_HISTORY_DELETE, pos - 1u, removed, 0);
+        (void)edit_buffer_delete(pos - 1u);
+    }
+    editor.selection_active = 0;
+    editor.cursor = start;
+    edit_locate(start);
+    editor.goal_col = edit_display_col(editor.cursor_line_start, start);
+    editor.modified = 1;
+}
+
+static int edit_selection_copy_data(void) {
+    if (!editor.selection_active) return 0;
+    unsigned int start, end;
+    edit_selection_range(&start, &end);
+    unsigned int length = end - start;
+    if (!length) return 0;
+    if (length > sizeof(edit_clipboard)) return -1;
+    for (unsigned int i = 0; i < length; ++i)
+        edit_clipboard[i] = file_buffer[start + i];
+    edit_clipboard_length = length;
+    return 1;
+}
+
+static void edit_copy_selection(void) {
+    int result = edit_selection_copy_data();
+    if (result > 0) edit_message("COPIED");
+    else if (result < 0) edit_message("SELECTION TOO LARGE");
+    else edit_message("NO SELECTION");
+}
+
+static void edit_cut_selection(void) {
+    int result = edit_selection_copy_data();
+    if (result < 0) {
+        edit_message("SELECTION TOO LARGE");
+        return;
+    }
+    if (result == 0) {
+        edit_message("NO SELECTION");
+        return;
+    }
+    edit_delete_selection();
+    edit_message("CUT");
+}
+
+static void edit_paste_clipboard(void) {
+    if (edit_clipboard_length == 0) {
+        edit_message("CLIPBOARD EMPTY");
+        return;
+    }
+    unsigned int selected = 0;
+    if (editor.selection_active) {
+        unsigned int start, end;
+        edit_selection_range(&start, &end);
+        selected = end - start;
+    }
+    if (editor.length - selected + edit_clipboard_length > ZX_SYS_READ_LARGE_MAX) {
+        edit_message("FILE FULL");
+        return;
+    }
+    if (editor.selection_active) edit_delete_selection();
+    unsigned int position = editor.cursor;
+    for (unsigned int i = 0; i < edit_clipboard_length; ++i) {
+        unsigned char ch = (unsigned char)edit_clipboard[i];
+        edit_history_record(EDIT_HISTORY_INSERT, position, 0, ch);
+        edit_buffer_insert(position, ch);
+        ++position;
+    }
+    editor.cursor = position;
+    edit_locate(position);
+    editor.goal_col = edit_display_col(editor.cursor_line_start, position);
+    editor.modified = 1;
+    edit_message("PASTED");
+}
+
+static const char *const edit_basic_keywords[] = {
+    "ABS", "AND", "AT", "BEEP", "BORDER", "CAT", "CHR$", "CLEAR", "CLOSE",
+    "CLS", "CODE", "CONTINUE", "COPY", "COS", "DATA", "DEF", "DIM", "DRAW",
+    "END", "ERASE", "FN", "FOR", "FORMAT", "GO", "GOSUB", "GOTO", "IF", "IN",
+    "INK", "INKEY$", "INPUT", "INT", "LEN", "LET", "LINE", "LIST", "LLIST",
+    "LOAD", "LPRINT", "MOVE", "NEW", "NEXT", "NOT", "ON", "OPEN", "OR", "OUT",
+    "PAPER", "PAUSE", "PEEK", "PI", "PLOT", "POKE", "PRINT", "RANDOMIZE",
+    "READ", "RESTORE", "RETURN", "RND", "RUN", "SAVE", "SCREEN$", "SGN", "SIN",
+    "SQR", "STEP", "STOP", "STR$", "SUB", "TAB", "TAN", "THEN", "TO", "USR",
+    "VAL", "VERIFY"
+};
+
+static int edit_upper_char(int ch) {
+    return (ch >= 'a' && ch <= 'z') ? ch - 'a' + 'A' : ch;
+}
+
+static int edit_word_start(unsigned char ch) {
+    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+}
+
+static int edit_word_char(unsigned char ch) {
+    return edit_word_start(ch) || (ch >= '0' && ch <= '9') || ch == '$';
+}
+
+static int edit_keyword_equals(const char *text, unsigned int length,
+                               const char *keyword) {
+    if (text_length(keyword) != length) return 0;
+    for (unsigned int i = 0; i < length; ++i) {
+        if (edit_upper_char((unsigned char)text[i]) !=
+            (unsigned char)keyword[i])
+            return 0;
+    }
+    return 1;
+}
+
+static unsigned char edit_basic_keyword_class(const char *text,
+                                               unsigned int length) {
+    if (length > 16) return 0;
+    if (edit_keyword_equals(text, length, "REM")) return 3;
+    for (unsigned int i = 0; i < sizeof(edit_basic_keywords) /
+                                        sizeof(edit_basic_keywords[0]); ++i) {
+        if (edit_keyword_equals(text, length, edit_basic_keywords[i]))
+            return 1;
+    }
+    return 0;
+}
+
+static void edit_render_line(unsigned int start, unsigned int line_end,
+                             char text[EDIT_WIDTH],
+                             unsigned char selection_columns[EDIT_WIDTH],
+                             unsigned char syntax_columns[EDIT_WIDTH]) {
+    for (unsigned int i = 0; i < EDIT_WIDTH; ++i) {
+        text[i] = ' ';
+        selection_columns[i] = 0;
+        syntax_columns[i] = 0;
+    }
+    unsigned int selection_start = 0, selection_end = 0;
+    int selecting = editor.selection_active;
+    if (selecting) edit_selection_range(&selection_start, &selection_end);
+    int syntax = editor.syntax_basic;
+    int in_string = 0;
+    int in_comment = 0;
+    unsigned int word_end = 0;
+    unsigned char word_class = 0;
+    int word_comment = 0;
+    unsigned int column = 0;
+    for (unsigned int i = start; i < line_end; ++i) {
+        unsigned char ch = (unsigned char)file_buffer[i];
+        unsigned char cls = 0;
+        if (syntax) {
+            if (!in_string && !in_comment && i >= word_end) {
+                word_class = 0;
+                word_comment = 0;
+                if (edit_word_start(ch)) {
+                    unsigned int j = i + 1u;
+                    while (j < editor.length &&
+                           edit_word_char((unsigned char)file_buffer[j]))
+                        ++j;
+                    word_end = j;
+                    word_class = edit_basic_keyword_class(file_buffer + i,
+                                                          j - i);
+                    if (word_class == 3) word_comment = 1;
+                } else {
+                    word_end = i + 1u;
+                }
+            }
+            if (in_comment) {
+                cls = 3;
+            } else if (in_string) {
+                cls = 2;
+                if (ch == '"') in_string = 0;
+            } else if (ch == '"') {
+                cls = 2;
+                in_string = 1;
+            } else if (ch == '\'') {
+                cls = 3;
+                in_comment = 1;
+            } else if (i < word_end) {
+                cls = word_class;
+            }
+            if (word_comment && i + 1u == word_end) in_comment = 1;
+        }
+        int selected = selecting && i >= selection_start && i < selection_end;
+        if (ch == '\t') {
+            unsigned int width = EDIT_TAB_WIDTH - column % EDIT_TAB_WIDTH;
+            for (unsigned int c = column; c < column + width; ++c) {
+                if (c < editor.view_col || c >= editor.view_col + EDIT_WIDTH)
+                    continue;
+                unsigned int screen = c - editor.view_col;
+                if (selected) selection_columns[screen] = 1;
+                if (cls) syntax_columns[screen] = cls;
+            }
+            column += width;
+        } else {
+            if (column >= editor.view_col &&
+                column < editor.view_col + EDIT_WIDTH) {
+                unsigned int screen = column - editor.view_col;
+                text[screen] = (char)ch;
+                if (selected) selection_columns[screen] = 1;
+                if (cls) syntax_columns[screen] = cls;
+            }
+            ++column;
+        }
+    }
+}
+
 static unsigned int edit_line_start_at(unsigned int line) {
     unsigned int start = 0;
     for (unsigned int i = 0; i < line; ++i) {
@@ -1159,6 +1790,8 @@ static void edit_build_status(char *line) {
     offset = edit_append_number(line, offset, editor.cursor_col + 1u);
     offset = edit_append_text(line, offset,
                               editor.insert_mode ? "  INS" : "  OVR");
+    if (editor.selection_active)
+        offset = edit_append_text(line, offset, "  SEL");
     offset = edit_append_text(line, offset, editor.crlf ? "  CRLF" : "  LF");
     if (editor.read_only)
         offset = edit_append_text(line, offset, "  READ-ONLY");
@@ -1185,22 +1818,48 @@ static void edit_redraw(void) {
     int has_line = 1;
     for (unsigned int row = 0; row < EDIT_TEXT_ROWS; ++row) {
         char text[EDIT_WIDTH];
-        for (unsigned int i = 0; i < EDIT_WIDTH; ++i) text[i] = ' ';
+        unsigned char selection_columns[EDIT_WIDTH];
+        unsigned char syntax_columns[EDIT_WIDTH];
         if (has_line) {
             unsigned int end = edit_line_end(start);
-            unsigned int column = 0;
-            for (unsigned int i = start; i < end; ++i) {
-                unsigned char ch = (unsigned char)file_buffer[i];
-                if (ch == '\t') {
-                    column += EDIT_TAB_WIDTH - column % EDIT_TAB_WIDTH;
-                } else {
-                    if (column >= editor.view_col &&
-                        column < editor.view_col + EDIT_WIDTH)
-                        text[column - editor.view_col] = (char)ch;
-                    ++column;
-                }
-            }
+            edit_render_line(start, end, text, selection_columns,
+                             syntax_columns);
             edit_draw_row(EDIT_TEXT_TOP + row, text, MC_WHITE, MC_BLUE);
+            for (unsigned int column_index = 0;
+                 column_index < EDIT_WIDTH;) {
+                unsigned char cls = syntax_columns[column_index];
+                if (!cls) {
+                    ++column_index;
+                    continue;
+                }
+                unsigned int run = column_index;
+                while (column_index < EDIT_WIDTH &&
+                       syntax_columns[column_index] == cls)
+                    ++column_index;
+                int ink = cls == 1 ? MC_YELLOW :
+                          cls == 2 ? MC_CYAN : MC_GREEN;
+                if (zx_console_draw_at(run, EDIT_TEXT_TOP + row,
+                                       text + run, column_index - run,
+                                       (unsigned int)MC_ATTR(ink,
+                                                             MC_BLUE)) < 0)
+                    zx_exit();
+            }
+            for (unsigned int column_index = 0;
+                 column_index < EDIT_WIDTH;) {
+                if (!selection_columns[column_index]) {
+                    ++column_index;
+                    continue;
+                }
+                unsigned int run = column_index;
+                while (column_index < EDIT_WIDTH &&
+                       selection_columns[column_index])
+                    ++column_index;
+                if (zx_console_draw_at(run, EDIT_TEXT_TOP + row,
+                                       text + run, column_index - run,
+                                       (unsigned int)MC_ATTR(MC_BLACK,
+                                                             MC_YELLOW)) < 0)
+                    zx_exit();
+            }
             if (editor.cursor_line == editor.view_line + row) {
                 unsigned int cursor_screen = editor.cursor_col - editor.view_col;
                 if (cursor_screen < EDIT_WIDTH) {
@@ -1215,6 +1874,7 @@ static void edit_redraw(void) {
             if (end < editor.length) start = end + 1u;
             else has_line = 0;
         } else {
+            for (unsigned int i = 0; i < EDIT_WIDTH; ++i) text[i] = ' ';
             edit_draw_row(EDIT_TEXT_TOP + row, text, MC_WHITE, MC_BLUE);
         }
     }
@@ -1258,17 +1918,13 @@ static int edit_prompt(const char *label, char *buffer, unsigned int capacity) {
     }
 }
 
-static int edit_save(void) {
-    if (editor.read_only) {
-        edit_message("READ-ONLY FILE: COPY TO /HOME TO SAVE");
-        return 0;
-    }
+static int edit_write_path(const char *path) {
     unsigned int saved_length = editor.length;
     if (editor.crlf) {
         unsigned int newlines = 0;
         for (unsigned int i = 0; i < editor.length; ++i)
             if (file_buffer[i] == '\n') ++newlines;
-        if (editor.length + newlines > ZX_SYS_READ_MAX) {
+        if (editor.length + newlines > ZX_SYS_READ_LARGE_MAX) {
             edit_message("FILE TOO LARGE FOR CRLF SAVE");
             return 0;
         }
@@ -1281,7 +1937,7 @@ static int edit_save(void) {
         }
         saved_length = editor.length + newlines;
     }
-    int result = zx_replace_file(editor.path, file_buffer, saved_length);
+    int result = zx_replace_file(path, file_buffer, saved_length);
     if (editor.crlf) {
         unsigned int destination = 0;
         for (unsigned int source = 0; source < saved_length; ++source) {
@@ -1296,6 +1952,53 @@ static int edit_save(void) {
         edit_message("SAVE FAILED - READ-ONLY OR DISK");
         return 0;
     }
+    return 1;
+}
+
+static int edit_save(void) {
+    if (editor.read_only) {
+        edit_message("READ-ONLY FILE: COPY TO /HOME TO SAVE");
+        return 0;
+    }
+    if (!edit_write_path(editor.path)) return 0;
+    editor.modified = 0;
+    editor.ever_saved = 1;
+    edit_message("FILE SAVED");
+    return 1;
+}
+
+static int edit_save_as(void) {
+    if (editor.read_only) {
+        edit_message("READ-ONLY FILE: COPY TO /HOME TO SAVE");
+        return 0;
+    }
+    char name[13];
+    int length = read_item_name("SAVE AS",
+        "8.3 NAME   ENTER SAVE   ESC CANCEL", name);
+    if (length <= 0) {
+        edit_message("SAVE AS CANCELLED");
+        return 0;
+    }
+    char parent[64], path[64];
+    if (!edit_parent_directory(editor.path, parent) ||
+        !make_child_path(path, parent, name)) {
+        edit_message("PATH TOO LONG");
+        return 0;
+    }
+    if (!same_path(path, editor.path)) {
+        int fd = zx_file_open(path, ZX_O_READ);
+        if (fd >= 0) {
+            (void)zx_file_close(fd);
+            if (!confirm_overwrite(name)) {
+                edit_message("SAVE AS CANCELLED");
+                return 0;
+            }
+        }
+    }
+    if (!edit_write_path(path)) return 0;
+    copy_text(editor.path, path, sizeof(editor.path));
+    editor.read_only = !edit_path_is_home(path);
+    editor.syntax_basic = edit_path_is_basic(path);
     editor.modified = 0;
     editor.ever_saved = 1;
     edit_message("FILE SAVED");
@@ -1357,12 +2060,16 @@ static int edit_load_file(const char *path) {
     editor.view_col = 0;
     editor.goal_col = 0;
     editor.cursor_col = 0;
+    editor.selection_active = 0;
+    editor.selection_anchor = 0;
     editor.modified = 0;
     editor.insert_mode = 1;
     editor.crlf = crlf_pairs != 0;
+    editor.syntax_basic = edit_path_is_basic(editor.path);
     editor.have_search = 0;
     editor.search[0] = '\0';
     editor.ever_saved = 0;
+    edit_history_clear();
     edit_message(editor_help);
     return 1;
 }
@@ -1433,18 +2140,21 @@ static void edit_move_vertical(int direction, unsigned int steps) {
 }
 
 static void edit_insert_char(unsigned char ch) {
-    if (editor.length >= ZX_SYS_READ_MAX) {
+    int replace_selection = editor.selection_active;
+    if (replace_selection) edit_delete_selection();
+    if (editor.length >= ZX_SYS_READ_LARGE_MAX) {
         edit_message("FILE FULL");
         return;
     }
     unsigned int end = edit_line_end(editor.cursor_line_start);
-    if (!editor.insert_mode && editor.cursor < end) {
+    if (!replace_selection && !editor.insert_mode && editor.cursor < end) {
+        unsigned char old = (unsigned char)file_buffer[editor.cursor];
+        edit_history_record(EDIT_HISTORY_REPLACE, editor.cursor, old, ch);
         file_buffer[editor.cursor++] = (char)ch;
     } else {
-        for (unsigned int i = editor.length; i > editor.cursor; --i)
-            file_buffer[i] = file_buffer[i - 1u];
-        file_buffer[editor.cursor++] = (char)ch;
-        ++editor.length;
+        edit_history_record(EDIT_HISTORY_INSERT, editor.cursor, 0, ch);
+        edit_buffer_insert(editor.cursor, ch);
+        ++editor.cursor;
     }
     editor.modified = 1;
     editor.goal_col = edit_display_col(editor.cursor_line_start,
@@ -1452,14 +2162,14 @@ static void edit_insert_char(unsigned char ch) {
 }
 
 static void edit_enter(void) {
-    if (editor.length >= ZX_SYS_READ_MAX) {
+    if (editor.selection_active) edit_delete_selection();
+    if (editor.length >= ZX_SYS_READ_LARGE_MAX) {
         edit_message("FILE FULL");
         return;
     }
-    for (unsigned int i = editor.length; i > editor.cursor; --i)
-        file_buffer[i] = file_buffer[i - 1u];
-    file_buffer[editor.cursor++] = '\n';
-    ++editor.length;
+    edit_history_record(EDIT_HISTORY_INSERT, editor.cursor, 0, '\n');
+    edit_buffer_insert(editor.cursor, '\n');
+    ++editor.cursor;
     ++editor.cursor_line;
     editor.cursor_line_start = editor.cursor;
     editor.modified = 1;
@@ -1467,24 +2177,19 @@ static void edit_enter(void) {
 }
 
 static void edit_backspace(void) {
+    if (editor.selection_active) {
+        edit_delete_selection();
+        return;
+    }
     if (editor.cursor == 0) return;
-    if (editor.cursor > editor.cursor_line_start) {
-        for (unsigned int i = editor.cursor - 1u;
-             i + 1u < editor.length; ++i)
-            file_buffer[i] = file_buffer[i + 1u];
-        --editor.length;
-        --editor.cursor;
-    } else {
-        if (editor.cursor_line == 0) return;
-        unsigned int previous =
-            edit_previous_line_start(editor.cursor_line_start);
-        for (unsigned int i = editor.cursor - 1u;
-             i + 1u < editor.length; ++i)
-            file_buffer[i] = file_buffer[i + 1u];
-        --editor.length;
-        --editor.cursor;
+    int joined_line = editor.cursor == editor.cursor_line_start;
+    unsigned char removed = (unsigned char)file_buffer[editor.cursor - 1u];
+    edit_history_record(EDIT_HISTORY_DELETE, editor.cursor - 1u, removed, 0);
+    (void)edit_buffer_delete(editor.cursor - 1u);
+    --editor.cursor;
+    if (joined_line) {
         --editor.cursor_line;
-        editor.cursor_line_start = previous;
+        editor.cursor_line_start = edit_previous_line_start(editor.cursor_line_start);
     }
     editor.modified = 1;
     editor.goal_col = edit_display_col(editor.cursor_line_start,
@@ -1492,22 +2197,14 @@ static void edit_backspace(void) {
 }
 
 static void edit_delete(void) {
-    if (editor.cursor >= editor.length) return;
-    unsigned int end = edit_line_end(editor.cursor_line_start);
-    if (editor.cursor < end) {
-        for (unsigned int i = editor.cursor;
-             i + 1u < editor.length; ++i)
-            file_buffer[i] = file_buffer[i + 1u];
-        --editor.length;
-    } else if (editor.cursor == end) {
-        if (end >= editor.length) return;
-        for (unsigned int i = editor.cursor;
-             i + 1u < editor.length; ++i)
-            file_buffer[i] = file_buffer[i + 1u];
-        --editor.length;
-    } else {
+    if (editor.selection_active) {
+        edit_delete_selection();
         return;
     }
+    if (editor.cursor >= editor.length) return;
+    unsigned char removed = (unsigned char)file_buffer[editor.cursor];
+    edit_history_record(EDIT_HISTORY_DELETE, editor.cursor, removed, 0);
+    (void)edit_buffer_delete(editor.cursor);
     editor.modified = 1;
     editor.goal_col = edit_display_col(editor.cursor_line_start,
                                         editor.cursor);
@@ -1634,10 +2331,14 @@ static void edit_help_screen(void) {
     edit_help_row(3, "BACKSPACE / DELETE REMOVE CHARACTERS", MC_WHITE, MC_BLUE);
     edit_help_row(4, "INSERT OR F6 TOGGLES INSERT / OVERWRITE", MC_WHITE, MC_BLUE);
     edit_help_row(5, "F2 SAVE    F3 FIND    F5 GOTO LINE", MC_WHITE, MC_BLUE);
-    edit_help_row(6, "F7 FIND NEXT    F9 HELP    ESC EXIT", MC_WHITE, MC_BLUE);
-    edit_help_row(7, "ASCII TEXT ONLY; LF OR CRLF LINE ENDINGS", MC_WHITE, MC_BLUE);
-    edit_help_row(8, "VDISK IS READ-ONLY; COPY TO /HOME TO SAVE", MC_WHITE, MC_BLUE);
-    edit_help_row(10, "PRESS ANY KEY TO RETURN", MC_WHITE, MC_BRIGHT_BLUE);
+    edit_help_row(6, "F7 FIND NEXT    F8 SAVE AS    F9 HELP    ESC EXIT", MC_WHITE, MC_BLUE);
+    edit_help_row(7, "CTRL+Z UNDO    CTRL+Y REDO", MC_WHITE, MC_BLUE);
+    edit_help_row(8, "SHIFT+ARROWS SELECT    CTRL+INS COPY    SHIFT+INS PASTE", MC_WHITE, MC_BLUE);
+    edit_help_row(9, "SHIFT+DEL CUT    ESC CLEARS SELECTION", MC_WHITE, MC_BLUE);
+    edit_help_row(10, "ASCII TEXT ONLY; LF OR CRLF LINE ENDINGS", MC_WHITE, MC_BLUE);
+    edit_help_row(11, "VDISK IS READ-ONLY; COPY TO /HOME TO SAVE", MC_WHITE, MC_BLUE);
+    edit_help_row(12, "BASIC KEYWORDS, STRINGS AND COMMENTS ARE HIGHLIGHTED IN .BAS", MC_WHITE, MC_BLUE);
+    edit_help_row(14, "PRESS ANY KEY TO RETURN", MC_WHITE, MC_BRIGHT_BLUE);
     for (;;) {
         int key = zx_get_key();
         if (key != 0) break;
@@ -1670,15 +2371,22 @@ static int edit_confirm_leave(void) {
 static int edit_handle_key(int key) {
     switch (key) {
         case ZX_KEY_ESCAPE:
+            if (editor.selection_active) {
+                edit_selection_clear();
+                return 0;
+            }
+            return edit_confirm_leave();
         case ZX_KEY_BREAK:
             return edit_confirm_leave();
         case ZX_KEY_F2:
             (void)edit_save();
             return 0;
         case ZX_KEY_F3:
+            edit_selection_clear();
             edit_find_prompt();
             return 0;
         case ZX_KEY_F5:
+            edit_selection_clear();
             edit_goto_prompt();
             return 0;
         case ZX_KEY_F6:
@@ -1686,33 +2394,80 @@ static int edit_handle_key(int key) {
             edit_toggle_insert();
             return 0;
         case ZX_KEY_F7:
+            edit_selection_clear();
             edit_find_next();
+            return 0;
+        case ZX_KEY_F8:
+            (void)edit_save_as();
             return 0;
         case ZX_KEY_F9:
             edit_help_screen();
             return 0;
+        case 26: /* Ctrl+Z */
+            edit_undo();
+            return 0;
+        case 25: /* Ctrl+Y */
+            edit_redo();
+            return 0;
+        case ZX_KEY_COPY:
+            edit_copy_selection();
+            return 0;
+        case ZX_KEY_CUT:
+            edit_cut_selection();
+            return 0;
+        case ZX_KEY_PASTE:
+            edit_paste_clipboard();
+            return 0;
+        case ZX_KEY_SHIFT_UP:
+            edit_selection_begin();
+            edit_move_vertical(-1, 1);
+            edit_selection_finish();
+            return 0;
+        case ZX_KEY_SHIFT_DOWN:
+            edit_selection_begin();
+            edit_move_vertical(1, 1);
+            edit_selection_finish();
+            return 0;
+        case ZX_KEY_SHIFT_LEFT:
+            edit_selection_begin();
+            edit_move_left();
+            edit_selection_finish();
+            return 0;
+        case ZX_KEY_SHIFT_RIGHT:
+            edit_selection_begin();
+            edit_move_right();
+            edit_selection_finish();
+            return 0;
         case ZX_KEY_UP:
+            edit_selection_clear();
             edit_move_vertical(-1, 1);
             return 0;
         case ZX_KEY_DOWN:
+            edit_selection_clear();
             edit_move_vertical(1, 1);
             return 0;
         case ZX_KEY_LEFT:
+            edit_selection_clear();
             edit_move_left();
             return 0;
         case ZX_KEY_RIGHT:
+            edit_selection_clear();
             edit_move_right();
             return 0;
         case ZX_KEY_HOME:
+            edit_selection_clear();
             edit_move_home();
             return 0;
         case ZX_KEY_END:
+            edit_selection_clear();
             edit_move_end();
             return 0;
         case ZX_KEY_PAGEUP:
+            edit_selection_clear();
             edit_move_vertical(-1, EDIT_TEXT_ROWS - 1u);
             return 0;
         case ZX_KEY_PAGEDOWN:
+            edit_selection_clear();
             edit_move_vertical(1, EDIT_TEXT_ROWS - 1u);
             return 0;
         case ZX_KEY_DELETE:
@@ -1769,7 +2524,7 @@ static int edit_selected_file(mc_panel *panel) {
         set_status("PATH TOO LONG");
         return -1;
     }
-    if (entry->size > ZX_SYS_READ_MAX) {
+    if (entry->size > ZX_SYS_READ_LARGE_MAX) {
         set_status("FILE TOO LARGE TO EDIT");
         return -1;
     }
@@ -1778,6 +2533,56 @@ static int edit_selected_file(mc_panel *panel) {
         return -1;
     }
     return edit_run();
+}
+
+static void edit_or_import(mc_panel *panel) {
+    if (panel->selected >= 0 && panel->selected < panel->count &&
+        !panel->entries[panel->selected].is_directory &&
+        is_tap_file(&panel->entries[panel->selected])) {
+        open_basic(panel);
+    } else {
+        int result = edit_selected_file(panel);
+        if (result >= 0) {
+            (void)reload_panel(panel);
+            set_status(result ? "FILE SAVED" : "EDITOR CLOSED");
+        }
+    }
+}
+
+static int show_action_menu(void) {
+    static const char *const actions[] = {
+        "VIEW (F3)", "EDIT (F4)", "COPY (F5)", "MOVE (F6)", "RENAME (F2)",
+        "NEW DIR (F7)", "DELETE (F8)", "INFO (F9)", "REFRESH (R)", "QUIT (ESC)"
+    };
+    const int count = (int)(sizeof(actions) / sizeof(actions[0]));
+    int selected = 0;
+    int redraw = 1;
+    for (;;) {
+        if (redraw) {
+            draw_modal_border(8, 1);
+            draw_modal_row(9, "ACTIONS", MC_WHITE, MC_BLUE);
+            for (int i = 0; i < count; ++i)
+                draw_modal_row((unsigned int)(10 + i), actions[i],
+                               i == selected ? MC_BLACK : MC_WHITE,
+                               i == selected ? MC_YELLOW : MC_BLUE);
+            draw_modal_row(20, "UP/DOWN  ENTER RUN  ESC CANCEL", MC_WHITE, MC_BLUE);
+            draw_modal_border(21, 1);
+            redraw = 0;
+        }
+        int key = zx_get_key();
+        if (key == 0) {
+            __asm__ __volatile__("pause");
+            continue;
+        }
+        if (key == ZX_KEY_ESCAPE) return -1;
+        if (key == ZX_KEY_UP) {
+            if (selected > 0) { --selected; redraw = 1; }
+        } else if (key == ZX_KEY_DOWN) {
+            if (selected + 1 < count) { ++selected; redraw = 1; }
+        } else if (key == '\n') {
+            return selected;
+        }
+    }
 }
 
 void zx_main(void) {
@@ -1797,7 +2602,10 @@ void zx_main(void) {
             for (unsigned int i = 0; i < MC_MAX_ENTRIES; ++i)
                 marked[panel][i] = state.marked[panel][i];
         set_status("RETURNED FROM PROGRAM");
+    } else if (load_disk_state()) {
+        set_status("RESTORED SESSION");
     } else {
+        active_panel = 0;
         if (zx_getcwd(panels[0].path, sizeof(panels[0].path)) < 0 ||
             (panels[0].path[0] == '/' && panels[0].path[1] == '\0'))
             copy_text(panels[0].path, "/HOME", sizeof(panels[0].path));
@@ -1814,7 +2622,10 @@ void zx_main(void) {
             continue;
         }
         mc_panel *panel = &panels[active_panel];
-        if (key == ZX_KEY_ESCAPE) zx_exit();
+        if (key == ZX_KEY_ESCAPE) {
+            (void)save_disk_state();
+            zx_exit();
+        }
         if (key == '\t') {
             active_panel ^= 1;
             set_status("ACTIVE PANEL SWITCHED");
@@ -1858,15 +2669,26 @@ void zx_main(void) {
         } else if (key == ZX_KEY_F2) {
             rename_selection(panel);
         } else if (key == ZX_KEY_F4) {
-            if (panel->selected >= 0 && panel->selected < panel->count &&
-                !panel->entries[panel->selected].is_directory &&
-                is_tap_file(&panel->entries[panel->selected])) {
-                open_basic(panel);
-            } else {
-                int result = edit_selected_file(panel);
-                if (result >= 0) {
+            edit_or_import(panel);
+        } else if (key == ZX_KEY_F10) {
+            int action = show_action_menu();
+            if (action >= 0) {
+                draw_screen();
+                if (action == 0) show_file(panel);
+                else if (action == 1) edit_or_import(panel);
+                else if (action == 2) copy_or_move(0);
+                else if (action == 3) copy_or_move(1);
+                else if (action == 4) rename_selection(panel);
+                else if (action == 5) create_directory(panel);
+                else if (action == 6) delete_selection(panel);
+                else if (action == 7) show_item_information(panel);
+                else if (action == 8) {
+                    clear_marks(panel);
                     (void)reload_panel(panel);
-                    set_status(result ? "FILE SAVED" : "EDITOR CLOSED");
+                    set_status("DIRECTORY REFRESHED");
+                } else if (action == 9) {
+                    (void)save_disk_state();
+                    zx_exit();
                 }
             }
         } else if (key == ZX_KEY_F5) {
