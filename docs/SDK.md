@@ -83,6 +83,10 @@ timeout, and `-1` when the handle is invalid or the channel is destroyed.
 `zx_channel_select` maps bits 0..7 of a handle mask to local handles 1..8 and
 returns the ready subset without blocking; invalid or empty handles are
 ignored.
+`zx_channel_wait_any` maps the same handle mask and blocks until at least one
+selected handle has a message, returning the ready handle mask; `0` means
+timeout and `-1` means the mask is empty, oversized or contains an invalid
+handle.
 
 ## Current calls
 
@@ -131,6 +135,7 @@ consumer when every short press matters.
 | `int zx_channel_close(int handle)` | 112 | Releases one local channel handle; returns `0` or `-1`. |
 | `int zx_channel_wait(int handle, zx_size_t timeout_ticks)` | 113 | Polls with `0`, blocks for a positive tick count or `ZX_CHANNEL_WAIT_FOREVER`; returns `1` on data, `0` on timeout, `-1` on invalid/closed channel. |
 | `int zx_channel_select(unsigned int handle_mask)` | 115 | Nonblocking ready-subset query for handles 1..8 encoded in bits 0..7; returns the ready bitmask. |
+| `int zx_channel_wait_any(unsigned int handle_mask, zx_size_t timeout_ticks)` | 116 | Polls or blocks until any selected channel has data; returns the ready handle bitmask, `0` on timeout, or `-1` for an invalid mask/handle. |
 | `int zx_get_argv(char *buffer, zx_size_t capacity)` | 99 | Copies this process's double-NUL-terminated argv vector (including `argv[0]`) and returns its byte count, or `-1` if the buffer is too small. |
 | `int zx_get_argv_string(unsigned int index, char *buffer, zx_size_t capacity)` | — | Copies one argv entry; returns its length, `0` when absent, or `-1` for an invalid/short buffer. |
 | `int zx_get_env(char *buffer, zx_size_t capacity)` | 100 | Copies this process's double-NUL-terminated environment vector and returns its byte count, or `-1` if the buffer is too small. |

@@ -524,6 +524,12 @@
       а не только SSHD; `PTYTEST.ELF` создаёт PTY, запускает на нём дочерний
       процесс, читает `CHILD-READY`, отправляет `Q`, ждёт exit status 7 и
       закрывает PTY. `scripts/test-pty-vm.py` проходит.
+- [x] Text virtual consoles, первый срез: три локальные текстовые консоли с
+      отдельными framebuffer snapshot, строкой ввода, draft-history offset и
+      current directory. Переключение — `Ctrl+Alt+F1..F3` или shell-команда
+      `CONSOLE N`; во время foreground-приложения или graphics-режима
+      переключение запрещено. `scripts/test-console-vm.py` проверяет
+      сохранение экранов, command/keyboard-переключение и независимый cwd.
 - [x] User heap: регион 11-12 MiB user window зарезервирован под page-granular
       heap и stack; ELF-образы должны заканчиваться ниже 11 MiB. Добавлены
       `zx_alloc`/`zx_free`, bitmap страниц в процессе, zeroed RW/NX страницы
@@ -544,6 +550,11 @@
       `zx_channel_select` принимают bitmask handles 1..8 и возвращают только
       готовые биты без блокировки. `IPCTEST.ELF` проверяет пустой и готовый
       subset, `scripts/test-ipc-vm.py` проходит.
+- [x] Blocking channel wait-any: `ZX_SYS_CHANNEL_WAIT_ANY` (`116`) и
+      `zx_channel_wait_any` блокируются на наборе handles 1..8, возвращают
+      ready bitmask, `0` по timeout и `-1` для пустой/невалидной маски.
+      `IPCTEST.ELF` проверяет немедленный ready, blocking wake от ребёнка,
+      timeout и invalid mask, `scripts/test-ipc-vm.py` проходит.
 - [x] Stack ASLR и guard page: user stack выбирается из восьми page-offset
       позиций в 64 KiB stack window, под окном остаётся guard page, heap
       уменьшен до 960 KiB. `ASLRTEST.ELF` собирает адреса восьми дочерних
@@ -683,19 +694,20 @@ ZX Fusion развивается одновременно как совреме�
 ### 3. Современная ОС: процессный ABI, приложения и файлы
 
 - [ ] **IPC.** Добавить базовые механизмы межпроцессного взаимодействия:
-      message channels, наследование handles, blocking wait и nonblocking
-      select уже добавлены (см. «Сделано»); остаются shared memory, blocking
-      multi-channel select/poll, потоковые pipes и capability/least-privilege
-      dispatch (`docs/SDK.md`, `docs/NETWORKING.md`).
-- [ ] **TTY и виртуальные консоли.** Ввести переиспользуемый TTY/console
-      object: отдельные экранные ячейки, атрибуты, курсор, scrollback, очередь
-      ввода и foreground-владелец. Привязать процесс к консоли и обобщить
-      текущий PTY вместо дублирования; локальные PTY уже доступны любому
-      процессу (см. «Сделано»), но остаются byte-stream, а не экранными
-      консолями. Затем добавить несколько текстовых виртуальных консолей и
-      переключение `Ctrl+Alt+F1..F3`; shell на каждой консоли сначала
-      kernel-side, позже user-space. Графические консоли — отдельный этап.
-      Зависит от users/permissions для локального логина (`docs/TERMINAL.md`).
+      message channels, наследование handles, blocking wait, wait-any и
+      nonblocking select уже добавлены (см. «Сделано»); остаются shared memory,
+      потоковые pipes и capability/least-privilege dispatch (`docs/SDK.md`,
+      `docs/NETWORKING.md`).
+- [ ] **TTY и виртуальные консоли.** Довести до переиспользуемого
+      TTY/console object: отдельные экранные ячейки, атрибуты, курсор,
+      scrollback, очередь ввода и foreground-владелец; привязать процесс к
+      консоли и обобщить текущий PTY вместо дублирования. Три текстовые
+      виртуальные консоли с отдельными framebuffer snapshot, строкой ввода,
+      current directory и переключением `Ctrl+Alt+F1..F3`/`CONSOLE N` уже
+      добавлены (см. «Сделано»), но shell loop и history list общие; остаются
+      независимые kernel-side shell-сессии, затем user-space shell и
+      графические консоли. Зависит от users/permissions для локального логина
+      (`docs/TERMINAL.md`).
 - [ ] **Нативный терминальный мультиплексор (zxmux).** Не портировать tmux
       сейчас. Сделать нативный полноэкранный мультиплексор на console/PTY API:
       окна/панели, status line, prefix-клавиша, запуск и завершение дочерних

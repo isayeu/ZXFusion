@@ -52,9 +52,9 @@ runtime. The modern-OS track shapes the kernel and system services:
 Process/SDK ABI v2 is complete (argv/env, wait/join/kill, priority, eight slots,
 user heap, message channels, blocking wait and ZXFM argv handoff are
 available). The next modern-OS milestones are remaining IPC work (shared
-memory, blocking multi-channel wait/poll and richer handle dispatch; message
-channels, handle inheritance, blocking wait and nonblocking select are
-available), SMP and threads, user accounts and
+memory and richer handle dispatch; message channels, handle inheritance,
+blocking single-handle and wait-any, and nonblocking select are available),
+SMP and threads, user accounts and
 permissions, security hardening (stack ASLR, guard page and stack canaries are
 present; KASLR/full ASLR, capability/least-privilege policy and audit remain), ACPI
 suspend/resume, APIC timer and device management, a modern filesystem
@@ -143,14 +143,18 @@ kernel services for storage, scheduling, and devices.
 
 ## Local terminals and multiplexing
 
-The local shell is currently kernel-side and the console, keyboard and
-graphics state are global. Process-owned PTY objects can attach local or SSH
-children and exchange byte streams, but they are not screen consoles. A local
-terminal layer should introduce reusable TTY/console objects with per-process
-ownership, then add text virtual consoles and/or a native multiplexer instead
-of porting upstream tmux. Native full-screen applications need per-console or
-per-pane console objects rather than raw ANSI byte streams. The staged design,
-options and tmux assessment are documented in [TERMINAL.md](TERMINAL.md).
+The local shell is currently kernel-side. Three text virtual consoles keep
+separate framebuffer snapshots, input-line state and current directories;
+`Ctrl+Alt+F1..F3` or shell `CONSOLE N` switches the active console, and
+switching is refused while a foreground application or graphics mode is
+active. The console, keyboard and graphics APIs still operate on the active
+console rather than a per-process console object. Process-owned PTY objects
+can attach local or SSH children and exchange byte streams, but they are not
+screen consoles. The next terminal step is a reusable TTY/console object shared
+with PTYs, per-console shell state and a native multiplexer instead of porting
+upstream tmux. Native full-screen applications need per-console or per-pane
+console objects rather than raw ANSI byte streams. The staged design, options
+and tmux assessment are documented in [TERMINAL.md](TERMINAL.md).
 
 ## Process and CPU model
 
@@ -191,9 +195,10 @@ references; the object is destroyed when the last reference disappears.
 `zx_channel_wait` blocks a process with a tick timeout or
 `ZX_CHANNEL_WAIT_FOREVER`; send/destroy wakes waiters through the saved
 syscall frame. `zx_channel_select` maps a handle bitmask to the subset with
-queued messages without blocking. This is intentionally narrower than POSIX
-pipes: blocking multi-channel select/poll, shared memory and capability-scoped
-transfer are still future work.
+queued messages without blocking; `zx_channel_wait_any` blocks on such a mask
+and returns its ready subset. This is intentionally narrower than POSIX pipes:
+stream pipes, shared memory and capability-scoped transfer are still future
+work.
 
 ### Interrupt register preservation
 

@@ -1,7 +1,8 @@
 # Local terminals, virtual consoles and multiplexing
 
-Status: design note. Local process-owned PTYs exist; the reusable TTY/console
-object, virtual consoles and `zxmux` remain unimplemented.
+Status: design note. Local process-owned PTYs and three text virtual consoles
+with a shared kernel shell exist; the unified reusable TTY object, per-console
+shells and `zxmux` remain unimplemented.
 
 ## Decision
 
@@ -17,7 +18,10 @@ after a POSIX compatibility layer exists.
 
 ## Current foundations
 
-- The kernel shell is kernel-side and owns one global text console.
+- The kernel shell is kernel-side and uses the active text console. Three
+  text consoles have separate framebuffer snapshots, input-line state, draft
+  history state and current directories; `Ctrl+Alt+F1..F3` and the shell
+  `CONSOLE N` command switch the active console.
 - The local console is line-oriented (`zx_write` plus native full-screen
   drawing calls); it does not interpret general ANSI/terminal escape streams.
 - PTY objects are process-owned: any process can create one, attach a child
@@ -28,16 +32,29 @@ after a POSIX compatibility layer exists.
 - The 11-12 MiB part of the user window contains a 960 KiB page-granular
   anonymous heap and a 64 KiB stack window with per-process stack ASLR and a
   guard page; ELF images fit below 11 MiB.
-- Process-owned message channels with inherited handles, blocking wait and
-  nonblocking select provide bounded IPC for a future user-space shell or
-  multiplexer control path.
+- Process-owned message channels with inherited handles, single/any-handle
+  blocking wait and nonblocking select provide bounded IPC for a future
+  user-space shell or multiplexer control path.
 - Full-screen native applications use the console/graphics APIs. PTY-attached
   applications deliberately cannot use those APIs.
 
+## Current progress
+
+- Text virtual consoles are implemented as a first slice: console switching
+  saves and restores each console's full framebuffer, while shell input,
+  history cursor and current directory are per-console.
+- Switching is refused while a foreground application or graphics mode is
+  active, so full-screen applications retain the existing console behavior.
+- PTY objects remain byte streams and are unchanged; local PTYs are still
+  available to every process.
+
 ## Gaps
 
-- No reusable TTY/console object: screen cells, attributes, cursor, scrollback,
-  input queue and foreground owner are not per-session state.
+- The local `zx_console` state is not yet unified with the PTY object and does
+  not yet provide screen cells with independent attributes, scrollback or a
+  per-console foreground owner.
+- The command history list and the kernel shell execution loop are shared
+  between consoles.
 - Console, keyboard and graphics APIs are global rather than scoped to the
   current process's console.
 - PTY streams are not yet screen consoles: there is no per-pane screen buffer,
@@ -96,8 +113,8 @@ application port.
    generalize the existing SSHD PTY state instead of duplicating it.
 2. Local multiplexer PTY ownership is available; use it while generalizing the
    PTY state into the reusable TTY object.
-3. Add text virtual consoles with keyboard switching, or the native `zxmux`
-   screen and key bindings, on top of the console object.
+3. Text virtual consoles with keyboard switching are implemented; add the
+   native `zxmux` screen and key bindings on top of the console object.
 4. Move or clone the shell per console. A user-space shell per console is the
    cleaner long-term model; Process ABI v2 now provides its process and argv
    foundation.
@@ -113,7 +130,8 @@ application port.
 
 - QEMU's graphical display may consume `Ctrl+Alt` as its host grab key. Tests can
   inject the combination through QMP; an alternative switch chord or shell
-  command is useful on real hardware.
+  command is useful on real hardware. The shell `CONSOLE N` command provides
+  that alternative.
 - Eight process slots are tight if every console runs a user-space shell while
   SSHD, SSH sessions and applications remain active; the process table may need
   further growth.

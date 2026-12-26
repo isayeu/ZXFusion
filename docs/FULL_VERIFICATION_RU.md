@@ -208,10 +208,11 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img ./scripts/run-qemu.sh
 - [ ] **K-16 — IPC message channels.** Автоматически:
   `python3 scripts/test-ipc-vm.py` — ожидается
   `{"case": "ipc-channel", "create": true, "send": true, "receive": true,
-  "wait": true, "timeout": true, "select": true, "close": true}` и
-  `IPC channel VM: 1 case passed`.
+  "wait": true, "timeout": true, "select": true, "any": true,
+  "close": true}` и `IPC channel VM: 1 case passed`.
   Приложение `IPCTEST.ELF` должно записать `/HOME/IPC.TXT` с `CREATE=1`,
-  `SEND=1`, `RECEIVE=1`, `WAIT=1`, `TIMEOUT=1`, `SELECT=1`, `CLOSE=1`.
+  `SEND=1`, `RECEIVE=1`, `WAIT=1`, `TIMEOUT=1`, `SELECT=1`, `ANY=1`,
+  `CLOSE=1`.
 - [ ] **K-17 — stack ASLR и guard page.** Автоматически:
   `python3 scripts/test-aslr-vm.py` — ожидается
   `{"case": "stack-aslr", "channel": true, "aslr": true, "window": true,
@@ -223,6 +224,13 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img ./scripts/run-qemu.sh
   `{"case": "stack-canary", "canary": true}` и
   `Stack canary VM: 1 case passed`. Приложение `SSPTEST.ELF` должно записать
   `/HOME/SSP.TXT` с `CANARY=1`.
+- [ ] **K-19 — текстовые виртуальные консоли.** Автоматически:
+  `python3 scripts/test-console-vm.py` — ожидается
+  `{"case": "console", "command_switch": true, "keyboard_switch": true,
+  "screen_preserved": true, "cwd_isolated": true}` и
+  `Text console VM: 1 case passed`. Проверяются переключение
+  `Ctrl+Alt+F1..F3` и shell-командой `CONSOLE N`, сохранение экранов и
+  независимые current directory.
 
 Журналы хоста: `build/qemu-serial.log` и `build/qemu-debug.log`; путь можно
 изменить через `ZXFUSION_SERIAL_LOG` и `ZXFUSION_DEBUG_LOG`. QMP-сокет

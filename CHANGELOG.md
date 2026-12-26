@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-26 — Text virtual consoles
+
+- Add three local text consoles with per-console framebuffer snapshots, input lines, history drafts and current directories.
+- Switch with `Ctrl+Alt+F1..F3` or the shell `CONSOLE N` command; refuse switching while a foreground application or graphics mode is active.
+- Add contiguous kernel page allocation for console screen storage and the `scripts/test-console-vm.py` VM test.
+
+## 2026-12-26 — Blocking multi-channel wait
+
+- Add `ZX_SYS_CHANNEL_WAIT_ANY` (`116`) and `zx_channel_wait_any` for blocking on a channel handle mask.
+- Extend `IPCTEST.ELF` and `scripts/test-ipc-vm.py` with ready, blocking, timeout and invalid-mask checks.
+
 ## 2026-12-26 — Channel select
 
 - Add `ZX_SYS_CHANNEL_SELECT` (`115`) and `zx_channel_select`: a nonblocking bitmask query over channel handles 1..8.
