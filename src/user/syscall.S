@@ -53,6 +53,13 @@ zx_spawn_args:
     int $0x80
     ret
 
+.global zx_take_chain_target
+.type zx_take_chain_target, @function
+zx_take_chain_target:
+    movq $ZX_SYS_TAKE_CHAIN, %rax
+    int $0x80
+    ret
+
 .global zx_wait_once
 .type zx_wait_once, @function
 zx_wait_once:

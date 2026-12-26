@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-26 — USHELL child application chains
+
+- Add `ZX_SYS_TAKE_CHAIN` (syscall 133) and `zx_take_chain_target()` so the top-level USHELL can consume pending BASIC, ZX48, PLAYWAV and file-manager chain requests.
+- Preserve child chain requests for USHELL children and clear them for ordinary foreground children, keeping kernel-shell app chains unchanged.
+- Make USHELL launch chained child applications and redraw its transcript once after the final child; file-manager state restore still applies.
+- Add `test-ushell-chain-vm.py` for `USHELL -> ZXFM -> BASIC -> ZXFM -> USHELL`.
+
 ## 2026-12-26 — Unified per-console foreground applications
 
 - Route every kernel-shell application launch through the per-console foreground manager instead of a blocking foreground-root loop.

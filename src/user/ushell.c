@@ -297,6 +297,37 @@ static void redraw_shell_screen(void) {
         (void)zx_put_char('\n');
 }
 
+static int copy_text(char *destination, unsigned int capacity,
+                     const char *source) {
+    unsigned int i = 0;
+    for (; source[i]; ++i) {
+        if (i + 1 >= capacity) return 0;
+        destination[i] = source[i];
+    }
+    destination[i] = '\0';
+    return 1;
+}
+
+static int set_single_argument(char *arguments, unsigned int capacity,
+                               const char *path) {
+    unsigned int length = text_length(path);
+    if (length + 2 > capacity) return 0;
+    for (unsigned int i = 0; i <= length; ++i) arguments[i] = path[i];
+    arguments[length + 1] = '\0';
+    return 1;
+}
+
+static void report_child_status(const char *label, const zx_process_status *status) {
+    if (status->kind == ZX_PROCESS_STATUS_FAULTED ||
+        (status->kind == ZX_PROCESS_STATUS_EXITED && status->value != 0)) {
+        print_text("ushell: ");
+        print_text(label);
+        print_text(" exited with status ");
+        print_unsigned(status->value);
+        print_text("\n");
+    }
+}
+
 static int launch_program(const char *program, char *arguments) {
     char path[USHELL_PATH_MAX];
     int has_slash = 0;
@@ -344,20 +375,60 @@ static int launch_program(const char *program, char *arguments) {
     }
     if (child_argc) child_arguments[child_length++] = '\0';
 
-    int pid = zx_spawn_args(path, child_argc ? child_arguments : 0, 0);
-    if (pid < 0) return 0;
-    zx_process_status status;
-    (void)zx_wait(pid, &status);
-    redraw_shell_screen();
-    if (status.kind == ZX_PROCESS_STATUS_FAULTED ||
-        (status.kind == ZX_PROCESS_STATUS_EXITED && status.value != 0)) {
-        print_text("ushell: ");
-        print_text(program);
-        print_text(" exited with status ");
-        print_unsigned(status.value);
-        print_text("\n");
+    char label[USHELL_PATH_MAX];
+    if (!copy_text(label, sizeof(label), program)) return -1;
+    int launched = 0;
+    for (;;) {
+        int pid = zx_spawn_args(path, child_argc ? child_arguments : 0, 0);
+        if (pid < 0) {
+            if (!launched) return 0;
+            redraw_shell_screen();
+            print_line("ushell: chain application not found");
+            return 1;
+        }
+        launched = 1;
+        zx_process_status status;
+        (void)zx_wait(pid, &status);
+        char next_path[USHELL_PATH_MAX];
+        int chain = zx_take_chain_target(next_path, sizeof(next_path));
+        const char *chain_app = 0;
+        const char *chain_label = 0;
+        int chain_argc = 0;
+        if (chain == ZX_CHAIN_BASIC) {
+            chain_app = "/USR/BIN/BASIC.ELF";
+            chain_label = "basic";
+            chain_argc = 1;
+        } else if (chain == ZX_CHAIN_SPECTRUM) {
+            chain_app = "/USR/BIN/ZX48.ELF";
+            chain_label = "zx48";
+            chain_argc = 1;
+        } else if (chain == ZX_CHAIN_PLAYWAV) {
+            chain_app = "/USR/BIN/PLAYWAV.ELF";
+            chain_label = "playwav";
+            chain_argc = 1;
+        } else if (chain == ZX_CHAIN_FILE_MANAGER) {
+            chain_app = "/USR/BIN/ZXFM.ELF";
+            chain_label = "zxfm";
+        }
+        if (chain_app) {
+            (void)zx_gfx_mode(0);
+            (void)zx_console_clear();
+            if (!copy_text(path, sizeof(path), chain_app) ||
+                (chain_argc &&
+                 !set_single_argument(child_arguments,
+                                      sizeof(child_arguments), next_path)) ||
+                !copy_text(label, sizeof(label), chain_label)) {
+                redraw_shell_screen();
+                print_line("ushell: chain path too long");
+                return 1;
+            }
+            child_argc = chain_argc;
+            continue;
+        }
+        redraw_shell_screen();
+        report_child_status(label, &status);
+        return 1;
     }
-    return 1;
 }
 
 static int execute_command(char *line) {

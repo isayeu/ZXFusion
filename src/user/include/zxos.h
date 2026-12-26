@@ -36,6 +36,11 @@ int zx_spawn(const char *path);
  * empty vector; a null environment inherits the caller's environment. */
 int zx_spawn_args(const char *path, const char *arguments,
                   const char *environment);
+/* Consume a pending USHELL foreground-chain request. Returns one of the
+ * ZX_CHAIN_* values, writing BASIC/ZX48/PLAYWAV's file path to PATH when the
+ * request carries one. Returns 0 when no chain is pending, or -1 for a caller
+ * that is not the active USHELL. */
+int zx_take_chain_target(char *path, zx_size_t capacity);
 /* Wait for a child (pid 0 means any child). Returns the child PID and fills
  * the status structure; blocks by polling until the child exits. */
 int zx_wait(int pid, zx_process_status *status);

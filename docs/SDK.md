@@ -281,6 +281,12 @@ the kernel audit ring and ZXFM path delivery through `argv[1]`;
 The legacy
 `zx_basic_take_path`/`zx_spectrum_take_path`/`zx_playwav_take_path` syscalls
 were removed, and `zx_beep_us` moved from the colliding number 91 to 114.
+`zx_take_chain_target()` (syscall 133) lets the top-level USHELL consume one
+pending child chain request. It returns `ZX_CHAIN_BASIC`, `ZX_CHAIN_SPECTRUM`,
+`ZX_CHAIN_PLAYWAV` or `ZX_CHAIN_FILE_MANAGER`, writing the file path for the
+first three; other processes cannot query the chain mailbox. USHELL uses it to
+run a chained child before redrawing its transcript and to restore the file
+manager after a BASIC/ZX48/PLAYWAV run.
 
 `BASIC.ELF` implements a compact ZX-style BASIC with numbered program lines.
 Lines can contain `LET A=expression`, `INPUT A`, `PRINT expression`,

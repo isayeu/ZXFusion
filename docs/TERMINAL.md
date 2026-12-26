@@ -88,7 +88,9 @@ after a POSIX compatibility layer exists.
   uptime, echo, clear and exit through the shared readline helper.
 - USHELL application launch: bare `/USR/BIN` names and `run PROGRAM [ARGS]`
   spawn foreground child processes through `zx_spawn_args` and `zx_wait`.
-  After the child exits, USHELL resets graphics/console state and redraws its
+  After the child exits, USHELL consumes a pending chain request through
+  `ZX_SYS_TAKE_CHAIN` and launches BASIC, ZX48, PLAYWAV or ZXFM as the next
+  user-space child before resetting graphics/console state and redrawing its
   transcript. The kernel shell and USHELL both resolve `/USR/BIN` names
   directly, including `zx48` and `ushell`.
 - Per-console user-space shells: kernel-shell `ushell` starts a persistent
@@ -101,6 +103,8 @@ after a POSIX compatibility layer exists.
   per-console manager. `scripts/test-console-app-vm.py` switches away from and
   back to a directly launched `ZXFM` process and verifies that it remains
   paused while inactive and resumes its input.
+- USHELL child chains: `scripts/test-ushell-chain-vm.py` launches ZXFM from
+  USHELL, opens a BASIC file, follows the BASIC chain and returns to ZXFM.
 
 ## Gaps
 
@@ -122,8 +126,9 @@ after a POSIX compatibility layer exists.
   auto-started as the default shell. Inactive console shells and their
   foreground children are stopped and resume on return; they do not run in the
   background. Kernel-shell native apps use the shared per-console chain and
-  screen-restore service; child applications launched from USHELL still use
-  the user-space launcher and transcript repaint path.
+  screen-restore service. Child applications launched from USHELL use the
+  user-space launcher and transcript repaint path, now including chain
+  requests; kernel screen snapshots for those children remain unimplemented.
 - No users, permissions or local login/getty model.
 
 ## Target user experience
@@ -181,9 +186,10 @@ application port.
 4. Move or clone the shell per console. Persistent per-console USHELL sessions
    and their switching are implemented, and kernel-shell native applications
    now use the same asynchronous per-console manager for chaining and screen
-   snapshots. Default/auto-started per-console shells, background execution
-   while inactive and USHELL child chaining remain. Process ABI v2 already
-   provides the process and argv foundation.
+   snapshots. USHELL child chaining is implemented through a user-space chain
+   query; default/auto-started per-console shells, background execution while
+   inactive and kernel screen snapshots for USHELL children remain. Process ABI
+   v2 already provides the process and argv foundation.
 5. Use the available `wait`/`join`/`kill`/priority support and enough process
    slots for local shells, SSH sessions and applications.
 6. Add users, permissions and local login/getty before treating consoles as

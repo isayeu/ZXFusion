@@ -335,6 +335,7 @@ typedef struct {
     unsigned char foreground_root;
     unsigned char stopped;
     unsigned char managed;
+    unsigned char shell;
     unsigned char exit_published;
     unsigned int exit_kind;
     unsigned int exit_status;
@@ -717,6 +718,11 @@ static zx_process *process_find_pid(zx_u32 pid, int include_zombie) {
         if (process->pid == pid) return process;
     }
     return 0;
+}
+
+static int process_parent_is_shell(zx_u32 parent_pid) {
+    zx_process *parent = process_find_pid(parent_pid, 0);
+    return parent && parent->shell;
 }
 
 static void process_record_child_result(zx_u32 parent_pid, zx_u32 child_pid,
@@ -1680,6 +1686,7 @@ static int process_create(const char *path, unsigned int *slot_out,
     process->foreground_root = foreground_root != 0;
     process->stopped = 0;
     process->managed = 0;
+    process->shell = 0;
     process->parent_pid = current_process >= 0 &&
         current_process < ZX_PROCESS_LIMIT ?
         processes[current_process].pid : 0;
@@ -2133,7 +2140,8 @@ zx_u64 scheduler_syscall_exit(zx_u64 frame_pointer) {
     int old = current_process;
     int foreground_root = process_is_foreground_root((unsigned int)old);
     if (!foreground_root && processes[old].foreground &&
-        !processes[old].managed)
+        !processes[old].managed &&
+        !process_parent_is_shell(processes[old].parent_pid))
         clear_foreground_child_launch_state();
     terminal_owner_cleanup(processes[old].pid);
     net_tcp_close_owner(processes[old].pid);
@@ -2151,7 +2159,8 @@ zx_u64 scheduler_fault(zx_u64 frame_pointer) {
     int old = current_process;
     int foreground_root = process_is_foreground_root((unsigned int)old);
     if (!foreground_root && processes[old].foreground &&
-        !processes[old].managed)
+        !processes[old].managed &&
+        !process_parent_is_shell(processes[old].parent_pid))
         clear_foreground_child_launch_state();
     processes[old].saved_frame = frame_pointer;
     terminal_owner_cleanup(processes[old].pid);
@@ -3456,6 +3465,54 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         for (unsigned int i = 0; i < length; ++i)
             ((char *)argument1)[i] = source[i];
         return length;
+    }
+    if (number == ZX_SYS_TAKE_CHAIN) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            !processes[current_process].shell)
+            return (zx_u64)-1;
+        if (argument1 == 0 || argument2 == 0) return (zx_u64)-1;
+        zx_u64 capacity = argument2 > 64 ? 64 : argument2;
+        if (!process_user_range_writable(argument1, capacity))
+            return (zx_u64)-1;
+        const char *pending = 0;
+        int kind = ZX_CHAIN_NONE;
+        if (pending_basic_path[0] != '\0') {
+            pending = pending_basic_path;
+            kind = ZX_CHAIN_BASIC;
+        } else if (pending_spectrum_path[0] != '\0') {
+            pending = pending_spectrum_path;
+            kind = ZX_CHAIN_SPECTRUM;
+        } else if (pending_playwav_path[0] != '\0') {
+            pending = pending_playwav_path;
+            kind = ZX_CHAIN_PLAYWAV;
+        } else if (return_to_file_manager) {
+            kind = ZX_CHAIN_FILE_MANAGER;
+        }
+        if (kind == ZX_CHAIN_NONE) {
+            ((char *)argument1)[0] = '\0';
+            return 0;
+        }
+        if (pending) {
+            unsigned int length = 0;
+            while (pending[length]) ++length;
+            if ((zx_u64)length + 1 > capacity) return (zx_u64)-1;
+            for (unsigned int i = 0; i <= length; ++i)
+                ((char *)argument1)[i] = pending[i];
+        } else {
+            ((char *)argument1)[0] = '\0';
+        }
+        if (kind == ZX_CHAIN_BASIC) pending_basic_path[0] = '\0';
+        else if (kind == ZX_CHAIN_SPECTRUM) pending_spectrum_path[0] = '\0';
+        else if (kind == ZX_CHAIN_PLAYWAV) pending_playwav_path[0] = '\0';
+        else if (kind == ZX_CHAIN_FILE_MANAGER) {
+            return_to_file_manager = 0;
+            file_manager_restore_pending = 1;
+        }
+        debug_write("ZX Fusion: USHELL chain target ");
+        char label[2] = {(char)('0' + kind), '\0'};
+        debug_write(label);
+        debug_write("\r\n");
+        return (zx_u64)kind;
     }
     if (number == ZX_SYS_SPAWN) {
         char path[64];
@@ -5081,6 +5138,7 @@ static int console_launch_foreground_process(const char *name,
     }
     zx_process *process = &processes[slot];
     process->managed = 1;
+    process->shell = user_shell ? 1 : 0;
     active_console->foreground_pid = process->pid;
     active_console->user_shell_pid = user_shell ? process->pid : 0;
     active_console->foreground_faulted = 0;
@@ -5627,7 +5685,10 @@ static void console_service_foreground_app(void) {
     console_kill_foreground_children(console, console->foreground_pid);
     char next_path[64], next_arguments[ZX_PROCESS_ARGS_MAX];
     unsigned int next_arguments_length = 0;
-    if (console_take_pending_application(next_path, next_arguments,
+    if (was_user_shell)
+        clear_foreground_child_launch_state();
+    if (!was_user_shell &&
+        console_take_pending_application(next_path, next_arguments,
                                          &next_arguments_length)) {
         if (was_faulted)
             console_error("USER APP FAULTED - KERNEL RECOVERED");

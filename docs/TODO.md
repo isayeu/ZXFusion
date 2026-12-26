@@ -8,6 +8,11 @@
       child; неактивные процессы консоли приостанавливаются и возобновляются
       при возврате. `scripts/test-console-shell-vm.py` проверяет две
       независимые сессии USHELL, переключение во время ZXFM и выход.
+- [x] USHELL обрабатывает цепочки дочерних запусков: `ZX_SYS_TAKE_CHAIN`
+      отдаёт ожидающий запрос BASIC/ZX48/PLAYWAV/ZXFM, а `USHELL` запускает
+      следующего ребёнка и перерисовывает transcript один раз в конце.
+      `scripts/test-ushell-chain-vm.py` проверяет
+      `USHELL -> ZXFM -> BASIC -> ZXFM -> USHELL`.
 - [x] Перевести все kernel-shell приложения на общий per-console foreground
       manager: запуск стал асинхронным, приложения сохраняют экран и
       приостанавливаются вместе с консолью, а цепочки
@@ -823,10 +828,11 @@ ZX Fusion развивается одновременно как совреме�
       каждая локальная консоль используют `zx_tty`; есть opt-in
       `USHELL.ELF`, который запускает `/USR/BIN` программы по имени. Остаются
       per-console shell по умолчанию/автозапуск, фоновая работа неактивных
-      консолей, chaining и screen-snapshot path для дочерних приложений
-      USHELL, графические консоли и queued output path локальной консоли.
+      консолей, kernel screen-snapshot path для дочерних приложений USHELL,
+      графические консоли и queued output path локальной консоли.
       Kernel-shell приложения уже используют асинхронный per-console manager
-      с chaining и сохранением экрана.
+      с chaining и сохранением экрана; USHELL уже обрабатывает chaining
+      дочерних запусков через user-space chain query.
       Три текстовые виртуальные консоли с отдельными framebuffer snapshot,
       строкой ввода, current directory и переключением
       `Ctrl+Alt+F1..F3`/`CONSOLE N` уже добавлены (см. «Сделано»); history,
@@ -834,8 +840,8 @@ ZX Fusion развивается одновременно как совреме�
       теперь per-console, alternate shell screen восстанавливается после
       полноэкранных приложений, graphics/full-screen input state теперь
       per-console, но shell loop общий; opt-in per-console USHELL и его
-      pause/resume уже есть. Зависит от users/permissions для локального
-      логина (`docs/TERMINAL.md`).
+      pause/resume и chaining уже есть. Зависит от users/permissions для
+      локального логина (`docs/TERMINAL.md`).
 - [ ] **Нативный терминальный мультиплексор (zxmux).** Не портировать tmux
       сейчас. Сделать нативный полноэкранный мультиплексор на console/PTY API:
       окна/панели, status line, prefix-клавиша, запуск и завершение дочерних

@@ -168,7 +168,7 @@ TTY slices are implemented: PTYs embed `zx_tty`, and every local console embeds
 uses the SDK line editor, launches `/USR/BIN` children, and can run as a
 persistent shell on each console. The next terminal steps are default/
 auto-started per-console shells, background execution with process-bound
-console APIs, USHELL child-app chaining through the kernel service, routing
+console APIs, kernel screen snapshots for USHELL child applications, routing
 local console output through the queued TTY path, and adding a native
 multiplexer instead of porting upstream tmux.
 Native full-screen applications need per-console or
