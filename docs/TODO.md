@@ -874,8 +874,8 @@ ZX Fusion развивается одновременно как совреме�
 
 ### 6. Документация и проверка
 
-- [ ] **Синхронизировать документацию.** Обновить оставшиеся расхождения:
-      stage list в `docs/ZXFM.md`. Аудио- и waveform-разделы `README.md`,
+- [x] **Синхронизировать документацию.** Stage list в `docs/ZXFM.md`
+      обновлён. Аудио- и waveform-разделы `README.md`,
       `docs/ZX48_RUNTIME.md`, `docs/FULL_VERIFICATION_RU.md` и
       `docs/UPSTREAM_RESEARCH.md`, а также лицензии Tremor/libogg в `README.md`
       уже синхронизированы.

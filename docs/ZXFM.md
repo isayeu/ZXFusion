@@ -168,6 +168,14 @@ copy to the other panel's current directory.
 4. **Usability** — file information (F9, including aggregate directory size),
    alphabetical sorting, viewport scrolling and the F10 action menu are
    implemented.
+5. **Editor and launch workflows** — F3 streaming preview, the F4 editor with
+   undo/redo, search, selection and Save As, BASIC syntax highlighting, the TAP
+   importer, and direct launch of ELF, TAP, SNA/Z80, ROM, DSK and audio files
+   are implemented.
+6. **Session state and batch actions** — the F10 action menu, saved panel
+   paths, selections, marks and batch copy/move/delete are implemented.
+   Large-directory support (the 512-entry listing cap) and UTF-8/cyrillic
+   editing remain open.
 
 The storage layer allocates FAT16 clusters and directory entries for copies. The
 system volume is writable; `/MNT/VDISK` remains a read-only host snapshot.
