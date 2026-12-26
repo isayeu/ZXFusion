@@ -43,11 +43,20 @@ runtime. The modern-OS track shapes the kernel and system services:
 - SMEP and SMAP when supported: ELF rejects W+X user segments, SMAP user-memory
   access is permitted only during syscall dispatch, and interrupt/exception
   entry clears AC.
+- Kernel and native apps are built with `-fstack-protector-strong` and a global
+  stack guard. `entry.S` initializes the kernel guard from RDRAND/CPUID before
+  the first C call; the user runtime initializes its per-process canary from
+  `zx_random` before `zx_main`. The UEFI loader remains built without stack
+  protection.
 
-The next modern-OS milestones are the remaining process ABI v2 items
-(argv/env, wait/join/kill, priority and eight slots are available; a heap
-remains), IPC, SMP and threads, user accounts and
-permissions, security hardening (ASLR/guard pages, capability/least-privilege policy), ACPI
+Process/SDK ABI v2 is complete (argv/env, wait/join/kill, priority, eight slots,
+user heap, message channels, blocking wait and ZXFM argv handoff are
+available). The next modern-OS milestones are remaining IPC work (shared
+memory, blocking multi-channel wait/poll and richer handle dispatch; message
+channels, handle inheritance, blocking wait and nonblocking select are
+available), SMP and threads, user accounts and
+permissions, security hardening (stack ASLR, guard page and stack canaries are
+present; KASLR/full ASLR, capability/least-privilege policy and audit remain), ACPI
 suspend/resume, APIC timer and device management, a modern filesystem
 engine and production TCP reliability. The detailed staged plan is in
 [TODO.md](TODO.md).
@@ -135,12 +144,13 @@ kernel services for storage, scheduling, and devices.
 ## Local terminals and multiplexing
 
 The local shell is currently kernel-side and the console, keyboard and
-graphics state are global. PTY objects exist only inside SSHD. A local terminal
-layer should introduce reusable TTY/console objects with per-process ownership,
-then add text virtual consoles and/or a native multiplexer instead of porting
-upstream tmux. Native full-screen applications need per-console or per-pane
-console objects rather than raw ANSI byte streams. The staged design, options
-and tmux assessment are documented in [TERMINAL.md](TERMINAL.md).
+graphics state are global. Process-owned PTY objects can attach local or SSH
+children and exchange byte streams, but they are not screen consoles. A local
+terminal layer should introduce reusable TTY/console objects with per-process
+ownership, then add text virtual consoles and/or a native multiplexer instead
+of porting upstream tmux. Native full-screen applications need per-console or
+per-pane console objects rather than raw ANSI byte streams. The staged design,
+options and tmux assessment are documented in [TERMINAL.md](TERMINAL.md).
 
 ## Process and CPU model
 
@@ -163,6 +173,27 @@ the interrupted user context. System-call pointer validation also materializes
 lazy pages before the kernel reads or writes those buffers. This reduces
 startup allocation for programs with large static buffers while preserving
 zero-initialized memory semantics.
+
+The 11-12 MiB portion of the user window contains a 960 KiB page-granular
+anonymous heap, a guard page and a 64 KiB stack window; ELF images must end
+below 11 MiB. Each process maps its 32 KiB stack at one of eight randomized
+page offsets, leaving the page below the chosen stack unmapped. Each process
+tracks allocated heap pages in a bitmap. `zx_alloc` finds a free run, maps
+zeroed writable non-executable pages and returns a page-aligned address;
+`zx_free` unmaps and returns the pages to the physical allocator.
+Address-space destruction also reclaims any pages still mapped at process exit.
+
+IPC message channels are referenced-counted kernel objects. Each process has an
+eight-entry local handle table; `zx_spawn` copies the parent's table into the
+child and increments channel references. A channel queues up to eight messages
+of at most 256 bytes. Closing a handle or exiting a process releases its
+references; the object is destroyed when the last reference disappears.
+`zx_channel_wait` blocks a process with a tick timeout or
+`ZX_CHANNEL_WAIT_FOREVER`; send/destroy wakes waiters through the saved
+syscall frame. `zx_channel_select` maps a handle bitmask to the subset with
+queued messages without blocking. This is intentionally narrower than POSIX
+pipes: blocking multi-channel select/poll, shared memory and capability-scoped
+transfer are still future work.
 
 ### Interrupt register preservation
 

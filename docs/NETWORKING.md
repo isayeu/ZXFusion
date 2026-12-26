@@ -154,9 +154,11 @@ VFS handles without the old 1400-byte limit and still rejects binary content;
 large streams are paced by the SSH channel window. Typed-ahead command lines are
 not queued while a large `cat` is streaming, so wait for the next `zx>` prompt.
 SFTP handles binary transfers. The kernel continues to protect the SSH private
-host key and password from file reads. `basic` and `run ELF` start native processes attached to a kernel-managed SSH
-PTY, so text input/output, line editing, Ctrl+C, and Ctrl+D travel through the
-SSH channel. ANSI clear-screen and cursor-editing sequences are used for text
+host key and password from file reads. `basic` and `run ELF` start native processes attached to an SSHD-owned PTY,
+so text input/output, line editing, Ctrl+C, and Ctrl+D travel through the
+SSH channel. The same process-owned PTY layer is available to local
+applications, but it provides text byte streams rather than screen consoles.
+ANSI clear-screen and cursor-editing sequences are used for text
 apps. ZX bitmap graphics and ZXFM's full-screen drawing API are not streamed to
 a text terminal; those calls fail for PTY-attached apps instead of changing the
 local VM display. Arbitrary POSIX commands and pipelines are not implemented.
@@ -245,8 +247,10 @@ set of ZX Fusion commands rather than POSIX shell syntax. The SSH `run` command
 forwards argv to ELF apps through a PTY, and a null environment inherits the
 SSHD environment. Each SSH transport supports up to four
 simultaneous channels with isolated session and SFTP state. The kernel maps a
-4 MiB user region from 8 to 12 MiB and reserves the top 32 KiB for the user
-stack; SSHD's larger per-channel state fits below that stack. OpenSSH local `-L`
+4 MiB user region from 8 to 12 MiB; its 11-12 MiB part contains a 960 KiB
+anonymous heap, a guard page and a 64 KiB stack window with per-process stack
+ASLR. ELF images stay below 11 MiB, and SSHD's larger per-channel state fits
+below that stack. OpenSSH local `-L`
 forwarding supports `direct-tcpip` channels and IPv4 address literals as the
 target. SSH `-L` resolves IPv4 hostnames through the guest DNS resolver as well
 as accepting address literals. The current QEMU network uses DNS at

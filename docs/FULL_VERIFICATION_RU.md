@@ -192,6 +192,37 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img ./scripts/run-qemu.sh
   "child": true, "invalid": true}` и `Process priority VM: 1 case passed`.
   Приложение `PRIOTEST.ELF` должно записать `/HOME/PRIO.TXT` с `DEFAULT=1`,
   `SELF=1`, `INHERIT=1`, `CHILD=1`, `INVALID=1`.
+- [ ] **K-14 — локальные PTY.** Автоматически:
+  `python3 scripts/test-pty-vm.py` — ожидается
+  `{"case": "local-pty", "create": true, "output": true, "input": true,
+  "wait": true, "close": true}` и `Local PTY VM: 1 case passed`.
+  Приложение `PTYTEST.ELF` должно записать `/HOME/PTY.TXT` с `CREATE=1`,
+  `OUTPUT=1`, `INPUT=1`, `WAIT=1`, `CLOSE=1`.
+- [ ] **K-15 — пользовательский heap.** Автоматически:
+  `python3 scripts/test-heap-vm.py` — ожидается
+  `{"case": "user-heap", "alloc": true, "nonoverlap": true, "write": true,
+  "free": true, "reuse": true, "invalid": true}` и
+  `User heap VM: 1 case passed`. Приложение `HEAPTEST.ELF` должно записать
+  `/HOME/HEAP.TXT` с `ALLOC=1`, `NONOVERLAP=1`, `WRITE=1`, `FREE=1`,
+  `REUSE=1`, `INVALID=1`.
+- [ ] **K-16 — IPC message channels.** Автоматически:
+  `python3 scripts/test-ipc-vm.py` — ожидается
+  `{"case": "ipc-channel", "create": true, "send": true, "receive": true,
+  "wait": true, "timeout": true, "select": true, "close": true}` и
+  `IPC channel VM: 1 case passed`.
+  Приложение `IPCTEST.ELF` должно записать `/HOME/IPC.TXT` с `CREATE=1`,
+  `SEND=1`, `RECEIVE=1`, `WAIT=1`, `TIMEOUT=1`, `SELECT=1`, `CLOSE=1`.
+- [ ] **K-17 — stack ASLR и guard page.** Автоматически:
+  `python3 scripts/test-aslr-vm.py` — ожидается
+  `{"case": "stack-aslr", "channel": true, "aslr": true, "window": true,
+  "guard": true, "close": true}` и `Stack ASLR VM: 1 case passed`.
+  Приложение `ASLRTEST.ELF` должно записать `/HOME/STACK.TXT` с `CHANNEL=1`,
+  `ASLR=1`, `WINDOW=1`, `GUARD=1`, `CLOSE=1`.
+- [ ] **K-18 — stack canary.** Автоматически:
+  `python3 scripts/test-ssp-vm.py` — ожидается
+  `{"case": "stack-canary", "canary": true}` и
+  `Stack canary VM: 1 case passed`. Приложение `SSPTEST.ELF` должно записать
+  `/HOME/SSP.TXT` с `CANARY=1`.
 
 Журналы хоста: `build/qemu-serial.log` и `build/qemu-debug.log`; путь можно
 изменить через `ZXFUSION_SERIAL_LOG` и `ZXFUSION_DEBUG_LOG`. QMP-сокет

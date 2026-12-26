@@ -32,6 +32,10 @@ Files ending in `.WAV`, `.OGG` or `.STC` are identified as audio fixtures.
 Enter on one launches it in `PLAYWAV` and returns to the same panels when
 playback ends; F3 shows its audio type. ZXFM never loads these containers into
 its text viewer.
+Files ending in `.ELF` are labeled `APP`. Enter runs the application as a
+foreground child of ZXFM, waits for it and then resets the native console and
+redraws both panels. F3 identifies it as a native application instead of
+opening it as text, and F4 refuses to edit it.
 
 Use `PLAYWAV` (default `/MNT/VDISK/PCMTEST.WAV`) or `PLAYWAV PATH` from the
 shell; the explicit path is consumed by the player. The player accepts integer PCM 8/16/24/32-bit, 32-bit IEEE-float and
@@ -61,14 +65,15 @@ Entries are sorted with directories first, then names alphabetically, ignoring
 ASCII letter case.
 
 - Arrow keys move the selection in the active panel; Tab switches panels.
-- Enter opens a directory, loads a selected `.BAS` file in BASIC, mounts a
+- Enter opens a directory, runs a selected `.ELF` application (returning to
+  ZXFM after its exit status is collected), loads a selected `.BAS` file in BASIC, mounts a
   `.TAP` in ZX48 with automatic direct block loading, runs
   a `.SNA`/`.Z80` snapshot, displays a 6912-byte `.SCR` screen, plays a
   `.WAV`/`.OGG`/`.STC` file in PLAYWAV, boots a
   16 KiB 48K, 32 KiB 128K or 64 KiB +3 `.ROM`, or boots a `.DSK` +3 floppy
   image in the separate ZX48 Spectrum process. Escape exits ZX48 and returns
   to ZXFM with both panel directories and selections restored. F3 previews text
-  files and identifies binary TAP, snapshot, screen, +3 DSK and
+  files and identifies binary TAP, snapshot, screen, +3 DSK, ELF and
   48K/128K/+2/+3 ROM images; F4 opens an ASCII
   text or `.BAS` file in the full-screen editor, while F4 on a `.TAP` still
   opens the native BASIC importer for editing/loading.

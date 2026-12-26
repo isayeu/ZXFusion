@@ -415,7 +415,7 @@
       `scripts/test-zxfm-syntax-vm.py` и golden `SYNTAX.PPM`.
 
 - [x] BASIC BEEP/PAUSE timing: PIT channel 0 переведён в режим 2, добавлен
-      latched sub-tick счётчик и системный вызов `zx_beep_us` (91). `BEEP`
+      latched sub-tick счётчик и системный вызов `zx_beep_us` (114). `BEEP`
       передаёт дробные секунды в микросекундах, `PAUSE` выравнивается по
       следующей границе 50-Гц кадра. Host-тест проверяет перевод `0.125` в
       125000 мкс, VM-тест `scripts/test-basic-beep-vm.py` измеряет два тона
@@ -499,7 +499,12 @@
       `ZX_SYS_GET_ARGS`/`GET_ENV`/`SPAWN_ARGS`/`SPAWN_PTY_ARGS`, SDK-функции
       `zx_get_argv`/`zx_get_env`/`zx_spawn_args`/`zx_spawn_pty_args` и
       `ARGS.ELF`; `scripts/test-args-vm.py` проверяет argv и default env.
-      Остаются heap и фиксация ABI v2.
+- [x] Process/SDK ABI v2: ZXFM запускает BASIC/ZX48/PLAYWAV с путём файла в
+      `argv[1]`; legacy `zx_basic_take_path`/`zx_spectrum_take_path`/
+      `zx_playwav_take_path` удалены, `zx_get_argv_string` читает отдельный
+      argv-элемент. `ZXOS_ABI_VERSION` повышен до 2; `zx_beep_us` перенесён с
+      конфликтовавшего номера 91 на 114. Проверено ZXFM/BASIC/ZX48/PLAYWAV
+      VM-тестами.
 - [x] Process slots: таблица увеличена с 4 до 8 слотов. `SLOTS.ELF`
       запускает семь `HELLO.ELF`-детей, `scripts/test-process-slots-vm.py`
       проверяет `/HOME/SLOTS.TXT` со значением `SPAWNED 7`.
@@ -515,6 +520,42 @@
       приоритетом, равные приоритеты обслуживаются round-robin. `PRIOTEST.ELF`
       проверяет default/self/inheritance/child/invalid; `scripts/test-priority-vm.py`
       проходит.
+- [x] Local PTY ownership: PTY создаёт и использует любой процесс-владелец,
+      а не только SSHD; `PTYTEST.ELF` создаёт PTY, запускает на нём дочерний
+      процесс, читает `CHILD-READY`, отправляет `Q`, ждёт exit status 7 и
+      закрывает PTY. `scripts/test-pty-vm.py` проходит.
+- [x] User heap: регион 11-12 MiB user window зарезервирован под page-granular
+      heap и stack; ELF-образы должны заканчиваться ниже 11 MiB. Добавлены
+      `zx_alloc`/`zx_free`, bitmap страниц в процессе, zeroed RW/NX страницы
+      и освобождение при exit. `HEAPTEST.ELF` проверяет allocation, isolation,
+      write/free/reuse и invalid; `scripts/test-heap-vm.py` проходит.
+- [x] IPC message channels: до восьми channel handles на процесс, наследование
+      handle-таблицы при `zx_spawn`, до восьми live-каналов и восьми сообщений
+      по 256 байт на канал, refcount и освобождение при close/exit. Добавлены
+      `ZX_SYS_CHANNEL_CREATE/SEND/RECEIVE/CLOSE` и SDK-функции; `IPCTEST.ELF`
+      обменивается `ping`/`pong` с ребёнком через унаследованный handle,
+      `scripts/test-ipc-vm.py` проходит.
+- [x] Blocking channel wait: `ZX_SYS_CHANNEL_WAIT` и `zx_channel_wait` с
+      poll (`0`), конечным timeout в тиках и `ZX_CHANNEL_WAIT_FOREVER`; send
+      будит ожидающих через сохранённый syscall frame, close/destroy
+      возвращает `-1`, timeout — `0`. `IPCTEST.ELF` проверяет blocking wake и
+      timeout, `scripts/test-ipc-vm.py` проходит.
+- [x] Nonblocking channel select: `ZX_SYS_CHANNEL_SELECT` (`115`) и
+      `zx_channel_select` принимают bitmask handles 1..8 и возвращают только
+      готовые биты без блокировки. `IPCTEST.ELF` проверяет пустой и готовый
+      subset, `scripts/test-ipc-vm.py` проходит.
+- [x] Stack ASLR и guard page: user stack выбирается из восьми page-offset
+      позиций в 64 KiB stack window, под окном остаётся guard page, heap
+      уменьшен до 960 KiB. `ASLRTEST.ELF` собирает адреса восьми дочерних
+      стеков через channel, проверяет диапазон/разнообразие и fault на guard
+      page; `scripts/test-aslr-vm.py` проходит.
+- [x] Stack protection: kernel и native user apps собраны с
+      `-fstack-protector-strong` и global guard; kernel guard инициализируется
+      в `entry.S` через CPUID/RDRAND до первого C-вызова, user runtime
+      инициализирует canary через `zx_random`. `SSPTEST.ELF` намеренно
+      переполняет stack buffer в ребёнке и проверяет exit status 1 от
+      `__stack_chk_fail`; `scripts/test-ssp-vm.py` проходит. UEFI loader
+      остаётся без stack protector.
 - [x] ZXFM F4 и legacy SDK: лимит whole-file вырос с 256 KiB до 2 MiB.
       F4-редактор использует буфер 2 MiB, `zx_read_file`/`zx_replace_file`
       принимают до 2 MiB, FAT16 staging-chain вынесена в static. Добавлен
@@ -641,31 +682,28 @@ ZX Fusion развивается одновременно как совреме�
 
 ### 3. Современная ОС: процессный ABI, приложения и файлы
 
-- [ ] **Process/SDK ABI v2.** argv/env, wait/join/kill, priority и восемь
-      process slots уже добавлены (см. «Сделано»); остаются минимальный общий
-      heap/allocator, передача аргументов из ZXFM и фиксация ABI v2
-      (`docs/SDK.md`, `docs/NETWORKING.md`).
 - [ ] **IPC.** Добавить базовые механизмы межпроцессного взаимодействия:
-      pipes/очереди сообщений и/или shared memory, а также наследование
-      handles между процессами; сейчас взаимодействие ограничено файлами и
-      сетевыми сокетами, а handles не наследуются при `zx_spawn`
-      (`docs/SDK.md`, `docs/NETWORKING.md`).
+      message channels, наследование handles, blocking wait и nonblocking
+      select уже добавлены (см. «Сделано»); остаются shared memory, blocking
+      multi-channel select/poll, потоковые pipes и capability/least-privilege
+      dispatch (`docs/SDK.md`, `docs/NETWORKING.md`).
 - [ ] **TTY и виртуальные консоли.** Ввести переиспользуемый TTY/console
       object: отдельные экранные ячейки, атрибуты, курсор, scrollback, очередь
       ввода и foreground-владелец. Привязать процесс к консоли и обобщить
-      текущий SSHD PTY вместо дублирования. Затем добавить несколько текстовых
-      виртуальных консолей и переключение `Ctrl+Alt+F1..F3`; shell на каждой
-      консоли сначала kernel-side, позже user-space. Графические консоли —
-      отдельный этап. Зависит от Process ABI v2 и users/permissions для
-      локального логина (`docs/TERMINAL.md`).
+      текущий PTY вместо дублирования; локальные PTY уже доступны любому
+      процессу (см. «Сделано»), но остаются byte-stream, а не экранными
+      консолями. Затем добавить несколько текстовых виртуальных консолей и
+      переключение `Ctrl+Alt+F1..F3`; shell на каждой консоли сначала
+      kernel-side, позже user-space. Графические консоли — отдельный этап.
+      Зависит от users/permissions для локального логина (`docs/TERMINAL.md`).
 - [ ] **Нативный терминальный мультиплексор (zxmux).** Не портировать tmux
       сейчас. Сделать нативный полноэкранный мультиплексор на console/PTY API:
       окна/панели, status line, prefix-клавиша, запуск и завершение дочерних
       процессов. Для панелей нужен либо ANSI-эмулятор поверх PTY, либо
       per-pane console/TTY (предпочтительно, чтобы работали ZXFM/BASIC/ZX48).
-      Зависит от TTY/VT; wait/join/kill/priority уже есть, остаётся
-      TTY-часть. Upstream tmux — долгосрочно, только после POSIX-слоя
-      (`docs/TERMINAL.md`).
+      Локальные PTY, wait/join/kill и priority уже есть; остаются TTY/VT и
+      ANSI/per-pane экранная часть. Upstream tmux — долгосрочно, только после
+      POSIX-слоя (`docs/TERMINAL.md`).
 - [ ] **ZXFM, shell и SFTP: оставшиеся ограничения больших файлов.**
       F4 editor и legacy SDK API подняты с 256 KiB до 2 MiB (см. «Сделано»);
       остаётся настоящий streaming для файлов больше 2 MiB. ZXFM F3,
@@ -701,7 +739,8 @@ ZX Fusion развивается одновременно как совреме�
       (`docs/NETWORKING.md`).
 - [ ] **SSH-функции.** Agent forwarding и дополнительные семейства
       алгоритмов/ключей (AES-GCM уже добавлен, см. «Сделано»); аргументы
-      `exec`/shell появятся после Process ABI v2 (`docs/NETWORKING.md`).
+      `exec`/shell ещё требуют реализации (Process ABI v2 завершён)
+      (`docs/NETWORKING.md`).
 - [ ] **Удалённая графика для PTY/SSH.** Сейчас ZX bitmap и ZXFM graphics
       calls fail for PTY-attached apps (`docs/NETWORKING.md`,
       `docs/FULL_VERIFICATION_RU.md`, G-02). Добавить удалённый
@@ -718,9 +757,10 @@ ZX Fusion развивается одновременно как совреме�
       администратор, а FAT16 не хранит права
       (`docs/NETWORKING.md`, `docs/FILESYSTEM.md`).
 - [ ] **Усиление безопасности.** SMEP/SMAP и W^X уже включены (см. «Сделано»).
-      Остаётся ASLR/KASLR/guard pages, capability/least-privilege политика
-      syscall, аудит и stack protection; добавить тесты и явно
-      задокументировать ограничения, если функция CPU недоступна.
+      Stack ASLR, guard page и stack canaries уже добавлены (см. «Сделано»);
+      остаются KASLR/полный ASLR для image/heap, capability/least-privilege
+      политика syscall, аудит и явное документирование ограничений, если
+      функция CPU недоступна.
 - [ ] **ACPI, питание и модель устройств.** ACPI RSDP/FADT/DSDT, `_S5`,
       PM1a/PM1b и reset register уже реализованы (см. «Сделано»). Остаётся
       suspend/resume, APIC timer, общая модель устройств/драйверов

@@ -1,5 +1,59 @@
 # Changelog
 
+## 2026-12-26 — Channel select
+
+- Add `ZX_SYS_CHANNEL_SELECT` (`115`) and `zx_channel_select`: a nonblocking bitmask query over channel handles 1..8.
+- Extend `IPCTEST.ELF` and `scripts/test-ipc-vm.py` with empty/ready select checks.
+
+## 2026-12-26 — Process/SDK ABI v2 freeze
+
+- Deliver BASIC, ZX48 and PLAYWAV startup paths through `argv[1]`; add `zx_get_argv_string` and remove the legacy `*_take_path` syscalls.
+- Move `zx_beep_us` from the colliding syscall number 91 to 114.
+- Bump `ZXOS_ABI_VERSION` to 2.
+- Make the ZX48/BASIC/PLAYWAV launch tests remove `/HOME/ZXFM.STA` from copied HOME images so persistent ZXFM state cannot select a different file.
+- Link `zx48_fdc.c` into the ZX48 audio and pulse-ROM host tests.
+
+## 2026-12-26 — ZXFM launches ELF applications
+
+- Enter on a `.ELF` file now spawns it as a foreground child, waits for exit status, resets the native console and redraws ZXFM.
+- F3 identifies ELF applications instead of opening them as text; F4 refuses to edit them.
+- Add `scripts/test-zxfm-elf-vm.py` covering a ZXFM-launched `.ELF` that writes its result file.
+
+## 2026-12-26 — Blocking channel wait
+
+- Add `ZX_SYS_CHANNEL_WAIT`/`zx_channel_wait` with poll, finite tick timeout and `ZX_CHANNEL_WAIT_FOREVER`.
+- Wake blocked processes through their saved syscall frame; channel close/destruction returns `-1`, timeout returns `0`.
+- Extend `IPCTEST.ELF` and `scripts/test-ipc-vm.py` with blocking wake and timeout checks.
+
+## 2026-12-26 — Stack canaries
+
+- Build the kernel and native apps with `-fstack-protector-strong` and a global stack guard.
+- Initialize the kernel guard in `entry.S` from CPUID/RDRAND before the first C call; initialize each user canary from `zx_random` in the runtime.
+- Add `SSPTEST.ELF` and `scripts/test-ssp-vm.py` for a deliberate stack overflow caught by `__stack_chk_fail`.
+
+## 2026-12-26 — Stack ASLR and guard page
+
+- Randomize each process's 32 KiB user stack across eight page offsets in a 64 KiB stack window.
+- Reserve a guard page below the stack window and shrink the user heap to 960 KiB; ELF images remain below 11 MiB.
+- Add `ASLRTEST.ELF` and `scripts/test-aslr-vm.py` covering stack diversity, window bounds and the guard-page fault.
+
+## 2026-12-26 — IPC message channels
+
+- Add per-process message-channel handles inherited by spawned children, with reference counting and exit cleanup.
+- Add `ZX_SYS_CHANNEL_CREATE/SEND/RECEIVE/CLOSE` and `zx_channel_*` SDK functions for queued 256-byte messages.
+- Add `IPCTEST.ELF` and `scripts/test-ipc-vm.py` covering inheritance, send/receive, child exit and close.
+
+## 2026-12-26 — User heap
+
+- Reserve 11-12 MiB of the user window for a page-granular anonymous heap and keep ELF images below 11 MiB.
+- Add `ZX_SYS_ALLOC`/`ZX_SYS_FREE`, `zx_alloc`/`zx_free`, a per-process page bitmap and zeroed writable non-executable pages.
+- Add `HEAPTEST.ELF` and `scripts/test-heap-vm.py` covering allocation, isolation, writes, free/reuse and invalid operations.
+
+## 2026-12-26 — Local process-owned PTYs
+
+- Allow any process to create, attach, exchange bytes with and close PTYs; ownership remains PID-checked, and SSHD uses the same layer.
+- Add `PTYTEST.ELF` and `scripts/test-pty-vm.py` covering child output, input, wait/exit status and close.
+
 ## 2026-12-25 — Process priorities
 
 - Add process priorities 0..7 with inheritance and direct-child updates through `zx_set_priority`/`zx_get_priority`.

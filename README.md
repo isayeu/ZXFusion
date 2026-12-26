@@ -16,9 +16,13 @@ runs through a three-channel PCM mixer together with a T-state-timed 1-bit
 beeper; without AC'97 the earlier single-voice PC-speaker fallback remains.
 Several peripherals and some ULA timing details are still missing; the 16K
 hardware modifier, +2A/+3 memory map, four-bank ROM boot and +3 floating-bus
-latch are now present. The modern-OS
-roadmap includes the remaining process ABI v2 items (a heap;
-argv/env, wait/join/kill, priority and eight slots are present), IPC, SMP/threads, user permissions,
+latch are now present. Process/SDK ABI v2 is complete: argv/env,
+wait/join/kill, priority, eight slots, a user heap and ZXFM argument handoff
+are present. The modern-OS roadmap continues with remaining IPC work (shared
+memory, blocking multi-channel wait/poll and richer handle dispatch; message
+channels, handle inheritance, blocking wait and nonblocking select are
+present),
+SMP/threads, user permissions,
 ACPI suspend/resume, APIC timer, security hardening and a richer storage
 stack. The local terminal, virtual-console and native-multiplexer plan is in
 [docs/TERMINAL.md](docs/TERMINAL.md); upstream tmux is deferred until a POSIX
@@ -43,8 +47,12 @@ beeper; без AC'97 остаётся прежний одноголосный PC
 `.SNA` для +3 всё ещё отсутствуют;
 +3 floating-bus latch
 и базовая точность ULA уже реализованы. В планах современной
-ОС — оставшиеся части process ABI v2 (heap; argv/env, wait/join/kill,
-priority и восемь слотов уже есть), IPC, SMP/потоки, права пользователей,
+Process/SDK ABI v2 завершён: argv/env, wait/join/kill, priority, восемь слотов,
+user heap и передача аргументов из ZXFM уже есть. Следующие вехи —
+оставшаяся часть IPC (shared memory, blocking multi-channel wait/poll и richer
+handle dispatch; message channels, наследование handles, blocking wait и
+nonblocking select уже есть), SMP/потоки,
+права пользователей,
 ACPI suspend/resume,
 таймер APIC, усиление безопасности и более развитый стек хранения. План
 локальных терминалов, виртуальных консолей и нативного мультиплексора —
@@ -75,11 +83,16 @@ an afterthought. The kernel and system services already provide protected ring-3
 processes, private address spaces, NX/read-only kernel pages, a preemptive
 scheduler, UEFI boot and PCI device discovery, a VFS with explicit mounts and
 process-owned streaming handles, AHCI/AC'97/E1000 drivers, DHCP-configured IPv4
-with on-link/default routes, TCP and an SSH server. The next modern-OS milestones
-are the remaining process ABI v2 items (argv/env, wait/join/kill, priority and
-eight slots are available; a heap remains), IPC, SMP/threads, user
-accounts and permissions, security hardening (ASLR/guard pages, capability/least-privilege policy),
-ACPI suspend/resume, APIC timer and device management, a modern filesystem
+with on-link/default routes, TCP and an SSH server. Process/SDK ABI v2 is
+complete (argv/env, wait/join/kill, priority, eight slots, a user heap and ZXFM
+argument handoff are available). The next modern-OS milestones are remaining
+IPC work (shared memory, blocking multi-channel wait/poll and richer handle
+dispatch; message channels, handle inheritance, blocking wait and nonblocking
+select are available), SMP/threads, user
+accounts and permissions, security hardening (stack ASLR and a guard page are
+present, as are kernel/user stack canaries; KASLR/full ASLR,
+capability/least-privilege policy and audit remain), ACPI suspend/resume,
+APIC timer and device management, a modern filesystem
 engine and production TCP reliability.
 
 Современная ОС — равноправная цель наряду с совместимостью Spectrum, а не
@@ -88,10 +101,14 @@ engine and production TCP reliability.
 вытесняющий планировщик, UEFI-загрузку и PCI-обнаружение устройств, VFS с
 явными точками монтирования и принадлежащими процессам потоковыми файловыми
 дескрипторами, драйверы AHCI/AC'97/E1000, DHCP-настроенный IPv4 с таблицей
-маршрутов, TCP и SSH-сервер. Следующие вехи современной ОС: оставшиеся части
-process ABI v2 (argv/env, wait/join/kill, priority и восемь слотов уже есть;
-heap), IPC, SMP/потоки, пользователи и права,
-усиление безопасности (ASLR/guard pages, capability/least-privilege policy),
+маршрутов, TCP и SSH-сервер. Process/SDK ABI v2 завершён (argv/env,
+wait/join/kill, priority, восемь слотов, user heap и передача аргументов из
+ZXFM). Следующие вехи современной ОС — оставшаяся часть IPC (shared memory,
+blocking multi-channel wait/poll и richer handle dispatch; message channels,
+наследование handles, blocking wait и nonblocking select уже есть), SMP/потоки,
+пользователи и права,
+усиление безопасности (stack ASLR, guard page и stack canaries уже есть;
+остаются KASLR/full ASLR, capability/least-privilege policy и аудит),
 ACPI suspend/resume, таймер APIC и управление устройствами, современный файловый
 движок и надёжный TCP.
 
@@ -114,6 +131,11 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
 - SMEP/SMAP when supported and W^X user mappings: ELF rejects W+X segments;
   SMAP user-memory access is confined to the syscall dispatch window, while
   interrupt and exception entry clears AC.
+- Per-process user-stack ASLR: eight stack locations are selected per spawn and
+  a guard page separates the 64 KiB stack window from the user heap.
+- Kernel and native apps are built with `-fstack-protector-strong` using a
+  global guard; the kernel guard is randomized before its first C call, and the
+  user runtime initializes its own canary from `zx_random` when available.
 - Shell commands: `help`, `ls`, `cat`, `df`, `cd`, `pwd`, `mkdir`, `rm`, `cp`,
   `mv`, `basic`, `zxfm`, `playwav`, `sshd`, `run`, `clear`, `mem`, `uptime`,
   `hostname`, `shutdown`, `poweroff`, and `reboot`. `cp` and `mv` replace an
@@ -130,7 +152,9 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   program; `CONTINUE` resumes it.
 - `ZXFM`, a two-panel file manager with navigation, BASIC open/view/edit,
   copy, move, directory creation, marking, and delete operations. Panel paths,
-  selections and marks persist between sessions in `/HOME/ZXFM.STA`.
+  selections and marks persist between sessions in `/HOME/ZXFM.STA`. Enter also
+  runs `.ELF` applications as a foreground child and redraws ZXFM after the
+  child exits.
 - `PLAYWAV` plays integer and IEEE-float PCM WAV (8/16/24/32-bit PCM,
   32-bit float, WAVE_FORMAT_EXTENSIBLE), Ogg Vorbis (1-8 channels, 8-192 kHz,
   same-format chained links, downmixed to mono) and compiled STC Sound Tracker
@@ -261,7 +285,9 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   cut/copy/paste. Run `python3 scripts/test-zxfm-marks-vm.py` for mark and
   session persistence in `/HOME/ZXFM.STA`. Run
   `python3 scripts/test-zxfm-syntax-vm.py` for BASIC syntax
-  highlighting in `.BAS` files.
+  highlighting in `.BAS` files. Run
+  `python3 scripts/test-zxfm-elf-vm.py` for Enter launching an `.ELF`
+  application from the file list.
 - Run `python3 scripts/test-shell-overwrite-vm.py` for local shell `cp`/`mv`
   replacement of existing destination files; `scripts/sshd-check.py` checks the
   same commands through OpenSSH.
@@ -277,6 +303,16 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   direct-child `kill` and result queuing.
 - Run `python3 scripts/test-priority-vm.py` for default/self/child priority
   values, inheritance and invalid arguments.
+- Run `python3 scripts/test-pty-vm.py` for local process-owned PTYs: child
+  output, input, wait/exit status and close.
+- Run `python3 scripts/test-heap-vm.py` for page-granular user heap allocation,
+  isolation, free/reuse and invalid operations.
+- Run `python3 scripts/test-ipc-vm.py` for inherited message channels,
+  blocking wait, timeout, select, parent/child send/receive and channel close.
+- Run `python3 scripts/test-aslr-vm.py` for stack randomization, stack-window
+  validation and the guard-page fault.
+- Run `python3 scripts/test-ssp-vm.py` for a user stack-buffer overflow caught
+  by the stack canary and reported as child exit status 1.
 - Run `make test-playwav` for the PLAYWAV WAV formats (PCM 8/16/24/32-bit,
   float and extensible). Run `make test-zx48-interrupts test-zx48-tap-stream
   test-basic-numeric test-zx48-plus3 test-zx48-timing test-zx48-floating-bus
@@ -286,10 +322,18 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   `make test-z80-reference` for
   all six Z80 reference suites, including strict flags and MEMPTR. The MIT
   `z80test` fixtures are under `tests/fixtures/z80test/`.
+- Process-owned message channels: up to eight handles per process, inherited
+  by children, eight 256-byte messages per channel, and `zx_channel_wait` with
+  finite tick timeout or `ZX_CHANNEL_WAIT_FOREVER`; `zx_channel_select` reports
+  the ready subset of a handle bitmask without blocking.
 - Native process calls: `zx_spawn`, `zx_spawn_args`, `zx_yield`, `zx_sleep`,
   `zx_wait`, `zx_kill`, `zx_set_priority`, `zx_get_priority`,
-  `zx_exit_status`, `zx_get_argv`, and `zx_get_env`; each process has an
-  independent address space, stack, argv vector and environment vector.
+  `zx_exit_status`, `zx_alloc`, `zx_free`, `zx_get_argv`,
+  `zx_get_argv_string`, `zx_get_env`,
+  `zx_channel_create`, `zx_channel_send`, `zx_channel_receive`, and
+  `zx_channel_close`, plus `zx_channel_wait` and `zx_channel_select`; each
+  process has an independent address space, stack, argv vector, environment
+  vector, anonymous heap region and inherited IPC channel handles.
 
 See [filesystem layout](docs/FILESYSTEM.md), [architecture direction](docs/ARCHITECTURE.md), [local terminal plan](docs/TERMINAL.md), [BASIC compatibility](docs/BASIC_COMPATIBILITY.md), [ZX48 runtime](docs/ZX48_RUNTIME.md), [SDK](docs/SDK.md), [ZXFM guide](docs/ZXFM.md), and the [complete verification protocol (Russian)](docs/FULL_VERIFICATION_RU.md) for details and current limitations.
 
@@ -436,6 +480,17 @@ successful count to `/HOME/SLOTS.TXT`.
 kills a sleeping child and writes its checks to `/HOME/WAIT.TXT`.
 `RUN /USR/BIN/PRIOTEST.ELF` exercises priority inheritance, direct-child
 priority changes and writes its checks to `/HOME/PRIO.TXT`.
+`RUN /USR/BIN/PTYTEST.ELF` creates a local PTY, runs itself on it, exchanges
+text and writes its checks to `/HOME/PTY.TXT`.
+`RUN /USR/BIN/HEAPTEST.ELF` exercises the user heap and writes its checks to
+`/HOME/HEAP.TXT`.
+`RUN /USR/BIN/IPCTEST.ELF` creates an inherited message channel, blocks in
+`zx_channel_wait`, exchanges `ping`/`pong`, checks timeout and select and
+writes its checks to `/HOME/IPC.TXT`.
+`RUN /USR/BIN/ASLRTEST.ELF` samples child stack addresses, checks the guard
+page and writes its checks to `/HOME/STACK.TXT`.
+`RUN /USR/BIN/SSPTEST.ELF` overflows a child stack buffer and writes the
+canary result to `/HOME/SSP.TXT`.
 
 Run `ip -c a` (or `net`) to show the emulated adapter's MAC and current
 DHCP/static IPv4 configuration, `ip route` to show the routes, or

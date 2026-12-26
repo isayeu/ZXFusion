@@ -1,6 +1,7 @@
 # Local terminals, virtual consoles and multiplexing
 
-Status: design note. No implementation is scheduled by this document alone.
+Status: design note. Local process-owned PTYs exist; the reusable TTY/console
+object, virtual consoles and `zxmux` remain unimplemented.
 
 ## Decision
 
@@ -19,10 +20,17 @@ after a POSIX compatibility layer exists.
 - The kernel shell is kernel-side and owns one global text console.
 - The local console is line-oriented (`zx_write` plus native full-screen
   drawing calls); it does not interpret general ANSI/terminal escape streams.
-- SSHD already has per-session PTY objects, input/output rings, terminal
-  ownership and `zx_spawn_pty`.
+- PTY objects are process-owned: any process can create one, attach a child
+  with `zx_spawn_pty_args`, exchange bytes and close it. SSHD uses the same
+  input/output rings and ownership model.
 - Processes have independent address spaces, argv, environment, eight slots and
   a preemptive scheduler.
+- The 11-12 MiB part of the user window contains a 960 KiB page-granular
+  anonymous heap and a 64 KiB stack window with per-process stack ASLR and a
+  guard page; ELF images fit below 11 MiB.
+- Process-owned message channels with inherited handles, blocking wait and
+  nonblocking select provide bounded IPC for a future user-space shell or
+  multiplexer control path.
 - Full-screen native applications use the console/graphics APIs. PTY-attached
   applications deliberately cannot use those APIs.
 
@@ -32,7 +40,8 @@ after a POSIX compatibility layer exists.
   input queue and foreground owner are not per-session state.
 - Console, keyboard and graphics APIs are global rather than scoped to the
   current process's console.
-- PTY creation is restricted to SSHD and has no local multiplexer owner.
+- PTY streams are not yet screen consoles: there is no per-pane screen buffer,
+  ANSI emulation or foreground process group.
 - Wait/join/kill, exit status and priorities are available; a process-group/
   job-control model is not.
 - No ANSI/terminal emulation on the local console.
@@ -85,11 +94,13 @@ application port.
 
 1. Introduce a reusable TTY/console object and per-process console ownership;
    generalize the existing SSHD PTY state instead of duplicating it.
-2. Allow a local multiplexer to own PTYs and attach spawned processes.
+2. Local multiplexer PTY ownership is available; use it while generalizing the
+   PTY state into the reusable TTY object.
 3. Add text virtual consoles with keyboard switching, or the native `zxmux`
    screen and key bindings, on top of the console object.
 4. Move or clone the shell per console. A user-space shell per console is the
-   cleaner long-term model and depends on Process ABI v2.
+   cleaner long-term model; Process ABI v2 now provides its process and argv
+   foundation.
 5. Use the available `wait`/`join`/`kill`/priority support and enough process
    slots for local shells, SSH sessions and applications.
 6. Add users, permissions and local login/getty before treating consoles as
