@@ -16,6 +16,7 @@
 #define HISTORY_SLOT_SIZE 2048u
 #define HISTORY_SLOT_CHECKSUM 2044u
 #define SSHD_LOG_CAPACITY 4096u
+#define CONSOLE_KEY_COMPLETE 0x11cu
 
 typedef unsigned short zx_u16;
 
@@ -146,7 +147,7 @@ typedef struct {
     zx_graphics *graphics;
     zx_u32 row;
     zx_u32 prompt_row;
-    zx_tty_editor input;
+    zx_tty tty;
     char draft[96];
     unsigned int draft_offset;
     char cwd[64];
@@ -175,9 +176,9 @@ static zx_console consoles[ZX_CONSOLE_LIMIT];
 static zx_console *active_console = &consoles[0];
 #define console_y (active_console->row)
 #define prompt_y (active_console->prompt_row)
-#define input_line (active_console->input.line)
-#define input_length (active_console->input.length)
-#define input_cursor (active_console->input.cursor)
+#define input_line (active_console->tty.editor.line)
+#define input_length (active_console->tty.editor.length)
+#define input_cursor (active_console->tty.editor.cursor)
 #define history_draft (active_console->draft)
 #define history_offset (active_console->draft_offset)
 #define current_directory (active_console->cwd)
@@ -5152,8 +5153,8 @@ static void console_init(const zx_boot_info *boot) {
         consoles[i].graphics = 0;
         consoles[i].row = CONSOLE_CONTENT_TOP;
         consoles[i].prompt_row = console_height - 48;
-        zx_tty_editor_reset(&consoles[i].input);
-        consoles[i].input.active = 1;
+        zx_tty_init(&consoles[i].tty);
+        consoles[i].tty.editor.active = 1;
         consoles[i].draft[0] = '\0';
         consoles[i].draft_offset = 0;
         consoles[i].cwd[0] = '/';
@@ -6817,16 +6818,15 @@ static void shell_complete_input(void) {
     console_refresh_input();
 }
 
-static void keyboard_handle(unsigned char scan) {
-    if ((scan & 0x7f) == 0x0f) {
-        if ((scan & 0x80) == 0) shell_complete_input();
+static void console_handle_key(int ch) {
+    if (ch == CONSOLE_KEY_COMPLETE) {
+        shell_complete_input();
         return;
     }
-    int ch = keyboard_translate_scancode(scan);
     if (ch == '\0') return;
     if (console_scrollback_key(ch)) return;
     if (ch == '\b') {
-        (void)zx_tty_editor_backspace(&active_console->input);
+        (void)zx_tty_editor_backspace(&active_console->tty.editor);
         history_offset = 0;
         history_copy(history_draft, input_line);
         console_refresh_input();
@@ -6841,7 +6841,7 @@ static void keyboard_handle(unsigned char scan) {
             if (input_line[i] >= 'A' && input_line[i] <= 'Z')
                 input_line[i] = (char)(input_line[i] - 'A' + 'a');
         run_command();
-        zx_tty_editor_clear(&command_console->input);
+        zx_tty_editor_clear(&command_console->tty.editor);
         console_prompt();
         return;
     }
@@ -6854,27 +6854,27 @@ static void keyboard_handle(unsigned char scan) {
         return;
     }
     if (ch == ZX_KEY_LEFT) {
-        (void)zx_tty_editor_left(&active_console->input);
+        (void)zx_tty_editor_left(&active_console->tty.editor);
         console_refresh_input();
         return;
     }
     if (ch == ZX_KEY_RIGHT) {
-        (void)zx_tty_editor_right(&active_console->input);
+        (void)zx_tty_editor_right(&active_console->tty.editor);
         console_refresh_input();
         return;
     }
     if (ch == ZX_KEY_HOME) {
-        (void)zx_tty_editor_home(&active_console->input);
+        (void)zx_tty_editor_home(&active_console->tty.editor);
         console_refresh_input();
         return;
     }
     if (ch == ZX_KEY_END) {
-        (void)zx_tty_editor_end(&active_console->input);
+        (void)zx_tty_editor_end(&active_console->tty.editor);
         console_refresh_input();
         return;
     }
     if (ch == ZX_KEY_DELETE) {
-        if (zx_tty_editor_delete(&active_console->input)) {
+        if (zx_tty_editor_delete(&active_console->tty.editor)) {
             history_offset = 0;
             history_copy(history_draft, input_line);
         }
@@ -6882,11 +6882,18 @@ static void keyboard_handle(unsigned char scan) {
         return;
     }
     if (ch < 32 || ch > 126) return;
-    if (!zx_tty_editor_insert(&active_console->input, (unsigned char)ch))
+    if (!zx_tty_editor_insert(&active_console->tty.editor, (unsigned char)ch))
         return;
     history_offset = 0;
     history_copy(history_draft, input_line);
     console_refresh_input();
+}
+
+static void console_tty_poll(void) {
+    if (!console_ready) return;
+    int ch;
+    while ((ch = zx_tty_input_get(&active_console->tty)) >= 0)
+        console_handle_key(ch);
 }
 
 static void console_handle_switch_scancode(unsigned char scan) {
@@ -7151,7 +7158,17 @@ void kernel_main(zx_boot_info *boot) {
         unsigned char scan;
         while (keyboard_pop_scancode(&scan)) {
             console_handle_switch_scancode(scan);
-            keyboard_handle(scan);
+            if ((scan & 0x7f) == 0x0f) {
+                if ((scan & 0x80) == 0)
+                    (void)zx_tty_input_put(&active_console->tty,
+                                           CONSOLE_KEY_COMPLETE);
+            } else {
+                int key = keyboard_translate_scancode(scan);
+                if (key != '\0')
+                    (void)zx_tty_input_put(&active_console->tty,
+                                           (unsigned short)key);
+            }
+            console_tty_poll();
         }
         net_poll();
         if (sshd_autostart_pending) {

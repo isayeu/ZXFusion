@@ -2,6 +2,10 @@
 
 ## Сделано
 
+- [x] Перевести локальную консоль на per-console `zx_tty` input path: каждая
+      из трёх консолей владеет `zx_tty`, клавиатурные события попадают в её
+      input queue, shell разбирает их через общий line editor. Остаётся
+      queued output path.
 - [x] Вынести общий TTY core: `src/kernel/tty.[ch]` с input/output rings,
       line editor/echo; `zx_pty` теперь содержит `zx_tty`, локальная консоль
       использует общий line editor. Добавлен host-тест `make test-tty-editor`.
@@ -803,8 +807,7 @@ ZX Fusion развивается одновременно как совреме�
       теперь per-console, alternate shell screen восстанавливается после
       полноэкранных приложений, graphics/full-screen input state теперь
       per-console, но shell loop общий. Остаются user-space shell,
-      графические консоли, перевод локальной консоли на полный queued TTY path
-      и per-console очереди ввода-вывода. Зависит от
+      графические консоли, queued output path локальной консоли. Зависит от
       users/permissions для локального логина (`docs/TERMINAL.md`).
 - [ ] **Нативный терминальный мультиплексор (zxmux).** Не портировать tmux
       сейчас. Сделать нативный полноэкранный мультиплексор на console/PTY API:

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-26 — Per-console TTY input
+
+- Give each text virtual console its own `zx_tty` object and queued input path.
+- Route local keyboard events through the per-console TTY queue into the shared line editor.
+- Keep local console output on the existing direct renderer for now.
+
 ## 2026-12-26 — Reusable TTY core
 
 - Add `src/kernel/tty.[ch]` with input/output rings, line editing, echo and ownership flags.
