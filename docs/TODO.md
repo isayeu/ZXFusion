@@ -2,12 +2,17 @@
 
 ## Сделано
 
+- [x] Вынести сторонние Spectrum-ассеты в optional external corpus: ROM-образы,
+      игры, аудио, +3-диски и golden-кадры находятся в игнорируемом `external/`,
+      `scripts/run-qemu.sh` подмешивает `external/vdisk`, а тесты при отсутствии
+      файлов печатают `SKIP`. В core `vdisk/` остались только проектные и
+      сгенерированные фикстуры.
 - [x] Реализовать корректную модель Q для SCF/CCF и аппаратных X/Y-флагов.
 - [x] Исправить MEMPTR/WZ, флаги block-I/O, дублирующиеся IM и undefined ED-NOP.
 - [x] Прогнать все шесть suites `z80test` и interrupt-регрессии.
 - [x] Прогнать host-side TAP-регрессии и прямую загрузку реальных TAP в VM.
 - [x] Добавить `ZXDIAG.TAP`, `ZQLOAD48.TAP`, `ZQLOAD128.TAP` и записать
-      источники и лицензии в `vdisk/TAP_SOURCES.TXT`.
+      источники и лицензии в `external/README.md`.
 - [x] Добавить FAT16 LFN lookup с сохранением коротких 8.3-имён.
 - [x] Добавить `test-z80-memory-wait` для адресов callback и учёта `cyc`/`bus_cyc`.
 - [x] Разнести фазовый счётчик по M-циклам: opcode fetch — 4T, data cycle — 3T;
@@ -111,9 +116,9 @@
 - [x] Подключить AC'97 completion IRQ: PCI IRQ11 разблокируется через PIC,
       stream status очищается write-one-to-clear, а свежая VM подтвердила
       `AC97 PCM completion IRQ received` без IRQ storm.
-- [x] Добавить внешний PCM smoke-test fixture `vdisk/PCMTEST.WAV`: CC0,
+- [x] Добавить внешний PCM smoke-test fixture `external/vdisk/PCMTEST.WAV`: CC0,
       44.1 kHz/16-bit stereo, источник и SHA-256 зафиксированы в
-      `vdisk/TAP_SOURCES.TXT`.
+      `external/README.md`.
 - [x] Сделать ZXFM устойчивым к открытию бинарного PCM-файла: `.WAV` и `.OGG`
       показываются как аудиофикстуры вместо ошибочного `FILE READ FAILED`.
 - [x] Добавить `PLAYWAV.ELF` и команду `PLAYWAV`: потоковое чтение WAV,
@@ -334,11 +339,11 @@
 - [x] License-cleared game corpus: добавлен MIT-снимок `ZXDINO.Z80`
       (ZX Dino); `scripts/test-zx48-zxdino-vm.py` проверяет GAME OVER,
       титульный экран, self-playing DEMO и PC-speaker PCM. Golden-сообщения и
-      полные кадры лежат в `tests/fixtures/zx48-golden/ZXDINO_*.PPM`.
+      полные кадры лежат в `external/golden/ZXDINO_*.PPM`.
 - [x] License-cleared TAP corpus: добавлен MIT-TAP `ZXSNAKE.TAP` (zxSnake);
       `scripts/test-zx48-zxsnake-vm.py` проверяет меню, прохождение QAOP без
       ввода до GAME OVER, возврат в меню и PC-speaker PCM. Golden-кадры:
-      `tests/fixtures/zx48-golden/ZXSNAKE_MENU.PPM` и `ZXSNAKE_OVER.PPM`.
+      `external/golden/ZXSNAKE_MENU.PPM` и `ZXSNAKE_OVER.PPM`.
 - [x] STC Sound Tracker: портирован MIT-плеер ReVerieTracker
       (`stcformat`/`stcengine`) в `src/user/stc_player.c`; PLAYWAV играет
       `.STC` через существующий AY-микшер и AC'97, ZXFM открывает их по Enter.
@@ -737,13 +742,15 @@ ZX Fusion развивается одновременно как совреме�
 - [ ] **Корпус машинного кода и игр.** Собрать лицензионно чистый набор
       TAP/SNA/Z80-программ с эталонными экранными/аудио кадрами и
       автоматизированным полным проходом; добавить ROM/peripheral conformance
-      checks для 48K/128K/+2. `RTYPE.TAP` не имеет документированной лицензии
-      и не может входить в публикуемый корпус без подтверждения прав.
+      checks для 48K/128K/+2. `external/vdisk/RTYPE.TAP` не имеет
+      документированной лицензии и не может входить в публикуемый корпус без
+      подтверждения прав.
       QMP-ввод, TAP-аудит, причины CHECKSUM и влияние профиля Cursor на
       вступление разобраны (см. «Сделано»). Для локального RTYPE остаются
       полный проход и звук; fast-start SNA и рабочий набор QAOP+Space уже
       проверены (см. «Сделано»). Для Z80DEMO добавлен golden-frame тест, а
-      Fuller Box получил host/VM-проверки. Лицензионный корпус начат:
+      Fuller Box получил host/VM-проверки. Внешний корпус вынесен в
+      `external/` и описан в `external/README.md`; в нём
       `ZXDINO.Z80` (MIT, Z80) проверяется `scripts/test-zx48-zxdino-vm.py`
       (GAME OVER, титульный экран, self-playing DEMO, beeper), а
       `ZXSNAKE.TAP` (MIT, TAP) — `scripts/test-zx48-zxsnake-vm.py`

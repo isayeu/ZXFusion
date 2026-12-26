@@ -197,8 +197,8 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   including track formatting on an existing DSK geometry; a `.DSK` path boots
   `PLUS3.ROM` with the disk attached, and writable images are committed when
   ZX48 exits. `RUN ZX48` starts it; press Enter for
-  `Z80DEMO.TAP`, enter `ROM`, `ROM128`, `ROMPLUS2`, or `ROMPLUS3` to boot the
-  bundled Spectrum ROM, enter `TAPE` for direct ROM file-block loading, or an
+  `Z80DEMO.TAP`, enter `ROM`, `ROM128`, `ROMPLUS2`, or `ROMPLUS3` to boot a
+  Spectrum ROM from the optional external corpus, enter `TAPE` for direct ROM file-block loading, or an
   absolute file path. Explicit `PULSE`/`TZX` commands opt into waveform loading
   for custom EAR loaders; direct TAP files keep the fast file-block path.
   Escape or
@@ -273,7 +273,7 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   screen with `tests/fixtures/zx48-golden/Z80DEMO.PPM`.
 - Run `python3 scripts/test-zx48-rom-vm.py` to boot `48.ROM`, `ROM16`,
   `128.ROM`, `PLUS2.ROM` and `PLUS3.ROM` and compare their normalized boot screens with
-  `tests/fixtures/zx48-golden/ROM48.PPM`, `ROM128.PPM`, `ROMPLUS2.PPM` and
+  `external/golden/ROM48.PPM`, `ROM128.PPM`, `ROMPLUS2.PPM` and
   `ROMPLUS3.PPM` (`ROM16` reuses the 48K golden; 5 cases). `make test-zx48-plus3` checks the paging and FDC-port decode
   helpers, `make test-zx48-timing` checks the 48K/128K/+3 contention windows
   and INT pulses, `python3 scripts/test-zx48-plus3-vm.py` runs the
@@ -282,14 +282,14 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   `.Z80` snapshot through F6 and the path loader, and
   `python3 scripts/test-zx48-16k-vm.py` checks the 16K hardware-modifier
   diagnostic. `make test-zx48-fdc` checks the uPD765A/DSK host model, and
-  `python3 scripts/test-zx48-fdc-vm.py` boots +3 with the license-cleared
+  `python3 scripts/test-zx48-fdc-vm.py` boots +3 with the optional external
   `HELLO.DSK`, loads `HELLO.BAS`, saves `COPY.BAS` and runs `FORMAT "A:"`,
   verifying the golden screens, the formatted 0xE5 image and `/HOME` disk
   persistence.
-- Run `python3 scripts/test-zx48-zxdino-vm.py` for the license-cleared ZX Dino
-  corpus entry (`ZXDINO.Z80`, MIT); it checks GAME OVER, title, the self-playing
+- Run `python3 scripts/test-zx48-zxdino-vm.py` for the ZX Dino entry
+  (`ZXDINO.Z80`, MIT) in the optional external corpus; it checks GAME OVER, title, the self-playing
   demo and non-silent PC-speaker audio. `python3 scripts/test-zx48-zxsnake-vm.py`
-  loads the MIT `ZXSNAKE.TAP`, selects QAOP, checks menu/GAME OVER/menu and
+  loads the MIT `ZXSNAKE.TAP` from the external corpus, selects QAOP, checks menu/GAME OVER/menu and
   captures PC-speaker audio.
 - Run `python3 scripts/test-zxfm-editor-vm.py` for the ZXFM F4 text editor:
   open `EDIT.TXT` in `/HOME`, append text and a second line, save with F2,
@@ -412,6 +412,24 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
 
 See [filesystem layout](docs/FILESYSTEM.md), [architecture direction](docs/ARCHITECTURE.md), [local terminal plan](docs/TERMINAL.md), [BASIC compatibility](docs/BASIC_COMPATIBILITY.md), [ZX48 runtime](docs/ZX48_RUNTIME.md), [SDK](docs/SDK.md), [CPU feature fallbacks](docs/CPU_FEATURES.md), [ZXFM guide](docs/ZXFM.md), and the [complete verification protocol (Russian)](docs/FULL_VERIFICATION_RU.md) for details and current limitations.
 
+## Optional external Spectrum corpus / Опциональный внешний корпус Spectrum
+
+The core repository contains project-owned and generated fixtures only.
+Third-party Spectrum ROMs, games, audio samples, +3 disk images and golden
+frames are kept in an ignored external corpus, by default `external/`; see
+[`external/README.md`](external/README.md) for the expected layout, sources and
+terms. `scripts/run-qemu.sh` overlays `external/vdisk/` into `/MNT/VDISK` when
+the default `vdisk/` directory is used. Tests that require missing external
+files print `SKIP:` and exit successfully.
+
+Ядро репозитория содержит только проектные и сгенерированные фикстуры.
+Сторонние Spectrum ROM-образы, игры, аудио, образы дисков +3 и эталонные кадры
+вынесены в игнорируемый внешний корпус, по умолчанию `external/`; состав,
+источники и условия описаны в [`external/README.md`](external/README.md).
+При использовании стандартного `vdisk/` скрипт `scripts/run-qemu.sh`
+подмешивает `external/vdisk/` в `/MNT/VDISK`. Если нужного внешнего файла нет,
+тесты печатают `SKIP:` и завершаются успешно.
+
 ## Build and run / Сборка и запуск
 
 Requirements: `make`, Clang/LLVM (`clang`, `lld`, `lld-link`, `llvm-objcopy`),
@@ -456,7 +474,8 @@ captured samples.
 The test needs free VM ports and uses the development `zx` account. Generated
 fixtures, captures and results are stored in `build/pcm-vm-test/`.
 `ZXFUSION_VDISK_DIR` selects an alternative host directory for the read-only
-VDISK snapshot, allowing tests without replacing the bundled audio sample.
+VDISK snapshot, allowing tests without replacing the optional external audio
+sample.
 Run `python3 scripts/test-playwav-ogg-vm.py` to check Ogg Vorbis playback,
 the host reference decoder and ZXFM's OGG launch path; it uses the synthetic
 `vdisk/OGGTEST.OGG`, `vdisk/OGG48.OGG`, `vdisk/OGG8K.OGG`,
@@ -503,7 +522,7 @@ copying from it to the boot disk is supported, while moving or deleting files
 there is not. Copy and move destinations must be new filenames, not existing
 directories. Copies use 4 KiB chunks and support files larger than 32 KiB.
 
-The bundled synthetic STC module is a quick player check:
+The project-owned synthetic STC module is a quick player check:
 
 ```text
 PLAYWAV /MNT/VDISK/STCDEMO.STC
@@ -605,15 +624,17 @@ replace the interactive VM checks in [FULL_VERIFICATION_RU.md](docs/FULL_VERIFIC
 - `src/abi/` — syscall and key-code definitions
 - `etc/` — default guest system configuration (for example `NETWORK.CFG`)
 - guest root filesystem — `/BOOT`, `/USR/BIN`, `/ETC`, `/HOME`, `/MNT`, `/TMP`, and `/VAR`
-- `vdisk/` — BASIC samples and files copied to the guest `/MNT/VDISK`
+- `vdisk/` — project-owned BASIC samples and generated fixtures for the guest `/MNT/VDISK`
+- `external/` — optional ignored third-party Spectrum corpus (see its README)
 - `docs/` — compatibility, API, and application documentation
-- `tests/fixtures/` — small filesystem-manager fixtures
+- `tests/fixtures/` — project-owned test fixtures
 - `scripts/` — image creation and QEMU launch scripts
 - `AUTHORS` — project author and maintainer
 
-The original `3DGOLF.BAS` listing is not distributed in this repository because
-its redistribution license is not specified. The interpreter compatibility
-work can be reviewed and built without that listing.
+The original `3DGOLF.BAS` listing is not distributed in the core repository
+because its redistribution license is not specified; a local copy belongs in
+the external corpus. The interpreter compatibility work can be reviewed and
+built without that listing.
 
 ## Project status / Статус проекта
 
@@ -625,14 +646,15 @@ a remote shell limited to its built-in command set.
 The 48K/128K/+2 snapshot runtime does not yet provide complete Spectrum
 hardware compatibility; additional peripherals and remaining ULA timing work
 remain in development. The +2A/+3 memory map, four ROM banks, paging ports,
-uPD765A controller and DSK support are implemented, and the bundled
+uPD765A controller and DSK support are implemented, and the optional external
 `PLUS3.ROM` boots. The +3 gate-array floating bus is modeled as a retained bus
 latch.
 +2A/+3 `.Z80` snapshots restore all eight RAM banks plus ports `0x7FFD` and
 `0x1FFD`; SNA has no field for `0x1FFD`, so +2A/+3 snapshots are `.Z80` only.
 The gate-array contention model uses banks 4-7, the 1/0/7/6/5/4/3/2 pattern, a
 129-T-state window, and MREQ-only gating. Original
-+2 snapshots use hardware mode 12 and the bundled `PLUS2.ROM` image. `.SNA`
++2 snapshots use hardware mode 12 and the `PLUS2.ROM` image from the optional
+external corpus. `.SNA`
 cannot identify whether a 128K image came from a +2, so 128K SNA files use
 `128.ROM`.
 The modern-OS track is equally active: SMP/threads, user permissions,
@@ -682,25 +704,27 @@ controller is based on the zlib-licensed `upd765.h` from
 [`src/user/upd765.h`](src/user/upd765.h) with its notice retained. The
 +3DOS test disk is `hello.dsk` from
 [ha1tch/plus3](https://github.com/ha1tch/plus3) at commit
-`b7eeb82ecd492e9a7ceb9a21a0a239862a8d5c13`, shipped as
-[`tests/fixtures/plus3/HELLO.DSK`](tests/fixtures/plus3/HELLO.DSK) under
+`b7eeb82ecd492e9a7ceb9a21a0a239862a8d5c13`, expected as
+`external/plus3/HELLO.DSK` under
 Apache-2.0; its license is in
 [`tests/fixtures/plus3/LICENSE`](tests/fixtures/plus3/LICENSE) and its
 provenance is in [`docs/PLUS3_DISK_LICENSE.md`](docs/PLUS3_DISK_LICENSE.md).
-The MIT-licensed ZX
-Dino game fixture is documented in
+The MIT-licensed ZX Dino and ZX Snake corpus fixtures are documented in
 [`docs/ZXDINO_LICENSE.md`](docs/ZXDINO_LICENSE.md) and
-[`docs/ZXSNAKE_LICENSE.md`](docs/ZXSNAKE_LICENSE.md). The bundled original
-Spectrum ROM images have [separate redistribution terms](docs/ROM_LICENSE.md)
-and are not MIT-licensed. The bundled fixed-point Ogg Vorbis decoder is Tremor
+[`docs/ZXSNAKE_LICENSE.md`](docs/ZXSNAKE_LICENSE.md); both are part of the
+optional external corpus. The original Spectrum ROM images have
+[separate redistribution terms](docs/ROM_LICENSE.md) and are not MIT-licensed.
+The vendored fixed-point Ogg Vorbis decoder is Tremor
 and its framing/bitreader is libogg; both are BSD-licensed. Their notices are
 preserved in [`src/user/ogg/COPYING`](src/user/ogg/COPYING) and
 [`src/user/ogg/COPYING.libogg`](src/user/ogg/COPYING.libogg). Other third-party
-materials are excluded unless their redistribution terms are documented. The
-local [`vdisk/RTYPE.TAP`](vdisk/RTYPE.TAP) game fixture and
-[`vdisk/ACDC_Variations.stc`](vdisk/ACDC_Variations.stc) Sound Tracker module
-have no documented redistribution terms in this repository and are not part of
-the license-cleared corpus.
+materials are excluded from the core repository unless their redistribution
+terms are documented. The
+local [`external/vdisk/RTYPE.TAP`](external/vdisk/RTYPE.TAP) game fixture and
+[`external/vdisk/ACDC_Variations.stc`](external/vdisk/ACDC_Variations.stc)
+Sound Tracker module have no documented redistribution terms in this repository
+and are not part of the license-cleared corpus. See
+[`external/README.md`](external/README.md) for the full external asset list.
 
 ### Persistent user disk
 

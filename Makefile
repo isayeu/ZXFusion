@@ -4,6 +4,7 @@ LLD_LINK ?= lld-link
 LD_LLD ?= ld.lld
 LLVM_OBJCOPY ?= llvm-objcopy
 BUILD_DIR := build
+CORPUS_DIR ?= external
 EFI_BOOT_DIR := $(BUILD_DIR)/esp/EFI/BOOT
 EFI_APP := $(EFI_BOOT_DIR)/BOOTX64.EFI
 KERNEL_ELF := $(BUILD_DIR)/kernel.elf
@@ -197,12 +198,19 @@ test-z80-io-wait:
 
 .PHONY: test-zx48-tap-stream
 test-zx48-tap-stream:
-	@mkdir -p $(BUILD_DIR)
-	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
-		-Isrc/user -Isrc/user/include tests/zx48-tap-stream.c \
-		src/user/zx48_tap.c src/user/zx48_tap_stream.c -Wl,--gc-sections \
-		-o $(BUILD_DIR)/test-zx48-tap-stream
-	$(BUILD_DIR)/test-zx48-tap-stream
+	@if [ ! -f "$(CORPUS_DIR)/vdisk/48.ROM" ] || \
+	    [ ! -f "$(CORPUS_DIR)/vdisk/128.ROM" ] || \
+	    [ ! -f "$(CORPUS_DIR)/vdisk/PLUS2.ROM" ] || \
+	    [ ! -f "$(CORPUS_DIR)/vdisk/PLUS3.ROM" ]; then \
+		echo "SKIP: optional ZX48 ROMs are missing from $(CORPUS_DIR)/vdisk"; \
+	else \
+		mkdir -p $(BUILD_DIR); \
+		$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+			-Isrc/user -Isrc/user/include tests/zx48-tap-stream.c \
+			src/user/zx48_tap.c src/user/zx48_tap_stream.c -Wl,--gc-sections \
+			-o $(BUILD_DIR)/test-zx48-tap-stream; \
+		ZXFUSION_CORPUS_DIR="$(CORPUS_DIR)" $(BUILD_DIR)/test-zx48-tap-stream; \
+	fi
 
 .PHONY: test-zx48-pulse
 test-zx48-pulse:
@@ -214,14 +222,18 @@ test-zx48-pulse:
 
 .PHONY: test-zx48-pulse-rom
 test-zx48-pulse-rom:
-	@mkdir -p $(BUILD_DIR)
-	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
-		-Isrc/user -Isrc/user/include tests/zx48-pulse-rom.c \
-		src/user/z80/z80.c src/user/zx48_pulse.c src/user/zx48_tzx.c \
-		src/user/zx48_tap.c src/user/ay_mixer.c src/user/zx48_fdc.c \
-		-Wl,--gc-sections \
-		-o $(BUILD_DIR)/test-zx48-pulse-rom
-	$(BUILD_DIR)/test-zx48-pulse-rom
+	@if [ ! -f "$(CORPUS_DIR)/vdisk/48.ROM" ]; then \
+		echo "SKIP: optional 48.ROM is missing from $(CORPUS_DIR)/vdisk"; \
+	else \
+		mkdir -p $(BUILD_DIR); \
+		$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+			-Isrc/user -Isrc/user/include tests/zx48-pulse-rom.c \
+			src/user/z80/z80.c src/user/zx48_pulse.c src/user/zx48_tzx.c \
+			src/user/zx48_tap.c src/user/ay_mixer.c src/user/zx48_fdc.c \
+			-Wl,--gc-sections \
+			-o $(BUILD_DIR)/test-zx48-pulse-rom; \
+		ZXFUSION_CORPUS_DIR="$(CORPUS_DIR)" $(BUILD_DIR)/test-zx48-pulse-rom; \
+	fi
 
 test-zx48-interrupts:
 	@mkdir -p $(BUILD_DIR)
@@ -243,10 +255,14 @@ test-zx48-plus3:
 	$(BUILD_DIR)/test-zx48-plus3
 
 test-zx48-fdc:
-	@mkdir -p $(BUILD_DIR)
-	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user \
-		tests/zx48-fdc.c src/user/zx48_fdc.c -o $(BUILD_DIR)/test-zx48-fdc
-	$(BUILD_DIR)/test-zx48-fdc tests/fixtures/plus3/HELLO.DSK
+	@if [ ! -f "$(CORPUS_DIR)/plus3/HELLO.DSK" ]; then \
+		echo "SKIP: optional +3 test disk is missing from $(CORPUS_DIR)/plus3"; \
+	else \
+		mkdir -p $(BUILD_DIR); \
+		$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/user \
+			tests/zx48-fdc.c src/user/zx48_fdc.c -o $(BUILD_DIR)/test-zx48-fdc; \
+		$(BUILD_DIR)/test-zx48-fdc "$(CORPUS_DIR)/plus3/HELLO.DSK"; \
+	fi
 
 test-zx48-floating-bus:
 	@mkdir -p $(BUILD_DIR)
@@ -308,21 +324,29 @@ test-basic-numeric:
 		-Wl,--gc-sections -o $(BUILD_DIR)/test-basic-numeric
 	$(BUILD_DIR)/test-basic-numeric
 
-# Requires the original external tape at vdisk/SNAKE10.TAP (see TAP_SOURCES.TXT).
+# Requires the optional external tape at $(CORPUS_DIR)/vdisk/SNAKE10.TAP.
 test-basic-snake:
-	@mkdir -p $(BUILD_DIR)
-	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections \
-		-fdata-sections -Isrc/user/include tests/basic-snake.c \
-		-Wl,--gc-sections -o $(BUILD_DIR)/test-basic-snake
-	$(BUILD_DIR)/test-basic-snake
+	@if [ ! -f "$(CORPUS_DIR)/vdisk/SNAKE10.TAP" ]; then \
+		echo "SKIP: optional SNAKE10.TAP is missing from $(CORPUS_DIR)/vdisk"; \
+	else \
+		mkdir -p $(BUILD_DIR); \
+		$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections \
+			-fdata-sections -Isrc/user/include tests/basic-snake.c \
+			-Wl,--gc-sections -o $(BUILD_DIR)/test-basic-snake; \
+		$(BUILD_DIR)/test-basic-snake "$(CORPUS_DIR)/vdisk/SNAKE10.TAP"; \
+	fi
 
-# Requires the original external tape at vdisk/SPACE10.TAP (see TAP_SOURCES.TXT).
+# Requires the optional external tape at $(CORPUS_DIR)/vdisk/SPACE10.TAP.
 test-basic-space:
-	@mkdir -p $(BUILD_DIR)
-	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections \
-		-fdata-sections -Isrc/user/include tests/basic-space.c \
-		-Wl,--gc-sections -o $(BUILD_DIR)/test-basic-space
-	$(BUILD_DIR)/test-basic-space
+	@if [ ! -f "$(CORPUS_DIR)/vdisk/SPACE10.TAP" ]; then \
+		echo "SKIP: optional SPACE10.TAP is missing from $(CORPUS_DIR)/vdisk"; \
+	else \
+		mkdir -p $(BUILD_DIR); \
+		$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections \
+			-fdata-sections -Isrc/user/include tests/basic-space.c \
+			-Wl,--gc-sections -o $(BUILD_DIR)/test-basic-space; \
+		$(BUILD_DIR)/test-basic-space "$(CORPUS_DIR)/vdisk/SPACE10.TAP"; \
+	fi
 
 # Run this optional diagnostic ELF inside the guest, alongside SSHD.
 fpu-context-app:

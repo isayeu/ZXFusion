@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Include the actual runtime and run the real 48K ROM LD-BYTES routine with
@@ -23,9 +24,17 @@ int zx_spectrum_input_read(const zx_spectrum_input *input, unsigned int port) {
     return 0xff;
 }
 
+static void corpus_vdisk_path(char *buffer, size_t size, const char *name) {
+    const char *root = getenv("ZXFUSION_CORPUS_DIR");
+    if (!root || !*root) root = "external";
+    snprintf(buffer, size, "%s/vdisk/%s", root, name);
+}
+
 int main(void) {
     memset(&machine, 0, sizeof(machine));
-    FILE *rom = fopen("vdisk/48.ROM", "rb");
+    char rom_path[4096];
+    corpus_vdisk_path(rom_path, sizeof(rom_path), "48.ROM");
+    FILE *rom = fopen(rom_path, "rb");
     assert(rom);
     assert(fread(machine.memory, 1, 16384, rom) == 16384);
     fclose(rom);

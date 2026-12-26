@@ -8,5 +8,7 @@ __pycache__/
 *.py[cod]
 .codex-attachments/
 
-# The listing identifies an outside author; do not publish without its license.
-/vdisk/3DGOLF.BAS
+# Optional third-party Spectrum corpus. Only external/README.md is tracked.
+/external/vdisk/*
+/external/golden/*
+/external/plus3/*

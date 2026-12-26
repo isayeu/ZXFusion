@@ -20,6 +20,8 @@ import subprocess
 import sys
 import time
 
+from corpus import require, run_main, vdisk as corpus_vdisk
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BASE_OUT = ROOT / "build" / "zx48-golden-vm-test"
 GOLDEN = ROOT / "tests" / "fixtures" / "zx48-golden" / "Z80DEMO.PPM"
@@ -152,7 +154,8 @@ def run_case(name: str, fixture: str):
     vdisk = out / "vdisk"
     vdisk.mkdir()
     shutil.copy2(ROOT / "vdisk" / fixture, vdisk / fixture)
-    shutil.copy2(ROOT / "vdisk" / "48.ROM", vdisk / "48.ROM")
+    shutil.copy2(require(corpus_vdisk("48.ROM"), "external/vdisk/48.ROM"),
+                 vdisk / "48.ROM")
     home = out / "home.img"
     default_home = ROOT / "build" / "ZXFusion.home.img"
     if default_home.exists():
@@ -268,6 +271,7 @@ def main() -> None:
     unknown = [name for name in names if name not in CASES]
     if unknown:
         raise SystemExit("unknown cases: " + ", ".join(unknown))
+    require(corpus_vdisk("48.ROM"), "external/vdisk/48.ROM")
     BASE_OUT.mkdir(parents=True, exist_ok=True)
     results = []
     screens = []
@@ -296,4 +300,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(run_main(main))

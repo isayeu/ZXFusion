@@ -4,6 +4,15 @@ set -euo pipefail
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="$ROOT_DIR/build"
 VDISK_DIR="${ZXFUSION_VDISK_DIR:-$ROOT_DIR/vdisk}"
+if [[ -n "${ZXFUSION_VDISK_DIR:-}" ]]; then
+  EXTERNAL_VDISK_DIR="${ZXFUSION_EXTERNAL_VDISK_DIR:-}"
+else
+  CORPUS_DIR="${ZXFUSION_CORPUS_DIR:-$ROOT_DIR/external}"
+  if [[ "$CORPUS_DIR" != /* ]]; then
+    CORPUS_DIR="$ROOT_DIR/$CORPUS_DIR"
+  fi
+  EXTERNAL_VDISK_DIR="${ZXFUSION_EXTERNAL_VDISK_DIR:-$CORPUS_DIR/vdisk}"
+fi
 OVMF_CODE="${OVMF_CODE:-/usr/share/edk2/x64/OVMF_CODE.4m.fd}"
 OVMF_VARS_TEMPLATE="${OVMF_VARS_TEMPLATE:-/usr/share/edk2/x64/OVMF_VARS.4m.fd}"
 OVMF_VARS="$BUILD_DIR/OVMF_VARS.4m.fd"
@@ -162,6 +171,17 @@ truncate -s 64M "$VDISK_IMAGE"
 mkfs.fat -F 16 -n ZXVDISK "$VDISK_IMAGE" >/dev/null
 shopt -s nullglob dotglob
 VDISK_FILES=("$VDISK_DIR"/*)
+if [[ -n "$EXTERNAL_VDISK_DIR" && -d "$EXTERNAL_VDISK_DIR" ]]; then
+  for external_file in "$EXTERNAL_VDISK_DIR"/*; do
+    [[ -e "$external_file" ]] || continue
+    external_name="$(basename -- "$external_file")"
+    if [[ -e "$VDISK_DIR/$external_name" ]]; then
+      echo "warning: external VDisk file skipped (core file exists): $external_name" >&2
+      continue
+    fi
+    VDISK_FILES+=("$external_file")
+  done
+fi
 if [[ ${#VDISK_FILES[@]} -gt 0 ]]; then
   mcopy -s -i "$VDISK_IMAGE" "${VDISK_FILES[@]}" ::/
 fi

@@ -403,7 +403,8 @@ ZX48 process exits.
 PLAYWAV uses the same pattern for audio files: `zx_playwav_open()` (syscall 89)
 queues a normalized `.WAV`, `.OGG` or `.STC` path and the kernel launches
 PLAYWAV with that path as `argv[1]`. The shell's `PLAYWAV [PATH]` command also
-passes the path as `argv[1]` and otherwise selects `/MNT/VDISK/PCMTEST.WAV`.
+passes the path as `argv[1]` and otherwise selects `/MNT/VDISK/PCMTEST.WAV`
+(available when the optional external corpus is installed).
 Native apps can read individual argument entries with `zx_get_argv_string()`.
 PLAYWAV decodes Ogg Vorbis with the bundled fixed-point
 Tremor decoder (1-8 channels, 8-192 kHz, same-format chained seekable files),

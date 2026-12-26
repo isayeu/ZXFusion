@@ -6,6 +6,12 @@
 сети и SSH. «Пройдено» означает только описанный ниже результат: полная
 совместимость с ZX Spectrum или Linux из него не следует.
 
+Сторонние ROM-образы, игры и эталонные кадры не входят в core-репозиторий. Они
+лежат в опциональном внешнем корпусе, по умолчанию `external/`; состав и
+источники описаны в `external/README.md`. Если нужный внешний файл отсутствует,
+автоматические тесты печатают `SKIP:` и завершаются успешно, а соответствующий
+ручной пункт отмечается как «пропущено», а не «пройдено».
+
 ## 1. Подготовка и фиксация версии
 
 1. Остановите запущенную ВМ перед пересборкой диска. Сохраните нужные данные
@@ -64,9 +70,10 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img ./scripts/run-qemu.sh
   test-basic-space` завершается с кодом 0. `test-basic-numeric` также
   проверяет, что `BEEP 0.125,0` преобразуется в 125000 мкс, и покрывает
   вывод `CAT` и разбор `MOVE`. Для двух последних
-  нужны исходные `vdisk/SNAKE10.TAP` и `vdisk/SPACE10.TAP`; их происхождение
-  описано в `vdisk/TAP_SOURCES.TXT`. При отсутствии файла ставьте «пропущено»,
-  а не «пройдено».
+  нужны исходные `external/vdisk/SNAKE10.TAP` и
+  `external/vdisk/SPACE10.TAP`; их происхождение описано в
+  `external/README.md`. При отсутствии файла ставьте «пропущено», а не
+  «пройдено».
 - [ ] **H-05 — подготовка образа.** После сборки контрольная сумма образа
   записана в отчёт, а ВМ запущена именно с этим образом.
 - [ ] **H-06 — диагностическое приложение FPU.** При проверке сохранения
@@ -554,14 +561,16 @@ Escape или Ctrl+C и проверьте возврат к `ZX>`.
   `STCDEMO.STC` через shell (до завершения) и через ZXFM (с отменой Ctrl+C),
   захватывает AC'97 PCM и проверяет непустой звук. Ожидаемый результат:
   2 cases passed; для ручной проверки можно использовать
-  `ACDC_Variations.stc`. Сам поток AY-регистров проверяет H-10.
-- [ ] **Z-14 — Лицензионный игровой корпус: ZX Dino.**
-  `python3 scripts/test-zx48-zxdino-vm.py` загружает MIT-снимок `ZXDINO.Z80`
+  `external/vdisk/ACDC_Variations.stc`. Сам поток AY-регистров проверяет H-10.
+- [ ] **Z-14 — Внешний игровой корпус: ZX Dino.**
+  `python3 scripts/test-zx48-zxdino-vm.py` загружает MIT-снимок
+  `external/vdisk/ZXDINO.Z80`
   через ZXFM, проверяет golden-сообщения GAME OVER, титульного экрана и
   self-playing DEMO, а также захватывает ненулевой PC-speaker PCM. Ожидаемый
   результат: 1 case passed, состояния `over -> demo -> wait -> demo`.
-- [ ] **Z-15 — Лицензионный TAP-корпус: ZX Snake.**
-  `python3 scripts/test-zx48-zxsnake-vm.py` загружает MIT-TAP `ZXSNAKE.TAP`
+- [ ] **Z-15 — Внешний TAP-корпус: ZX Snake.**
+  `python3 scripts/test-zx48-zxsnake-vm.py` загружает MIT-TAP
+  `external/vdisk/ZXSNAKE.TAP`
   через ZXFM, проверяет меню, выбирает QAOP, ждёт GAME OVER при отсутствии
   ввода, возвращает игру в меню клавишей и требует ненулевой PC-speaker PCM.
   Ожидаемый результат: 1 case passed, состояния `menu -> over -> menu`.
@@ -593,7 +602,7 @@ Escape или Ctrl+C и проверьте возврат к `ZX>`.
   "border": 4}` и `ZX48 16K hardware modifier VM: 1 case passed`.
 - [ ] **Z-20 — +3 FDC, DSK и FORMAT в ВМ.**
   `python3 scripts/test-zx48-fdc-vm.py` загружает `PLUS3.ROM`, подключает
-  лицензированный `HELLO.DSK` (read-only из VDISK, а для записи и
+  внешний `HELLO.DSK` (read-only из VDISK, а для записи и
   форматирования — копии в `/HOME`), выбирает +3 BASIC и выполняет
   `LOAD "A:HELLO.BAS"`, `SAVE "A:COPY.BAS"` и `FORMAT "A:"` через ROM +3DOS.
   Экраны сравниваются с `FDCHELLO.PPM`, `FDCSAVE.PPM`, `FDCPROMPT.PPM` и

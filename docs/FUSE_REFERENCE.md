@@ -35,13 +35,13 @@ ZX Fusion currently uses MIT. Copying Fuse or libspectrum code into a combined
 distributed work would require treating that work under the applicable GPL
 terms and preserving copyright notices. No Fuse code has been imported here.
 The ROM files have separate terms listed in Fuse's `roms/README.copyright`;
-the original 48K and 128K ROMs are not covered by Fuse's GPL. ZX Fusion now
-includes these files in `vdisk/` under the separate permission documented in
-[ROM_LICENSE.md](ROM_LICENSE.md).
+the original 48K and 128K ROMs are not covered by Fuse's GPL. ZX Fusion can
+use these files from the optional external corpus (`external/vdisk/`) under
+the separate permission documented in [ROM_LICENSE.md](ROM_LICENSE.md).
 
 ## SPACE10.TAP reference check
 
-The exact `vdisk/SPACE10.TAP` was opened in Fuse 1.9.1 with `--machine 48
+The exact `external/vdisk/SPACE10.TAP` was opened in Fuse 1.9.1 with `--machine 48
 --auto-load --tape`. After loading, `GO TO 1` displayed game graphics, then
 the ROM BASIC reported `2 Variable not found, 3:7`. ZX Fusion also reaches
 line 3 and reports an undefined string variable, `G$`, on the idle-keyboard
@@ -56,5 +56,5 @@ ZX Fusion now builds `ZX48.ELF` as a separate user process. It uses a
 permissively licensed Z80 core, private 64 KiB memory, initial ULA keyboard
 and border ports, frame pacing, 48K `.SNA` and `.Z80` loading, and direct CODE
 `.TAP` loading. The bundled ROM-independent demos execute in the VM. See [ZX48 runtime](ZX48_RUNTIME.md)
-for the supported path and current limits. Keep Spectrum ROM acquisition
-separate until its redistribution terms are resolved.
+for the supported path and current limits. Spectrum ROMs and other third-party
+assets stay in the optional external corpus.

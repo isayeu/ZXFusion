@@ -29,7 +29,7 @@
 
 ## Разбор CHECKSUM (2026-12-22)
 
-Аудит выполнен `python3 scripts/tap-audit.py vdisk/RTYPE.TAP --log
+Аудит выполнен `python3 scripts/tap-audit.py external/vdisk/RTYPE.TAP --log
 build/rtype-load-check.log`. Оба события не являются скрытым подавлением
 ошибок эмулятором:
 

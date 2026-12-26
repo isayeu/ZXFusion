@@ -16,6 +16,8 @@ import socket
 import subprocess
 import time
 
+from corpus import golden, require, run_main, vdisk as corpus_vdisk
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 OUT = ROOT / "build" / "zx48-plus3-snapshot-vm-test"
 QCODES = {
@@ -189,14 +191,17 @@ def run_case() -> dict:
     OUT.mkdir(parents=True)
     vdisk = OUT / "vdisk"
     vdisk.mkdir()
-    shutil.copy2(ROOT / "vdisk" / "PLUS3.ROM", vdisk / "PLUS3.ROM")
+    shutil.copy2(require(corpus_vdisk("PLUS3.ROM"),
+                         "external/vdisk/PLUS3.ROM"),
+                 vdisk / "PLUS3.ROM")
     home = OUT / "home.img"
     subprocess.run(["truncate", "-s", "256M", str(home)], check=True)
     subprocess.run(["mkfs.fat", "-F", "16", "-n", "ZXHOME", str(home)],
                    check=True, stdout=subprocess.DEVNULL)
 
-    golden = load_ppm(ROOT / "tests" / "fixtures" / "zx48-golden" /
-                      "ROMPLUS3.PPM")[2]
+    golden_ppm = require(golden("ROMPLUS3.PPM"),
+                         "external/golden/ROMPLUS3.PPM")
+    golden_pixels = load_ppm(golden_ppm)[2]
     frame = OUT / "menu.ppm"
 
     # First VM: boot the +3 menu and save a snapshot with F6.
@@ -205,7 +210,7 @@ def run_case() -> dict:
         type_text(command, "run zx48\n")
         time.sleep(0.6)
         type_text(command, "/mnt/vdisk/plus3.rom\n")
-        wait_for_screen(command, frame, golden)
+        wait_for_screen(command, frame, golden_pixels)
         send_key(command, "f6")
         time.sleep(1.2)
     finally:
@@ -227,7 +232,7 @@ def run_case() -> dict:
         type_text(command, "run zx48\n")
         time.sleep(0.6)
         type_text(command, "/home/snap0000.z80\n")
-        wait_for_screen(command, frame, golden)
+        wait_for_screen(command, frame, golden_pixels)
     finally:
         stop(vm, log, sock, command)
 
@@ -241,10 +246,12 @@ def run_case() -> dict:
 
 
 def main() -> None:
+    require(corpus_vdisk("PLUS3.ROM"), "external/vdisk/PLUS3.ROM")
+    require(golden("ROMPLUS3.PPM"), "external/golden/ROMPLUS3.PPM")
     result = run_case()
     print(json.dumps(result), flush=True)
     print("ZX48 +2A/+3 snapshot VM: 1 case passed", flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(run_main(main))

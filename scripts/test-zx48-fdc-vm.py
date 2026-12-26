@@ -19,12 +19,14 @@ import subprocess
 import sys
 import time
 
+from corpus import golden_dir, plus3, require, run_main, vdisk as corpus_vdisk
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 OUT = ROOT / "build" / "zx48-fdc-vm-test"
-GOLDEN = ROOT / "tests" / "fixtures" / "zx48-golden" / "FDCHELLO.PPM"
-GOLDEN_SAVE = ROOT / "tests" / "fixtures" / "zx48-golden" / "FDCSAVE.PPM"
-GOLDEN_FORMAT_PROMPT = ROOT / "tests" / "fixtures" / "zx48-golden" / "FDCPROMPT.PPM"
-GOLDEN_FORMAT = ROOT / "tests" / "fixtures" / "zx48-golden" / "FDCFORMAT.PPM"
+GOLDEN = golden_dir() / "FDCHELLO.PPM"
+GOLDEN_SAVE = golden_dir() / "FDCSAVE.PPM"
+GOLDEN_FORMAT_PROMPT = golden_dir() / "FDCPROMPT.PPM"
+GOLDEN_FORMAT = golden_dir() / "FDCFORMAT.PPM"
 QCODES = {
     " ": "spc",
     "\n": "ret",
@@ -217,8 +219,10 @@ def run_case(mode: str, update_golden: bool) -> dict:
     out.mkdir(parents=True)
     vdisk = out / "vdisk"
     vdisk.mkdir()
-    shutil.copy2(ROOT / "vdisk" / "PLUS3.ROM", vdisk / "PLUS3.ROM")
-    fixture = ROOT / "tests" / "fixtures" / "plus3" / "HELLO.DSK"
+    shutil.copy2(require(corpus_vdisk("PLUS3.ROM"),
+                         "external/vdisk/PLUS3.ROM"),
+                 vdisk / "PLUS3.ROM")
+    fixture = require(plus3("HELLO.DSK"), "external/plus3/HELLO.DSK")
 
     home = out / "home.img"
     subprocess.run(["truncate", "-s", "256M", str(home)], check=True)
@@ -416,6 +420,13 @@ def main() -> int:
     parser.add_argument("--update-golden", action="store_true",
                         help="replace all four FDC PPM goldens")
     args = parser.parse_args()
+    require(corpus_vdisk("PLUS3.ROM"), "external/vdisk/PLUS3.ROM")
+    require(plus3("HELLO.DSK"), "external/plus3/HELLO.DSK")
+    if args.update_golden:
+        golden_dir().mkdir(parents=True, exist_ok=True)
+    else:
+        for path in (GOLDEN, GOLDEN_SAVE, GOLDEN_FORMAT_PROMPT, GOLDEN_FORMAT):
+            require(path, f"external/golden/{path.name}")
     OUT.mkdir(parents=True, exist_ok=True)
     results = [run_case("read", args.update_golden),
                run_case("write", args.update_golden),
@@ -428,4 +439,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_main(main))

@@ -1,6 +1,6 @@
 # ZX Dino license
 
-`vdisk/ZXDINO.Z80` is the compiled ZX Spectrum 48K snapshot of **ZX Dino**, a
+`external/vdisk/ZXDINO.Z80` is the compiled ZX Spectrum 48K snapshot of **ZX Dino**, a
 small dinosaur runner in the style of the Chrome offline game.
 
 - Author: Kukovnikov Bonifas
@@ -9,8 +9,8 @@ small dinosaur runner in the style of the Chrome offline game.
   `7ae8b7f32b2283048afba6bb666fd939125cba73279fa06bace15b312ec8f12e`
 - Upstream license: MIT (`LICENSE` in the repository)
 
-The snapshot is included as a license-cleared compatibility and corpus fixture.
-It is not part of the ZX Fusion runtime. The upstream repository declares the
+The snapshot belongs to the optional external corpus and is not part of the
+core repository or the ZX Fusion runtime. The upstream repository declares the
 MIT License for its contents and has no separate third-party asset exception.
 
 The test `scripts/test-zx48-zxdino-vm.py` loads the snapshot through ZXFM and

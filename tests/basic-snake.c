@@ -24,7 +24,7 @@ static int snake_break(void) {
 }
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "vdisk/SNAKE10.TAP";
+    const char *path = argc > 1 ? argv[1] : "external/vdisk/SNAKE10.TAP";
     FILE *file = fopen(path, "rb");
     if (!file) { perror(path); return 1; }
     static unsigned char tape[4096];

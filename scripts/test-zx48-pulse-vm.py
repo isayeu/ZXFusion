@@ -17,6 +17,8 @@ import subprocess
 import sys
 import time
 
+from corpus import require, run_main, vdisk as corpus_vdisk
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BASE_OUT = ROOT / "build" / "zx48-pulse-vm-test"
 
@@ -172,9 +174,13 @@ def run_case(name):
     vdisk = out / "vdisk"
     vdisk.mkdir()
     for fixture in ("48.ROM", fixture_name):
-        source = ROOT / "vdisk" / fixture
-        if not source.exists():
-            raise RuntimeError(f"vdisk/{fixture} is missing")
+        if fixture == "48.ROM":
+            source = require(corpus_vdisk("48.ROM"),
+                             "external/vdisk/48.ROM")
+        else:
+            source = ROOT / "vdisk" / fixture
+            if not source.exists():
+                raise RuntimeError(f"vdisk/{fixture} is missing")
         shutil.copy2(source, vdisk / fixture)
     home = ROOT / "build" / "ZXFusion.home.img"
     home_copy = out / "home.img"
@@ -324,6 +330,7 @@ def main():
     unknown = [name for name in names if name not in CASES]
     if unknown:
         raise SystemExit("unknown cases: " + ", ".join(unknown))
+    require(corpus_vdisk("48.ROM"), "external/vdisk/48.ROM")
     BASE_OUT.mkdir(parents=True, exist_ok=True)
     results = []
     for name in names:
@@ -337,4 +344,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(run_main(main))

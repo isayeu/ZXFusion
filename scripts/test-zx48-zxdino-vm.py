@@ -20,9 +20,11 @@ import struct
 import subprocess
 import time
 
+from corpus import golden, golden_dir, require, run_main, vdisk as corpus_vdisk
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 OUT = ROOT / "build" / "zx48-zxdino-vm-test"
-GOLDEN_DIR = ROOT / "tests" / "fixtures" / "zx48-golden"
+GOLDEN_DIR = golden_dir()
 GOLDENS = {
     "wait": "ZXDINO_WAIT.PPM",
     "demo": "ZXDINO_DEMO.PPM",
@@ -192,27 +194,24 @@ def wait_for_launch(log_path: pathlib.Path, count: int) -> None:
         raise TimeoutError("application did not launch")
 
 
-def prepare_home(path: pathlib.Path) -> None:
+def prepare_home(path: pathlib.Path, rom: pathlib.Path) -> None:
     subprocess.run(["truncate", "-s", "256M", str(path)], check=True)
     subprocess.run(["mkfs.fat", "-F", "16", "-n", "ZXHOME", str(path)],
                    check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["mcopy", "-o", "-i", str(path),
-                    str(ROOT / "vdisk" / "48.ROM"), "::/48.ROM"],
+                    str(rom), "::/48.ROM"],
                    check=True)
 
 
-def run_case() -> dict:
+def run_case(rom: pathlib.Path, game: pathlib.Path) -> dict:
     out = OUT / "zxdino"
     safe_rmtree(out)
     out.mkdir(parents=True)
     vdisk = out / "vdisk"
     vdisk.mkdir()
-    game = ROOT / "vdisk" / "ZXDINO.Z80"
-    if not game.exists():
-        raise RuntimeError(f"missing {game}")
     shutil.copy2(game, vdisk / "ZXDINO.Z80")
     home = out / "home.img"
-    prepare_home(home)
+    prepare_home(home, rom)
 
     qmp_path = out / "qmp.sock"
     debug_log = out / "debug.log"
@@ -369,10 +368,14 @@ def run_case() -> dict:
 
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
-    result = run_case()
+    rom = require(corpus_vdisk("48.ROM"), "external/vdisk/48.ROM")
+    game = require(corpus_vdisk("ZXDINO.Z80"), "external/vdisk/ZXDINO.Z80")
+    for name, filename in GOLDENS.items():
+        require(golden(filename), f"external/golden/{filename}")
+    result = run_case(rom, game)
     print(json.dumps(result), flush=True)
-    print("ZX48 licensed corpus VM: 1 case passed", flush=True)
+    print("ZX48 external corpus VM: 1 case passed", flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(run_main(main))

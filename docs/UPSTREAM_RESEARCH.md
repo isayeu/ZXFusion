@@ -35,7 +35,7 @@ required by the decoder.
 - [ha1tch/plus3](https://github.com/ha1tch/plus3) at commit
   `b7eeb82ecd492e9a7ceb9a21a0a239862a8d5c13` provides the Apache-2.0
   `pkg/diskimg/testdata/hello.dsk` fixture, used as
-  `tests/fixtures/plus3/HELLO.DSK`. Its license is copied to
+  `external/plus3/HELLO.DSK`. Its license is copied to
   `tests/fixtures/plus3/LICENSE` and its provenance is recorded in
   `docs/PLUS3_DISK_LICENSE.md`.
 

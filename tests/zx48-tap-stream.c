@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Include the runtime to exercise its actual LOAD/VERIFY and bank mapping.
@@ -104,6 +105,12 @@ static void stream_cases(void) {
     assert(mount_image() == -1 && !opened);
 }
 
+static void corpus_vdisk_path(char *buffer, size_t size, const char *name) {
+    const char *root = getenv("ZXFUSION_CORPUS_DIR");
+    if (!root || !*root) root = "external";
+    snprintf(buffer, size, "%s/vdisk/%s", root, name);
+}
+
 static void prepare_rom(int model, int verify) {
     reset_image();
     append_block(6, 40); /* Four payload bytes, flag and parity. */
@@ -114,9 +121,11 @@ static void prepare_rom(int model, int verify) {
     machine.mode_plus3 = model == 3;
     machine.paging = 0x13; /* ROM 1 and RAM bank 3. */
     machine.port1ffd = model == 3 ? 0x04 : 0; /* ROM 3 on +3. */
-    const char *path = model == 3 ? "vdisk/PLUS3.ROM" :
-                       model == 2 ? "vdisk/PLUS2.ROM" :
-                       model == 1 ? "vdisk/128.ROM" : "vdisk/48.ROM";
+    char path[4096];
+    corpus_vdisk_path(path, sizeof(path),
+                      model == 3 ? "PLUS3.ROM" :
+                      model == 2 ? "PLUS2.ROM" :
+                      model == 1 ? "128.ROM" : "48.ROM");
     FILE *rom = fopen(path, "rb");
     assert(rom);
     size_t size = model == 3 ? 4 * 16384 : model ? 2 * 16384 : 16384;

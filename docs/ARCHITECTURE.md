@@ -258,7 +258,7 @@ Copy it to `vdisk/` before starting the VM and run
 `FPU CONTEXT PASS: LAZY FAULT, IRQ, SYSCALL, SLEEP, AVX OFF` after checking lazy
 allocation, IRQ preemption, system calls, sleeps and CPUID OSXSAVE being clear.
 `make test-basic-snake` runs the unmodified external
-`vdisk/SNAKE10.TAP` through the host interpreter/display model, checking walls,
+`external/vdisk/SNAKE10.TAP` through the host interpreter/display model, checking walls,
 input, food and repeated RUN in both display modes.
 
 ## Storage implementation

@@ -1,6 +1,6 @@
 # ZX Snake license
 
-`vdisk/ZXSNAKE.TAP` is the ZX Spectrum 48K TAP release of **zxSnake**, a Snake
+`external/vdisk/ZXSNAKE.TAP` is the ZX Spectrum 48K TAP release of **zxSnake**, a Snake
 game by Marek Piotrowski.
 
 - Source: https://github.com/marekpiotrowskimp/zx-snake
@@ -8,8 +8,8 @@ game by Marek Piotrowski.
   `54b035f8128dffe2453820822f38b9284c68327e20496341ccc9e61d7a8042d4`
 - Upstream license: MIT (`LICENSE` in the repository)
 
-The TAP is included as a license-cleared game corpus fixture. It is not part of
-the ZX Fusion runtime. The game uses the 48K ROM `BEEP` routine for its menu
+The TAP belongs to the optional external corpus. It is not part of the core
+repository or the ZX Fusion runtime. The game uses the 48K ROM `BEEP` routine for its menu
 and game-over music; the VM test supplies `48.ROM` in its temporary HOME image.
 
 `scripts/test-zx48-zxsnake-vm.py` loads the TAP through ZXFM, checks the menu,

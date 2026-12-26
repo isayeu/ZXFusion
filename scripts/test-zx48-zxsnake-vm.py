@@ -20,9 +20,11 @@ import struct
 import subprocess
 import time
 
+from corpus import golden, golden_dir, require, run_main, vdisk as corpus_vdisk
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 OUT = ROOT / "build" / "zx48-zxsnake-vm-test"
-GOLDEN_DIR = ROOT / "tests" / "fixtures" / "zx48-golden"
+GOLDEN_DIR = golden_dir()
 MENU_GOLDEN = GOLDEN_DIR / "ZXSNAKE_MENU.PPM"
 OVER_GOLDEN = GOLDEN_DIR / "ZXSNAKE_OVER.PPM"
 OVER_CROP = (72, 112, 176, 120)  # "PRESS ANY KEY" on character row 14
@@ -182,27 +184,24 @@ def wait_for_launch(log_path: pathlib.Path, count: int) -> None:
         raise TimeoutError("application did not launch")
 
 
-def prepare_home(path: pathlib.Path) -> None:
+def prepare_home(path: pathlib.Path, rom: pathlib.Path) -> None:
     subprocess.run(["truncate", "-s", "256M", str(path)], check=True)
     subprocess.run(["mkfs.fat", "-F", "16", "-n", "ZXHOME", str(path)],
                    check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["mcopy", "-o", "-i", str(path),
-                    str(ROOT / "vdisk" / "48.ROM"), "::/48.ROM"],
+                    str(rom), "::/48.ROM"],
                    check=True)
 
 
-def run_case() -> dict:
+def run_case(rom: pathlib.Path, game: pathlib.Path) -> dict:
     out = OUT / "zxsnake"
     safe_rmtree(out)
     out.mkdir(parents=True)
     vdisk = out / "vdisk"
     vdisk.mkdir()
-    game = ROOT / "vdisk" / "ZXSNAKE.TAP"
-    if not game.exists():
-        raise RuntimeError(f"missing {game}")
     shutil.copy2(game, vdisk / "ZXSNAKE.TAP")
     home = out / "home.img"
-    prepare_home(home)
+    prepare_home(home, rom)
 
     qmp_path = out / "qmp.sock"
     debug_log = out / "debug.log"
@@ -344,10 +343,14 @@ def run_case() -> dict:
 
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
-    result = run_case()
+    rom = require(corpus_vdisk("48.ROM"), "external/vdisk/48.ROM")
+    game = require(corpus_vdisk("ZXSNAKE.TAP"), "external/vdisk/ZXSNAKE.TAP")
+    require(golden("ZXSNAKE_MENU.PPM"), "external/golden/ZXSNAKE_MENU.PPM")
+    require(golden("ZXSNAKE_OVER.PPM"), "external/golden/ZXSNAKE_OVER.PPM")
+    result = run_case(rom, game)
     print(json.dumps(result), flush=True)
-    print("ZX48 licensed TAP corpus VM: 1 case passed", flush=True)
+    print("ZX48 external TAP corpus VM: 1 case passed", flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(run_main(main))

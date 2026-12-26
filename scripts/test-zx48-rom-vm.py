@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""VM boot-screen conformance test for the bundled ZX48 ROMs.
+"""VM boot-screen conformance test for the optional external ZX48 ROMs.
 
 Boots 48.ROM, 128.ROM, PLUS2.ROM and PLUS3.ROM without loading a program,
 and also boots 48.ROM in 16K mode via the ROM16 command. It waits until the
@@ -20,9 +20,11 @@ import subprocess
 import sys
 import time
 
+from corpus import golden_dir, require, run_main, vdisk as corpus_vdisk
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BASE_OUT = ROOT / "build" / "zx48-rom-vm-test"
-GOLDEN_DIR = ROOT / "tests" / "fixtures" / "zx48-golden"
+GOLDEN_DIR = golden_dir()
 CASES = {
     "rom48": {"fixture": "48.ROM", "golden": "ROM48.PPM"},
     "rom16": {"fixture": "48.ROM", "golden": "ROM48.PPM", "command": "ROM16"},
@@ -166,9 +168,11 @@ def run_case(name: str) -> dict:
     out.mkdir(parents=True)
     vdisk = out / "vdisk"
     vdisk.mkdir()
-    shutil.copy2(ROOT / "vdisk" / fixture, vdisk / fixture)
+    shutil.copy2(require(corpus_vdisk(fixture), f"external/vdisk/{fixture}"),
+                 vdisk / fixture)
     if fixture != "48.ROM":
-        shutil.copy2(ROOT / "vdisk" / "48.ROM", vdisk / "48.ROM")
+        shutil.copy2(require(corpus_vdisk("48.ROM"), "external/vdisk/48.ROM"),
+                     vdisk / "48.ROM")
     home = out / "home.img"
     subprocess.run(["truncate", "-s", "256M", str(home)], check=True)
     subprocess.run(["mkfs.fat", "-F", "16", "-n", "ZXHOME", str(home)],
@@ -295,6 +299,13 @@ def main() -> None:
         raise SystemExit("unknown cases: " + ", ".join(unknown))
     if update and names != list(CASES):
         raise SystemExit("--update-golden requires all ROM cases")
+    for name in names:
+        require(corpus_vdisk(CASES[name]["fixture"]),
+                f"external/vdisk/{CASES[name]['fixture']}")
+    if not update:
+        for name in names:
+            require(GOLDEN_DIR / CASES[name]["golden"],
+                    f"external/golden/{CASES[name]['golden']}")
     BASE_OUT.mkdir(parents=True, exist_ok=True)
     results = []
     screens = []
@@ -325,4 +336,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(run_main(main))

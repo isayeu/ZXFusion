@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-26 — Optional external Spectrum corpus
+
+- Move third-party Spectrum ROMs, games, audio samples, the +3 test disk and their golden frames out of the core repository into an ignored `external/` corpus with documented sources and terms.
+- Overlay `external/vdisk` into the default `/MNT/VDISK` snapshot while leaving the core `vdisk/` project-owned.
+- Make external-asset VM tests and host targets print `SKIP:` when their optional files are absent.
+
 ## 2026-12-26 — Kernel and image ASLR
 
 - Add 32 prelinked kernel layouts at 64 KiB spacing; the UEFI loader reserves the 2-8 MiB region, chooses a random layout, logs the base and enters it with fixed boot/TSS stacks.

@@ -6,6 +6,9 @@ ZX Spectrum +3; it contains ALOUETTE.BAS and HELLO.BAS. The image's creator
 field names "ZenZX". plus3 and ZenZX are distributed under the Apache
 License 2.0, whose text is in the adjacent LICENSE file.
 
+The image is not stored in the core repository. Place it in the optional
+external corpus at `external/plus3/HELLO.DSK`; see `external/README.md`.
+
 The fixture is used by tests/zx48-fdc.c and scripts/test-zx48-fdc-vm.py to
 verify uPD765 sector reads and writes, FORMAT TRACK, the +3 ROM FDC probe,
 +3DOS program loading, saving a copy, formatting the image and persisting the

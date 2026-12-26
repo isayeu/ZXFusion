@@ -20,6 +20,8 @@ import socket
 import subprocess
 import time
 
+from corpus import vdisk
+
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 OUT = ROOT / "build" / "rtype-faststart"
@@ -226,8 +228,8 @@ def stage_start() -> pathlib.Path:
     run_dir = OUT / "stage1-run"
     vm, sock, command, log_file, home = start_machine(
         run_dir,
-        {"rtype.tap": ROOT / "vdisk" / "RTYPE.TAP",
-         "48.ROM": ROOT / "vdisk" / "48.ROM"},
+        {"rtype.tap": vdisk("RTYPE.TAP"),
+         "48.ROM": vdisk("48.ROM")},
         "/mnt/vdisk/rtype.tap")
     try:
         # The title screen waits for input and appears only after the long
@@ -258,7 +260,7 @@ def stage_play(start: pathlib.Path) -> pathlib.Path:
     vm, sock, command, log_file, home = start_machine(
         run_dir,
         {"rtype.sna": start,
-         "48.ROM": ROOT / "vdisk" / "48.ROM"},
+         "48.ROM": vdisk("48.ROM")},
         "/mnt/vdisk/rtype.sna")
     try:
         # The level-start state runs without replaying the specification,
@@ -277,10 +279,10 @@ def stage_play(start: pathlib.Path) -> pathlib.Path:
 def main() -> None:
     if not IMAGE.exists():
         raise SystemExit("build/ZXFusion.img is missing; run make image")
-    if not (ROOT / "vdisk" / "RTYPE.TAP").exists():
-        raise SystemExit("vdisk/RTYPE.TAP is missing")
-    if not (ROOT / "vdisk" / "48.ROM").exists():
-        raise SystemExit("vdisk/48.ROM is missing")
+    if not vdisk("RTYPE.TAP").exists():
+        raise SystemExit("optional RTYPE.TAP is missing; see external/README.md")
+    if not vdisk("48.ROM").exists():
+        raise SystemExit("optional 48.ROM is missing; see external/README.md")
     if OUT.exists():
         safe_rmtree(OUT)
     OUT.mkdir(parents=True)

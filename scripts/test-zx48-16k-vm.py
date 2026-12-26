@@ -17,6 +17,8 @@ import socket
 import subprocess
 import time
 
+from corpus import require, run_main, vdisk as corpus_vdisk
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 OUT = ROOT / "build" / "zx48-16k-vm-test"
 QCODES = {" ": "spc", "\n": "ret", "/": "slash", ".": "dot", "-": "minus"}
@@ -94,7 +96,8 @@ def run_case() -> dict:
     vdisk = OUT / "vdisk"
     vdisk.mkdir()
     shutil.copy2(ROOT / "vdisk" / "ZX16K.Z80", vdisk / "ZX16K.Z80")
-    shutil.copy2(ROOT / "vdisk" / "48.ROM", vdisk / "48.ROM")
+    shutil.copy2(require(corpus_vdisk("48.ROM"), "external/vdisk/48.ROM"),
+                 vdisk / "48.ROM")
     home = OUT / "home.img"
     subprocess.run(["truncate", "-s", "256M", str(home)], check=True)
     subprocess.run(["mkfs.fat", "-F", "16", "-n", "ZXHOME", str(home)],
@@ -197,10 +200,11 @@ def run_case() -> dict:
 
 
 def main() -> None:
+    require(corpus_vdisk("48.ROM"), "external/vdisk/48.ROM")
     result = run_case()
     print(json.dumps(result), flush=True)
     print("ZX48 16K hardware modifier VM: 1 case passed", flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(run_main(main))

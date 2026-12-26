@@ -37,8 +37,9 @@ foreground child of ZXFM, waits for it and then resets the native console and
 redraws both panels. F3 identifies it as a native application instead of
 opening it as text, and F4 refuses to edit it.
 
-Use `PLAYWAV` (default `/MNT/VDISK/PCMTEST.WAV`) or `PLAYWAV PATH` from the
-shell; the explicit path is consumed by the player. The player accepts integer PCM 8/16/24/32-bit, 32-bit IEEE-float and
+Use `PLAYWAV PATH` from the shell, or `PLAYWAV` with the optional external
+`/MNT/VDISK/PCMTEST.WAV` sample; the explicit path is consumed by the player.
+The player accepts integer PCM 8/16/24/32-bit, 32-bit IEEE-float and
 `WAVE_FORMAT_EXTENSIBLE` WAV files, mono/stereo, 22.05/44.1/48 kHz, and Ogg
 Vorbis streams (1-8 channels, 8-192 kHz, same-format chained seekable files),
 converts mono or multi-channel audio to mono by averaging channels, and streams
