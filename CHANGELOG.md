@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-26 — User-space shell prototype
+
+- Add the opt-in `USHELL.ELF` foreground application with file-system commands, hostname, uptime, echo, clear and exit.
+- Share the SDK line-input helper for the user-space shell prompt and commands.
+- Add `test-ushell-vm.py` and include the app in the boot image.
+
 ## 2026-12-26 — Per-console TTY input
 
 - Give each text virtual console its own `zx_tty` object and queued input path.

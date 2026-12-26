@@ -2,6 +2,9 @@
 
 ## Сделано
 
+- [x] Добавить первый user-space shell: opt-in `USHELL.ELF` с файловыми
+      командами, общим readline helper и тестом `scripts/test-ushell-vm.py`.
+      Kernel shell остаётся shell по умолчанию и запускает приложения.
 - [x] Перевести локальную консоль на per-console `zx_tty` input path: каждая
       из трёх консолей владеет `zx_tty`, клавиатурные события попадают в её
       input queue, shell разбирает их через общий line editor. Остаётся
@@ -798,16 +801,18 @@ ZX Fusion развивается одновременно как совреме�
       `GOSUB`/`RETURN` (`docs/BASIC_COMPATIBILITY.md`, `docs/ZX48_RUNTIME.md`).
 
 ### 3. Современная ОС: процессный ABI, приложения и файлы
-- [ ] **TTY и виртуальные консоли.** Первый срез общего TTY core уже вынесен:
-      `zx_pty` использует `zx_tty`, локальная консоль — общий line editor.
+- [ ] **TTY и виртуальные консоли.** Общий TTY core уже вынесен: `zx_pty` и
+      каждая локальная консоль используют `zx_tty`; есть opt-in
+      `USHELL.ELF`, но полноценный user-space shell с запуском приложений и
+      per-console shell ещё не сделаны.
       Три текстовые виртуальные консоли с отдельными framebuffer snapshot,
       строкой ввода, current directory и переключением
       `Ctrl+Alt+F1..F3`/`CONSOLE N` уже добавлены (см. «Сделано»); history,
       current directory, line-based scrollback и text screen cells/attributes
       теперь per-console, alternate shell screen восстанавливается после
       полноэкранных приложений, graphics/full-screen input state теперь
-      per-console, но shell loop общий. Остаются user-space shell,
-      графические консоли, queued output path локальной консоли. Зависит от
+      per-console, но shell loop общий. Остаются полноценный user-space shell,
+      графические консоли и queued output path локальной консоли. Зависит от
       users/permissions для локального логина (`docs/TERMINAL.md`).
 - [ ] **Нативный терминальный мультиплексор (zxmux).** Не портировать tmux
       сейчас. Сделать нативный полноэкранный мультиплексор на console/PTY API:

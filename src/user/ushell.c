@@ -1,0 +1,349 @@
+#include "zxos.h"
+
+#define USHELL_LINE_MAX 96
+#define USHELL_PATH_MAX 64
+#define USHELL_DIR_MAX 512
+
+static char shell_cwd[USHELL_PATH_MAX];
+static zx_dir_entry directory[USHELL_DIR_MAX];
+static char file_buffer[1024];
+
+static void print_text(const char *text) {
+    while (*text) (void)zx_put_char((unsigned char)*text++);
+}
+
+static void print_line(const char *text) {
+    print_text(text);
+    (void)zx_put_char('\n');
+}
+
+static void print_unsigned(unsigned long value) {
+    char digits[24];
+    unsigned int used = 0;
+    do {
+        digits[used++] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value != 0);
+    while (used) (void)zx_put_char(digits[--used]);
+}
+
+static int text_equal(const char *left, const char *right) {
+    while (*left && *left == *right) {
+        ++left;
+        ++right;
+    }
+    return *left == *right;
+}
+
+static char *skip_spaces(char *text) {
+    while (*text == ' ' || *text == '\t') ++text;
+    return text;
+}
+
+static int next_argument(char **cursor, char *out, unsigned int capacity) {
+    char *text = skip_spaces(*cursor);
+    if (!*text) {
+        out[0] = '\0';
+        *cursor = text;
+        return 0;
+    }
+    char quote = 0;
+    if (*text == '\'' || *text == '"') quote = *text++;
+    unsigned int used = 0;
+    while (*text && (quote ? *text != quote : *text != ' ' && *text != '\t')) {
+        if (used + 1 >= capacity) return -1;
+        out[used++] = *text++;
+    }
+    if (quote) {
+        if (*text != quote) return -1;
+        ++text;
+    }
+    out[used] = '\0';
+    *cursor = text;
+    return 1;
+}
+
+static int resolve_path(const char *argument, char result[USHELL_PATH_MAX]) {
+    char combined[128];
+    unsigned int length = 0;
+    if (argument[0] == '/') {
+        for (unsigned int i = 0; argument[i]; ++i) {
+            if (length + 1 >= sizeof(combined)) return 0;
+            combined[length++] = argument[i];
+        }
+    } else {
+        for (unsigned int i = 0; shell_cwd[i]; ++i) {
+            if (length + 1 >= sizeof(combined)) return 0;
+            combined[length++] = shell_cwd[i];
+        }
+        if (length > 1 && length + 1 < sizeof(combined)) combined[length++] = '/';
+        for (unsigned int i = 0; argument[i]; ++i) {
+            if (length + 1 >= sizeof(combined)) return 0;
+            combined[length++] = argument[i];
+        }
+    }
+    combined[length] = '\0';
+
+    unsigned int out = 1;
+    result[0] = '/';
+    for (unsigned int i = 0; combined[i];) {
+        while (combined[i] == '/') ++i;
+        if (!combined[i]) break;
+        unsigned int start = i;
+        while (combined[i] && combined[i] != '/') ++i;
+        unsigned int part = i - start;
+        if (part == 1 && combined[start] == '.') continue;
+        if (part == 2 && combined[start] == '.' && combined[start + 1] == '.') {
+            if (out > 1) {
+                --out;
+                while (out > 1 && result[out - 1] != '/') --out;
+                if (out > 1) --out;
+            }
+            continue;
+        }
+        if (out > 1) {
+            if (out >= USHELL_PATH_MAX - 1) return 0;
+            result[out++] = '/';
+        }
+        if (part > USHELL_PATH_MAX - 1 - out) return 0;
+        for (unsigned int j = 0; j < part; ++j) result[out++] = combined[start + j];
+    }
+    result[out] = '\0';
+    return 1;
+}
+
+static int directory_exists(const char *path) {
+    zx_dir_entry entry;
+    return zx_list_directory(path, &entry, 1) >= 0;
+}
+
+static void command_ls(char *arguments) {
+    char argument[USHELL_PATH_MAX];
+    char path[USHELL_PATH_MAX];
+    int parsed = next_argument(&arguments, argument, sizeof(argument));
+    if (parsed < 0) {
+        print_line("ushell: invalid argument");
+        return;
+    }
+    if (!resolve_path(argument, path)) {
+        print_line("ushell: invalid path");
+        return;
+    }
+    int count = zx_list_directory(path, directory, USHELL_DIR_MAX);
+    if (count < 0) {
+        print_line("ushell: cannot read directory");
+        return;
+    }
+    if (count == 0) {
+        print_line("directory is empty");
+        return;
+    }
+    for (int i = 0; i < count; ++i) {
+        print_text(directory[i].name);
+        if (directory[i].is_directory) (void)zx_put_char('/');
+        (void)zx_put_char('\n');
+    }
+}
+
+static void command_cat(char *arguments) {
+    char argument[USHELL_PATH_MAX];
+    char path[USHELL_PATH_MAX];
+    if (next_argument(&arguments, argument, sizeof(argument)) <= 0 ||
+        !resolve_path(argument, path)) {
+        print_line("usage: cat FILE");
+        return;
+    }
+    int fd = zx_file_open(path, ZX_O_READ);
+    if (fd < 0) {
+        print_line("ushell: file not found");
+        return;
+    }
+    int binary = 0;
+    for (;;) {
+        int amount = zx_file_read(fd, file_buffer, sizeof(file_buffer));
+        if (amount < 0) {
+            (void)zx_file_close(fd);
+            print_line("ushell: read error");
+            return;
+        }
+        if (amount == 0) break;
+        for (int i = 0; i < amount; ++i) {
+            unsigned char ch = (unsigned char)file_buffer[i];
+            if (ch == 0 || (ch < 32 && ch != '\r' && ch != '\n' && ch != '\t')) {
+                binary = 1;
+                break;
+            }
+        }
+        if (binary) break;
+    }
+    if (binary || zx_file_seek(fd, 0, ZX_SEEK_SET) < 0) {
+        (void)zx_file_close(fd);
+        print_line(binary ? "ushell: binary file" : "ushell: seek error");
+        return;
+    }
+    int last = '\n';
+    for (;;) {
+        int amount = zx_file_read(fd, file_buffer, sizeof(file_buffer));
+        if (amount <= 0) break;
+        for (int i = 0; i < amount; ++i) {
+            (void)zx_put_char((unsigned char)file_buffer[i]);
+            last = (unsigned char)file_buffer[i];
+        }
+    }
+    (void)zx_file_close(fd);
+    if (last != '\n') (void)zx_put_char('\n');
+}
+
+static void command_cd(char *arguments) {
+    char argument[USHELL_PATH_MAX];
+    char path[USHELL_PATH_MAX];
+    int parsed = next_argument(&arguments, argument, sizeof(argument));
+    if (parsed < 0) {
+        print_line("ushell: invalid argument");
+        return;
+    }
+    if (parsed == 0) {
+        argument[0] = '/';
+        argument[1] = '\0';
+    }
+    if (!resolve_path(argument, path) || !directory_exists(path)) {
+        print_line("ushell: directory not found");
+        return;
+    }
+    unsigned int i = 0;
+    while (path[i] && i + 1 < sizeof(shell_cwd)) {
+        shell_cwd[i] = path[i];
+        ++i;
+    }
+    shell_cwd[i] = '\0';
+}
+
+static void command_df(char *arguments) {
+    char argument[USHELL_PATH_MAX];
+    char path[USHELL_PATH_MAX];
+    int parsed = next_argument(&arguments, argument, sizeof(argument));
+    if (parsed < 0) {
+        print_line("ushell: invalid argument");
+        return;
+    }
+    if (!resolve_path(argument, path)) {
+        print_line("ushell: invalid path");
+        return;
+    }
+    zx_disk_space space;
+    if (zx_get_disk_space(path, &space) != 0) {
+        print_line("ushell: cannot read volume");
+        return;
+    }
+    print_text("free bytes: ");
+    print_unsigned(space.free_bytes);
+    print_text(" / total: ");
+    print_unsigned(space.total_bytes);
+    print_text("\n");
+}
+
+static void command_hostname(void) {
+    char hostname[128];
+    int length = zx_read_file("/ETC/HOSTNAME", hostname, sizeof(hostname));
+    if (length < 0) {
+        print_line("ushell: hostname unavailable");
+        return;
+    }
+    while (length > 0 &&
+           (hostname[length - 1] == '\n' || hostname[length - 1] == '\r'))
+        --length;
+    for (int i = 0; i < length; ++i) (void)zx_put_char((unsigned char)hostname[i]);
+    (void)zx_put_char('\n');
+}
+
+static void command_help(void) {
+    print_line("ZX Fusion user shell (prototype)");
+    print_line("help clear pwd cd [PATH] ls [PATH] cat FILE");
+    print_line("mkdir PATH rm PATH cp SRC DST mv SRC DST df [PATH]");
+    print_line("hostname uptime echo TEXT exit");
+    print_line("use RUN from the kernel shell for applications");
+}
+
+static int execute_command(char *line) {
+    char command[16];
+    char *text = skip_spaces(line);
+    unsigned int command_length = 0;
+    while (*text && *text != ' ' && *text != '\t') {
+        if (command_length + 1 >= sizeof(command)) {
+            print_line("ushell: command too long");
+            return 1;
+        }
+        char ch = *text++;
+        if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+        command[command_length++] = ch;
+    }
+    command[command_length] = '\0';
+    text = skip_spaces(text);
+    if (!command[0]) return 1;
+
+    if (text_equal(command, "help")) command_help();
+    else if (text_equal(command, "clear")) {
+        if (zx_console_clear() < 0) print_line("ushell: clear failed");
+    } else if (text_equal(command, "pwd")) print_line(shell_cwd);
+    else if (text_equal(command, "cd")) command_cd(text);
+    else if (text_equal(command, "ls")) command_ls(text);
+    else if (text_equal(command, "cat")) command_cat(text);
+    else if (text_equal(command, "df")) command_df(text);
+    else if (text_equal(command, "hostname")) command_hostname();
+    else if (text_equal(command, "uptime")) {
+        print_text("uptime seconds: ");
+        print_unsigned(zx_ticks() / 100);
+        print_text("\n");
+    } else if (text_equal(command, "echo")) print_line(text);
+    else if (text_equal(command, "exit") || text_equal(command, "quit")) return 0;
+    else if (text_equal(command, "mkdir") || text_equal(command, "rm")) {
+        char argument[USHELL_PATH_MAX], path[USHELL_PATH_MAX];
+        if (next_argument(&text, argument, sizeof(argument)) <= 0 ||
+            !resolve_path(argument, path)) {
+            print_line("ushell: invalid path");
+        } else if (text_equal(command, "mkdir")) {
+            print_line(zx_make_directory(path) == 0 ? "done" : "ushell: mkdir failed");
+        } else {
+            print_line(zx_delete_path(path) == 0 ? "done" : "ushell: rm failed");
+        }
+    } else if (text_equal(command, "cp") || text_equal(command, "mv")) {
+        char source_arg[USHELL_PATH_MAX], destination_arg[USHELL_PATH_MAX];
+        char source[USHELL_PATH_MAX], destination[USHELL_PATH_MAX];
+        if (next_argument(&text, source_arg, sizeof(source_arg)) <= 0 ||
+            next_argument(&text, destination_arg, sizeof(destination_arg)) <= 0 ||
+            !resolve_path(source_arg, source) ||
+            !resolve_path(destination_arg, destination)) {
+            print_line("usage: cp SOURCE DEST | mv SOURCE DEST");
+        } else {
+            int result = text_equal(command, "cp") ?
+                zx_copy_file_overwrite(source, destination) :
+                zx_move_file_overwrite(source, destination);
+            print_line(result == 0 ? "done" : "ushell: operation failed");
+        }
+    } else {
+        print_line("ushell: unknown command; try help");
+    }
+    return 1;
+}
+
+void zx_main(void) {
+    if (zx_getcwd(shell_cwd, sizeof(shell_cwd)) < 0) {
+        shell_cwd[0] = '/';
+        shell_cwd[1] = '\0';
+    }
+    (void)zx_console_clear();
+    print_text("ZX FUSION USER SHELL\n");
+    print_line("type help for commands, exit to return to the kernel shell");
+    char line[USHELL_LINE_MAX];
+    for (;;) {
+        int length = zx_readline_prompt("ushell> ", line, sizeof(line));
+        if (length < 0) break;
+        if (length == 0) continue;
+        for (int i = 0; i < length; ++i)
+            if (line[i] >= 'A' && line[i] <= 'Z')
+                line[i] = (char)(line[i] - 'A' + 'a');
+        if (!execute_command(line)) break;
+    }
+    print_line("bye");
+    zx_exit();
+}

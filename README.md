@@ -156,6 +156,10 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   `uptime`, `hostname`, `shutdown`, `poweroff`, and `reboot`. `cp` and `mv`
   replace an existing destination file; directories and
   copying or moving a file onto itself are rejected.
+- `USHELL.ELF` is an opt-in user-space shell prototype. Launch it with
+  `run ushell`; it implements file-system commands, hostname, uptime, echo,
+  clear and exit through the SDK line editor. The kernel shell remains the
+  default and handles full application launches.
 - Three local text virtual consoles: each keeps its own framebuffer snapshot,
   input line, command history and current directory. Histories persist in
   `/VAR/LOG/SHELL.HST`, `SHELL2.HST` and `SHELL3.HST`. Switch with
@@ -320,6 +324,8 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   screen preservation, per-console current directories, history isolation and
   scrollback restoration, including scrollback and shell-screen restoration
   after ZXFM exits.
+- Run `python3 scripts/test-ushell-vm.py` to launch the user-space shell
+  prototype and verify its line input, directory changes and file operations.
 - Run `python3 scripts/test-acpi-vm.py` for ACPI reboot (second boot), HPET
   timer 0 at 100 Hz, and poweroff (QEMU exits).
 - Run `python3 scripts/test-security-vm.py` for SMEP/SMAP CR4 state and a
