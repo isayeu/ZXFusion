@@ -2,6 +2,12 @@
 
 ## Сделано
 
+- [x] Добавить Linux-подобный запуск программ из `/USR/BIN` по имени:
+      kernel shell и `USHELL` разрешают `zx48`, `ushell`, `args` и другие
+      имена без полного пути и с аргументами. `USHELL` запускает внешние
+      приложения через обычный child, ждёт их, сбрасывает graphics/console
+      state и перерисовывает transcript; тест проверяет bare-name, `run`,
+      аргументы и возврат из ZXFM.
 - [x] Добавить первый user-space shell: opt-in `USHELL.ELF` с файловыми
       командами, общим readline helper и тестом `scripts/test-ushell-vm.py`.
       Kernel shell остаётся shell по умолчанию и запускает приложения.
@@ -803,15 +809,16 @@ ZX Fusion развивается одновременно как совреме�
 ### 3. Современная ОС: процессный ABI, приложения и файлы
 - [ ] **TTY и виртуальные консоли.** Общий TTY core уже вынесен: `zx_pty` и
       каждая локальная консоль используют `zx_tty`; есть opt-in
-      `USHELL.ELF`, но полноценный user-space shell с запуском приложений и
-      per-console shell ещё не сделаны.
+      `USHELL.ELF`, который запускает `/USR/BIN` программы по имени. Остаются
+      per-console user-space shell, полноценный foreground-root chaining и
+      screen-snapshot path для дочерних приложений.
       Три текстовые виртуальные консоли с отдельными framebuffer snapshot,
       строкой ввода, current directory и переключением
       `Ctrl+Alt+F1..F3`/`CONSOLE N` уже добавлены (см. «Сделано»); history,
       current directory, line-based scrollback и text screen cells/attributes
       теперь per-console, alternate shell screen восстанавливается после
       полноэкранных приложений, graphics/full-screen input state теперь
-      per-console, но shell loop общий. Остаются полноценный user-space shell,
+      per-console, но shell loop общий. Остаются per-console shell,
       графические консоли и queued output path локальной консоли. Зависит от
       users/permissions для локального логина (`docs/TERMINAL.md`).
 - [ ] **Нативный терминальный мультиплексор (zxmux).** Не портировать tmux

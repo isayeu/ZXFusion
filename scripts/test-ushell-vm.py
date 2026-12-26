@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""End-to-end VM test for the opt-in user-space shell prototype."""
+"""End-to-end VM test for the opt-in user-space shell prototype.
+
+Checks bare /USR/BIN command launch, file operations, external child
+applications with arguments, and returning from a full-screen child.
+"""
 
 from __future__ import annotations
 
@@ -146,7 +150,7 @@ def run_case() -> dict:
             time.sleep(0.1)
         sock, command = qmp_connect(qmp_path)
 
-        type_text(command, "run ushell\n")
+        type_text(command, "ushell\n")
         wait_for_debug(debug_log, "entering user application from shell")
         time.sleep(1.0)
         type_text(command, "cd /home/a\n")
@@ -156,6 +160,16 @@ def run_case() -> dict:
         type_text(command, "ls\n")
         type_text(command, "cat mark.txt\n")
         type_text(command, "help\n")
+        type_text(command, "args alpha beta\n")
+        time.sleep(1.0)
+        type_text(command, "cp /home/args.txt /home/bare.txt\n")
+        time.sleep(0.5)
+        type_text(command, "run args gamma delta\n")
+        time.sleep(1.0)
+        type_text(command, "zxfm\n")
+        time.sleep(1.0)
+        send_key(command, "esc", 60)
+        time.sleep(1.0)
         type_text(command, "exit\n")
         wait_for_debug(debug_log, "user application pages released")
     finally:
@@ -182,14 +196,21 @@ def run_case() -> dict:
     final = extract(home, "/A/SUB/FINAL.TXT", working)
     proof = extract(home, "/A/SUB/PROOF.TXT", working)
     other = extract(home, "/B/SUB/FINAL.TXT", working)
+    args = extract(home, "/ARGS.TXT", working)
+    bare = extract(home, "/BARE.TXT", working)
     if final != b"MARKER A\n":
         raise AssertionError("user-space shell did not create the expected file")
     if proof is not None:
         raise AssertionError("user-space shell move did not remove the source")
     if other is not None:
         raise AssertionError("user-space shell used the wrong working directory")
+    if args is None or b"gamma\n" not in args or b"delta\n" not in args:
+        raise AssertionError("user-space shell explicit launch did not pass arguments")
+    if bare is None or b"alpha\n" not in bare or b"beta\n" not in bare:
+        raise AssertionError("user-space shell bare-name launch did not pass arguments")
     return {"case": "ushell", "started": True, "cd": True,
-            "mkdir": True, "cp": True, "mv": True, "exit": True}
+            "mkdir": True, "cp": True, "mv": True, "launch": True,
+            "run": True, "fullscreen": True, "exit": True}
 
 
 def main() -> int:

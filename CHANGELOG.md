@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-26 — Direct program names and USHELL app launch
+
+- Resolve bare `/USR/BIN` program names in the kernel shell, so `zx48`, `ushell` and other installed apps start without `RUN` or a full path.
+- Teach `USHELL` to launch `/USR/BIN` children with arguments, wait for them, reset console/graphics state and redraw its transcript.
+- Extend `test-ushell-vm.py` with bare-name launch, explicit `run`, argument passing and return from a full-screen ZXFM child.
+
 ## 2026-12-26 — User-space shell prototype
 
 - Add the opt-in `USHELL.ELF` foreground application with file-system commands, hostname, uptime, echo, clear and exit.

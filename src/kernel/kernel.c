@@ -2071,6 +2071,13 @@ static int process_is_foreground_root(unsigned int slot) {
            processes[slot].foreground_root;
 }
 
+static void clear_foreground_child_launch_state(void) {
+    pending_basic_path[0] = '\0';
+    pending_spectrum_path[0] = '\0';
+    pending_playwav_path[0] = '\0';
+    return_to_file_manager = 0;
+}
+
 static zx_u64 return_to_shell_from_foreground(void) {
     for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i) {
         if (!processes[i].foreground) continue;
@@ -2099,6 +2106,8 @@ zx_u64 scheduler_syscall_exit(zx_u64 frame_pointer) {
     if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT) return 0;
     int old = current_process;
     int foreground_root = process_is_foreground_root((unsigned int)old);
+    if (!foreground_root && processes[old].foreground)
+        clear_foreground_child_launch_state();
     terminal_owner_cleanup(processes[old].pid);
     net_tcp_close_owner(processes[old].pid);
     process_publish_exit((unsigned int)old, processes[old].exit_kind,
@@ -2112,6 +2121,8 @@ zx_u64 scheduler_fault(zx_u64 frame_pointer) {
     if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT) return 0;
     int old = current_process;
     int foreground_root = process_is_foreground_root((unsigned int)old);
+    if (!foreground_root && processes[old].foreground)
+        clear_foreground_child_launch_state();
     processes[old].saved_frame = frame_pointer;
     terminal_owner_cleanup(processes[old].pid);
     net_tcp_close_owner(processes[old].pid);
@@ -5859,6 +5870,53 @@ static int shell_parse_run(const char *arguments, char *path,
     return 1;
 }
 
+static int shell_launch_named(const char *arguments) {
+    char path_argument[64], app_arguments[ZX_PROCESS_ARGS_MAX];
+    unsigned int app_arguments_length = 0;
+    if (!shell_parse_run(arguments, path_argument, sizeof(path_argument),
+                         app_arguments, sizeof(app_arguments),
+                         &app_arguments_length) || !path_argument[0])
+        return 0;
+    char candidate[64];
+    if (!normalize_path(path_argument, candidate)) return 0;
+    int has_slash = 0;
+    for (unsigned int i = 0; path_argument[i]; ++i)
+        if (path_argument[i] == '/') has_slash = 1;
+    zx_u32 image_size = 0;
+    if (has_slash) {
+        if (!disk_ready ||
+            !vfs_read_app(candidate, app_image, sizeof(app_image), &image_size))
+            return 0;
+        run_application(candidate,
+                        app_arguments_length ? app_arguments : 0,
+                        app_arguments_length);
+        return 1;
+    }
+    if (disk_ready &&
+        vfs_read_app(candidate, app_image, sizeof(app_image), &image_size)) {
+        run_application(candidate,
+                        app_arguments_length ? app_arguments : 0,
+                        app_arguments_length);
+        return 1;
+    }
+    static const char system_bin[] = "/USR/BIN/";
+    char system_path[64];
+    unsigned int length = sizeof(system_bin) - 1;
+    for (unsigned int i = 0; i < length; ++i) system_path[i] = system_bin[i];
+    unsigned int i = 0;
+    while (path_argument[i] && length + 1 < sizeof(system_path))
+        system_path[length++] = path_argument[i++];
+    if (path_argument[i] != '\0') return 0;
+    system_path[length] = '\0';
+    if (!disk_ready ||
+        !vfs_read_app(system_path, app_image, sizeof(app_image), &image_size))
+        return 0;
+    run_application(system_path,
+                    app_arguments_length ? app_arguments : 0,
+                    app_arguments_length);
+    return 1;
+}
+
 static int shell_parse_ip_object(const char *arguments, char object[16]) {
     while (*arguments) {
         while (*arguments == ' ' || *arguments == '\t') ++arguments;
@@ -5995,6 +6053,9 @@ static void run_command(void) {
         console_text("RUN NAME [ARGS]  CURRENT DIRECTORY OR /USR/BIN");
         console_text("RUN PATH [ARGS]  START ELF BY PATH");
         console_text("RUN /USR/BIN/DRAW.ELF  GRAPHICS PAINT APP");
+        console_text("ZX48  RUN ZX48.ELF");
+        console_text("USHELL  RUN USER-SPACE SHELL PROTOTYPE");
+        console_text("OTHER /USR/BIN NAME  RUN IT DIRECTLY WITH ARGS");
         console_text("CLEAR CLEAR THE SCREEN");
         console_text("CONSOLE N SWITCH TEXT CONSOLE 1-3");
         console_text("PGUP/PGDN SCROLL CONSOLE HISTORY");
@@ -6405,7 +6466,7 @@ static void run_command(void) {
         append_decimal(message, &length, timer_ticks() / 100);
         message[length] = '\0';
         console_text(message);
-    } else {
+    } else if (!shell_launch_named(input_line)) {
         console_text("UNKNOWN COMMAND - TYPE HELP");
     }
 }

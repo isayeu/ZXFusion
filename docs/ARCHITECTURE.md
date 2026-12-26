@@ -163,9 +163,10 @@ Process-owned PTY objects can attach local or SSH children and
 exchange byte streams, but they are not screen consoles. The first reusable
 TTY slices are implemented: PTYs embed `zx_tty`, and every local console embeds
 `zx_tty` for its queued input path; an opt-in user-space shell prototype also
-uses the SDK line editor. The next terminal steps are routing local console
-output through the queued TTY path, routing console APIs through the process
-binding, and adding a native multiplexer instead of porting upstream tmux.
+uses the SDK line editor and launches `/USR/BIN` children. The next terminal
+steps are routing local console output through the queued TTY path, per-console
+shells and process-bound console APIs, and adding a native multiplexer instead
+of porting upstream tmux.
 Native full-screen applications need per-console or
 per-pane console objects rather than raw ANSI byte streams. The staged design,
 options and tmux assessment are documented in [TERMINAL.md](TERMINAL.md).

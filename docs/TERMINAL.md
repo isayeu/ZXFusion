@@ -4,7 +4,8 @@ Status: design note. Local process-owned PTYs and three text virtual consoles
 with a shared kernel shell exist. A reusable `zx_tty` core now backs the SSHD
 PTY line discipline, and each local console now owns a `zx_tty` object for its
 queued input path. An opt-in user-space shell prototype (`USHELL.ELF`) also
-exists; per-console shells and `zxmux` remain unimplemented.
+exists and can launch `/USR/BIN` applications; per-console shells and `zxmux`
+remain unimplemented.
 
 ## Decision
 
@@ -25,8 +26,9 @@ after a POSIX compatibility layer exists.
   histories and current directories; `Ctrl+Alt+F1..F3` and the shell
   `CONSOLE N` command switch the active console.
 - `USHELL.ELF` is a foreground-only user-space shell prototype that uses the
-  SDK line editor and filesystem syscalls. The kernel shell remains the
-  default launcher for this and other native applications.
+  SDK line editor and filesystem syscalls. It launches `/USR/BIN` programs by
+  name with arguments as foreground child processes. The kernel shell remains
+  the default launcher for this and other native applications.
 - The local console is line-oriented (`zx_write` plus native full-screen
   drawing calls); it does not interpret general ANSI/terminal escape streams.
 - PTY objects are process-owned: any process can create one, attach a child
@@ -76,6 +78,11 @@ after a POSIX compatibility layer exists.
 - First user-space shell slice: `USHELL.ELF` supports file-system commands
   (`pwd`, `cd`, `ls`, `cat`, `mkdir`, `rm`, `cp`, `mv`, `df`), hostname,
   uptime, echo, clear and exit through the shared readline helper.
+- USHELL application launch: bare `/USR/BIN` names and `run PROGRAM [ARGS]`
+  spawn foreground child processes through `zx_spawn_args` and `zx_wait`.
+  After the child exits, USHELL resets graphics/console state and redraws its
+  transcript. The kernel shell and USHELL both resolve `/USR/BIN` names
+  directly, including `zx48` and `ushell`.
 
 ## Gaps
 
@@ -93,7 +100,10 @@ after a POSIX compatibility layer exists.
   job-control model is not.
 - No ANSI/terminal emulation on the local console.
 - The user-space shell is only an opt-in prototype; the default local shell is
-  still part of the kernel, and the prototype does not launch applications.
+  still part of the kernel, and per-console user-space shells are not
+  implemented. Child applications launched from USHELL use the user-space
+  launcher path rather than the kernel shell's foreground-root chaining and
+  screen-snapshot path.
 - No users, permissions or local login/getty model.
 
 ## Target user experience
@@ -148,10 +158,10 @@ application port.
    PTY state into the reusable TTY object.
 3. Text virtual consoles with keyboard switching are implemented; add the
    native `zxmux` screen and key bindings on top of the console object.
-4. Move or clone the shell per console. The first user-space shell prototype
-   (`USHELL.ELF`) exists; full application launch and per-console user-space
-   shells remain. Process ABI v2 already provides the process and argv
-   foundation.
+4. Move or clone the shell per console. The user-space shell prototype
+   (`USHELL.ELF`) now launches applications by name, but default launching,
+   kernel-shell-equivalent chaining and per-console user-space shells remain.
+   Process ABI v2 already provides the process and argv foundation.
 5. Use the available `wait`/`join`/`kill`/priority support and enough process
    slots for local shells, SSH sessions and applications.
 6. Add users, permissions and local login/getty before treating consoles as
