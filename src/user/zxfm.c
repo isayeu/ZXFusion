@@ -63,12 +63,14 @@ static int is_audio_file(const zx_dir_entry *entry);
 static int is_stc_file(const zx_dir_entry *entry);
 static int is_wav_file(const zx_dir_entry *entry);
 static int is_ogg_file(const zx_dir_entry *entry);
+static int is_elf_file(const zx_dir_entry *entry);
 static int is_key(int key, char upper, char lower);
 static void copy_text(char *target, const char *source, unsigned int capacity);
 static int make_child_path(char result[64], const char *parent, const char *name);
 static int panel_is_vdisk(const mc_panel *panel);
 static int save_disk_state(void);
 static int load_disk_state(void);
+static void run_elf(const mc_panel *panel);
 
 static int save_session_state(void) {
     mc_session_state state;
@@ -366,12 +368,7 @@ static void draw_entry(char line[MC_LINE_WIDTH + 1], unsigned int offset,
          is_disk_file(entry) ? "DISK" :
          is_audio_file(entry) ? "AUDIO" :
          is_stc_file(entry) ? "STC" : "FILE");
-    if (!entry->is_directory) {
-        unsigned int name_length = text_length(entry->name);
-        if (name_length >= 4 && entry->name[name_length - 1] == 'F' &&
-            entry->name[name_length - 2] == 'L' && entry->name[name_length - 3] == 'E')
-            kind = "APP";
-    }
+    if (!entry->is_directory && is_elf_file(entry)) kind = "APP";
     set_line_text(line, offset + 34, kind, 6);
 }
 
@@ -699,12 +696,7 @@ static void show_item_information(const mc_panel *panel) {
                        is_disk_file(entry) ? "+3 FLOPPY DISK" :
                        is_audio_file(entry) ? "PCM AUDIO FILE" :
                        is_stc_file(entry) ? "STC AY MUSIC MODULE" : "FILE";
-    if (!entry->is_directory) {
-        unsigned int length = text_length(entry->name);
-        if (length >= 4 && entry->name[length - 4] == '.' &&
-            entry->name[length - 3] == 'E' && entry->name[length - 2] == 'L' &&
-            entry->name[length - 1] == 'F') kind = "APPLICATION";
-    }
+    if (!entry->is_directory && is_elf_file(entry)) kind = "APPLICATION";
     unsigned int value = entry->size;
     int size_known = 1;
     if (entry->is_directory) {
@@ -811,8 +803,10 @@ static void show_file(const mc_panel *panel) {
     }
     if (is_tap_file(entry) || is_snapshot_file(entry) ||
         is_screen_file(entry) || is_rom_file(entry) || is_disk_file(entry) ||
-        is_audio_file(entry) || is_stc_file(entry)) {
-        const char *description = is_screen_file(entry) ?
+        is_audio_file(entry) || is_stc_file(entry) || is_elf_file(entry)) {
+        const char *description = is_elf_file(entry) ?
+            "NATIVE ZX FUSION ELF APPLICATION" :
+            is_screen_file(entry) ?
             "BINARY ZX SPECTRUM 6912-BYTE SCREEN" :
             is_snapshot_file(entry) ? "BINARY ZX SPECTRUM SNA/Z80 SNAPSHOT" :
             is_rom_file(entry) ? "BINARY ZX SPECTRUM 48K/128K/+2/+3 ROM" :
@@ -820,7 +814,9 @@ static void show_file(const mc_panel *panel) {
             is_audio_file(entry) ? "PCM AUDIO FILE (WAV/OGG)" :
             is_stc_file(entry) ? "AY MUSIC MODULE (STC)" :
             "BINARY ZX SPECTRUM CASSETTE IMAGE";
-        const char *action = is_screen_file(entry) ?
+        const char *action = is_elf_file(entry) ?
+            "ENTER IN FILE LIST RUNS THIS APPLICATION" :
+            is_screen_file(entry) ?
             "ENTER IN FILE LIST DISPLAYS THIS SCREEN IN ZX48" :
             is_snapshot_file(entry) ? "ENTER IN FILE LIST RUNS THIS SNAPSHOT IN ZX48" :
             is_rom_file(entry) ? "ENTER IN FILE LIST BOOTS THIS ROM IN ZX48" :
@@ -893,6 +889,10 @@ static void activate_selection(mc_panel *panel) {
     if (panel->count <= 0 || panel->selected >= panel->count) return;
     const zx_dir_entry *entry = &panel->entries[panel->selected];
     if (!entry->is_directory) {
+        if (is_elf_file(entry)) {
+            run_elf(panel);
+            return;
+        }
         show_file(panel);
         return;
     }
@@ -915,6 +915,33 @@ static int selected_path(char result[64], const mc_panel *panel) {
     if (panel->selected < 0 || panel->selected >= panel->count ||
         panel->entries[panel->selected].is_directory) return 0;
     return make_child_path(result, panel->path, panel->entries[panel->selected].name);
+}
+
+static void run_elf(const mc_panel *panel) {
+    char path[64];
+    if (!selected_path(path, panel)) {
+        set_status("PATH TOO LONG");
+        return;
+    }
+    int pid = zx_spawn(path);
+    if (pid < 0) {
+        set_status("CANNOT START ELF PROGRAM");
+        return;
+    }
+    zx_process_status status = {0};
+    int waited = zx_wait(pid, &status);
+    (void)zx_gfx_mode(0);
+    (void)reload_panel((mc_panel *)panel);
+    if (waited != pid) {
+        set_status("PROGRAM WAIT FAILED");
+    } else if (status.kind != ZX_PROCESS_STATUS_EXITED) {
+        set_status("PROGRAM FAILED");
+    } else if (status.value != 0) {
+        set_status("PROGRAM EXIT ERROR");
+    } else {
+        set_status("PROGRAM FINISHED");
+    }
+    draw_screen();
 }
 
 static unsigned int append_number(char *buffer, unsigned int offset, unsigned int value) {
@@ -1024,6 +1051,13 @@ static int is_ogg_file(const zx_dir_entry *entry) {
     return length >= 4 && entry->name[length - 4] == '.' &&
            entry->name[length - 3] == 'O' && entry->name[length - 2] == 'G' &&
            entry->name[length - 1] == 'G';
+}
+
+static int is_elf_file(const zx_dir_entry *entry) {
+    unsigned int length = text_length(entry->name);
+    return length >= 4 && entry->name[length - 4] == '.' &&
+           entry->name[length - 3] == 'E' && entry->name[length - 2] == 'L' &&
+           entry->name[length - 1] == 'F';
 }
 
 static int is_loadable_basic_file(const zx_dir_entry *entry) {
@@ -2515,7 +2549,7 @@ static int edit_selected_file(mc_panel *panel) {
     }
     if (is_tap_file(entry) || is_snapshot_file(entry) ||
         is_screen_file(entry) || is_rom_file(entry) || is_audio_file(entry) ||
-        is_stc_file(entry)) {
+        is_stc_file(entry) || is_elf_file(entry)) {
         set_status("BINARY FILE - USE F3 OR ENTER");
         return -1;
     }
