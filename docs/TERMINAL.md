@@ -19,8 +19,8 @@ after a POSIX compatibility layer exists.
 ## Current foundations
 
 - The kernel shell is kernel-side and uses the active text console. Three
-  text consoles have separate framebuffer snapshots, input-line state, draft
-  history state and current directories; `Ctrl+Alt+F1..F3` and the shell
+  text consoles have separate framebuffer snapshots, input-line state, command
+  histories and current directories; `Ctrl+Alt+F1..F3` and the shell
   `CONSOLE N` command switch the active console.
 - The local console is line-oriented (`zx_write` plus native full-screen
   drawing calls); it does not interpret general ANSI/terminal escape streams.
@@ -29,9 +29,10 @@ after a POSIX compatibility layer exists.
   input/output rings and ownership model.
 - Processes have independent address spaces, argv, environment, eight slots and
   a preemptive scheduler.
-- The 11-12 MiB part of the user window contains a 960 KiB page-granular
-  anonymous heap and a 64 KiB stack window with per-process stack ASLR and a
-  guard page; ELF images fit below 11 MiB.
+- The 10.75-11 MiB part of the user window is a 256 KiB shared-mapping window;
+  the 11-12 MiB part contains a 960 KiB page-granular anonymous heap and a
+  64 KiB stack window with per-process stack and heap-base ASLR and a guard
+  page; ELF images fit below 10.75 MiB.
 - Process-owned message channels with inherited handles, single/any-handle
   blocking wait and nonblocking select provide bounded IPC for a future
   user-space shell or multiplexer control path.
@@ -42,7 +43,21 @@ after a POSIX compatibility layer exists.
 
 - Text virtual consoles are implemented as a first slice: console switching
   saves and restores each console's full framebuffer, while shell input,
-  history cursor and current directory are per-console.
+  history, history cursor and current directory are per-console. Command
+  history is persisted separately in `/VAR/LOG/SHELL.HST`, `SHELL2.HST` and
+  `SHELL3.HST`.
+- Each console keeps a 128-line scrollback of completed shell output;
+  PageUp/PageDown show older lines and restore the live screen when returning
+  to the bottom.
+- Text-screen cell pixels, ink/paper/native colors, attributes, full-screen
+  mode, ZX bitmap/UDG/border/cursor state and full-screen input buffers are
+  per-console and PMM-backed; a foreground root application sets that
+  console's foreground owner, and every process records its bound console.
+- Shell line scrollback survives foreground application runs because
+  application screen clears no longer discard the console's command history.
+- Full-screen and graphics applications run over a saved alternate shell
+  screen; a normal exit restores the previous framebuffer and output row while
+  the application's lines remain in the scrollback history.
 - Switching is refused while a foreground application or graphics mode is
   active, so full-screen applications retain the existing console behavior.
 - PTY objects remain byte streams and are unchanged; local PTYs are still
@@ -50,11 +65,10 @@ after a POSIX compatibility layer exists.
 
 ## Gaps
 
-- The local `zx_console` state is not yet unified with the PTY object and does
-  not yet provide screen cells with independent attributes, scrollback or a
-  per-console foreground owner.
-- The command history list and the kernel shell execution loop are shared
-  between consoles.
+- The local `zx_console` state is not yet unified with the PTY object, and
+  shell scrollback is line-based rather than a full screen-cell history.
+- The kernel shell execution loop is shared between consoles; each console has
+  its own command history and history file.
 - Console, keyboard and graphics APIs are global rather than scoped to the
   current process's console.
 - PTY streams are not yet screen consoles: there is no per-pane screen buffer,

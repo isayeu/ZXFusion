@@ -16,7 +16,9 @@ filesystems are on the roadmap.
 | `/HOME` | Writable user programs and BASIC array data |
 | `/MNT/VDISK` | Read-only FAT16 snapshot of the host `vdisk/` directory in QEMU |
 | `/TMP` | Reserved for temporary files |
-| `/VAR/LOG/SHELL.HST` | Persistent shell command history |
+| `/VAR/LOG/SHELL.HST` | Persistent shell command history for console 1 |
+| `/VAR/LOG/SHELL2.HST` | Persistent shell command history for console 2 |
+| `/VAR/LOG/SHELL3.HST` | Persistent shell command history for console 3 |
 | `/VAR/LOG/SSHD.LOG` | Persistent SSH protocol and client activity log; created on first SSHD event |
 | `/VAR/LIB/ZXFM/DELTEST` | Disposable ZXFM file-operation fixtures |
 

@@ -247,10 +247,11 @@ set of ZX Fusion commands rather than POSIX shell syntax. The SSH `run` command
 forwards argv to ELF apps through a PTY, and a null environment inherits the
 SSHD environment. Each SSH transport supports up to four
 simultaneous channels with isolated session and SFTP state. The kernel maps a
-4 MiB user region from 8 to 12 MiB; its 11-12 MiB part contains a 960 KiB
-anonymous heap, a guard page and a 64 KiB stack window with per-process stack
-ASLR. ELF images stay below 11 MiB, and SSHD's larger per-channel state fits
-below that stack. OpenSSH local `-L`
+4 MiB user region from 8 to 12 MiB; its 10.75-11 MiB part is a 256 KiB shared
+window, and its 11-12 MiB part contains a 960 KiB anonymous heap, a guard page
+and a 64 KiB stack window with per-process stack and heap-base ASLR. ELF images stay below
+10.75 MiB, and SSHD's larger per-channel state fits below that stack. OpenSSH
+local `-L`
 forwarding supports `direct-tcpip` channels and IPv4 address literals as the
 target. SSH `-L` resolves IPv4 hostnames through the guest DNS resolver as well
 as accepting address literals. The current QEMU network uses DNS at

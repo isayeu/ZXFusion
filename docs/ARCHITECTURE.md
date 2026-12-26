@@ -48,15 +48,21 @@ runtime. The modern-OS track shapes the kernel and system services:
   the first C call; the user runtime initializes its per-process canary from
   `zx_random` before `zx_main`. The UEFI loader remains built without stack
   protection.
+- Kernel KASLR chooses one of 32 prelinked 64 KiB-spaced layouts at boot; user
+  ELF images are loaded at a random bias using retained relocation sections,
+  and stack/heap bases are randomized per process. CPU feature fallbacks and
+  their limitations are documented in [CPU_FEATURES.md](CPU_FEATURES.md).
 
 Process/SDK ABI v2 is complete (argv/env, wait/join/kill, priority, eight slots,
 user heap, message channels, blocking wait and ZXFM argv handoff are
-available). The next modern-OS milestones are remaining IPC work (shared
-memory and richer handle dispatch; message channels, handle inheritance,
-blocking single-handle and wait-any, and nonblocking select are available),
-SMP and threads, user accounts and
-permissions, security hardening (stack ASLR, guard page and stack canaries are
-present; KASLR/full ASLR, capability/least-privilege policy and audit remain), ACPI
+available). IPC base mechanisms are complete: message channels, handle
+inheritance and rights/transfer, blocking single-handle and wait-any,
+nonblocking select, stream pipes, shared-memory mappings and per-process
+capability masks. The next modern-OS milestones are SMP and threads, user accounts and
+permissions, security hardening (kernel KASLR, user image ASLR, stack and
+heap-base ASLR, guard page, stack canaries, per-process FS/NET/PROC/AUDIT
+capability masks, per-handle rights/transfer and the kernel audit ring are
+present; CPU feature fallbacks are documented), ACPI
 suspend/resume, APIC timer and device management, a modern filesystem
 engine and production TCP reliability. The detailed staged plan is in
 [TODO.md](TODO.md).
@@ -144,17 +150,22 @@ kernel services for storage, scheduling, and devices.
 ## Local terminals and multiplexing
 
 The local shell is currently kernel-side. Three text virtual consoles keep
-separate framebuffer snapshots, input-line state and current directories;
-`Ctrl+Alt+F1..F3` or shell `CONSOLE N` switches the active console, and
-switching is refused while a foreground application or graphics mode is
-active. The console, keyboard and graphics APIs still operate on the active
-console rather than a per-process console object. Process-owned PTY objects
-can attach local or SSH children and exchange byte streams, but they are not
-screen consoles. The next terminal step is a reusable TTY/console object shared
-with PTYs, per-console shell state and a native multiplexer instead of porting
-upstream tmux. Native full-screen applications need per-console or per-pane
-console objects rather than raw ANSI byte streams. The staged design, options
-and tmux assessment are documented in [TERMINAL.md](TERMINAL.md).
+separate framebuffer snapshots, input-line state, command histories and current
+directories, plus per-console text-screen cells/attributes, graphics state,
+full-screen input buffers and foreground ownership; `Ctrl+Alt+F1..F3` or
+shell `CONSOLE N` switches the active console,
+and switching is refused while a foreground application or graphics mode is
+active. Processes record their bound console, but console, keyboard and
+graphics APIs still operate on the active console rather than routing through
+that binding. Full-screen applications run over an alternate shell screen that
+is restored on normal exit while their lines remain in the scrollback history.
+Process-owned PTY objects can attach local or SSH children and
+exchange byte streams, but they are not screen consoles. The next terminal step
+is a reusable TTY object shared with PTYs, routing console APIs through the
+process binding, and adding a native multiplexer instead of porting upstream
+tmux. Native full-screen applications need per-console or
+per-pane console objects rather than raw ANSI byte streams. The staged design,
+options and tmux assessment are documented in [TERMINAL.md](TERMINAL.md).
 
 ## Process and CPU model
 
@@ -178,14 +189,22 @@ lazy pages before the kernel reads or writes those buffers. This reduces
 startup allocation for programs with large static buffers while preserving
 zero-initialized memory semantics.
 
-The 11-12 MiB portion of the user window contains a 960 KiB page-granular
-anonymous heap, a guard page and a 64 KiB stack window; ELF images must end
-below 11 MiB. Each process maps its 32 KiB stack at one of eight randomized
-page offsets, leaving the page below the chosen stack unmapped. Each process
-tracks allocated heap pages in a bitmap. `zx_alloc` finds a free run, maps
+The 10.75-11 MiB portion of the user window is a 256 KiB shared-mapping
+window. The 11-12 MiB portion contains a 960 KiB page-granular anonymous heap,
+a guard page and a 64 KiB stack window; ELF images must end below 10.75 MiB.
+The UEFI loader reserves 2-8 MiB, selects one of 32 prelinked kernel layouts in
+64 KiB steps and keeps the boot/TSS stacks at fixed top addresses; native ELF
+images retain relocation sections and receive a random page-aligned load bias
+inside the 8-10.75 MiB image window. Absolute addresses in hand-written code
+that are not covered by ELF relocations are therefore not supported.
+Each process maps its 32 KiB stack at one of eight randomized page offsets,
+leaving the page below the chosen stack unmapped, and reserves a random
+0-63-page base region in its heap. Each process tracks allocated heap pages in
+a bitmap. `zx_alloc` finds a free run, maps
 zeroed writable non-executable pages and returns a page-aligned address;
 `zx_free` unmaps and returns the pages to the physical allocator.
-Address-space destruction also reclaims any pages still mapped at process exit.
+Address-space destruction reclaims process-owned image/heap/stack pages;
+shared-memory leaves stay owned by their object reference counts.
 
 IPC message channels are referenced-counted kernel objects. Each process has an
 eight-entry local handle table; `zx_spawn` copies the parent's table into the
@@ -196,9 +215,25 @@ references; the object is destroyed when the last reference disappears.
 `ZX_CHANNEL_WAIT_FOREVER`; send/destroy wakes waiters through the saved
 syscall frame. `zx_channel_select` maps a handle bitmask to the subset with
 queued messages without blocking; `zx_channel_wait_any` blocks on such a mask
-and returns its ready subset. This is intentionally narrower than POSIX pipes:
-stream pipes, shared memory and capability-scoped transfer are still future
-work.
+and returns its ready subset. Stream pipes add a separate referenced-counted
+one-way buffered object with inherited read/write endpoints, 4096-byte
+capacity, nonblocking read/write, EOF after the last write end closes and
+blocking read/write readiness waits. Shared-memory objects add referenced-
+counted multi-page ranges mapped into a per-process 256 KiB window with
+inherited handles. Processes also carry an FS/NET/PROC/AUDIT capability mask:
+`zx_set_child_capabilities` selects the mask inherited by future children
+without changing the parent's own rights, `zx_drop_capability` irreversibly
+clears bits, and the syscall dispatcher rejects filesystem/network/process/
+audit-read calls whose capability is absent. Per-handle rights on channels, pipes and
+shared memory can be narrowed with `zx_handle_restrict`, and mapping a shared
+handle without write rights is read-only. `zx_channel_send_handle` attaches one
+handle descriptor with a message, transfers a reference and preserves or
+narrows rights; `zx_channel_receive_handle` installs a new local handle.
+Normal receive refuses handle-carrying messages, channel destruction releases
+queued references, and channel-handle transfer rejects queue cycles. A
+64-entry kernel audit ring records process spawn/exit, capability changes,
+handle restrictions and handle transfer; `zx_audit_read` drains entries and
+requires `ZX_CAP_AUDIT`.
 
 ### Interrupt register preservation
 

@@ -18,11 +18,11 @@ Several peripherals and some ULA timing details are still missing; the 16K
 hardware modifier, +2A/+3 memory map, four-bank ROM boot and +3 floating-bus
 latch are now present. Process/SDK ABI v2 is complete: argv/env,
 wait/join/kill, priority, eight slots, a user heap and ZXFM argument handoff
-are present. The modern-OS roadmap continues with remaining IPC work (shared
-memory, stream pipes and richer handle dispatch; message channels, handle
-inheritance, blocking single-handle and wait-any, and nonblocking select are
-present),
-SMP/threads, user permissions,
+are present. IPC base mechanisms are complete: message channels, handle
+inheritance and rights/transfer, blocking single-handle and wait-any,
+nonblocking select, stream pipes, shared-memory mappings and per-process
+capability masks. The modern-OS roadmap continues with SMP/threads, user
+permissions,
 ACPI suspend/resume, APIC timer, security hardening and a richer storage
 stack. Three text virtual consoles with a shared kernel shell are implemented;
 the remaining local terminal, per-console shell and native-multiplexer plan is
@@ -49,10 +49,10 @@ beeper; без AC'97 остаётся прежний одноголосный PC
 +3 floating-bus latch
 и базовая точность ULA уже реализованы. Process/SDK ABI v2 завершён: argv/env,
 wait/join/kill, priority, восемь слотов, user heap и передача аргументов из
-ZXFM уже есть. Следующие вехи — оставшаяся часть IPC (shared memory,
-потоковые pipes и richer handle dispatch; message channels, наследование
-handles, blocking wait для одного handle или набора и nonblocking select уже
-есть), SMP/потоки,
+ZXFM уже есть. Базовые IPC-механизмы завершены: message channels,
+наследование handles и rights/transfer, blocking wait для одного handle или
+набора, nonblocking select, stream pipes, shared memory mappings и
+per-process capability masks. Следующие вехи — SMP/потоки,
 права пользователей,
 ACPI suspend/resume,
 таймер APIC, усиление безопасности и более развитый стек хранения. Три
@@ -87,13 +87,14 @@ scheduler, UEFI boot and PCI device discovery, a VFS with explicit mounts and
 process-owned streaming handles, AHCI/AC'97/E1000 drivers, DHCP-configured IPv4
 with on-link/default routes, TCP and an SSH server. Process/SDK ABI v2 is
 complete (argv/env, wait/join/kill, priority, eight slots, a user heap and ZXFM
-argument handoff are available). The next modern-OS milestones are remaining
-IPC work (shared memory, stream pipes and richer handle dispatch; message
-channels, handle inheritance, blocking single-handle and wait-any, and
-nonblocking select are available), SMP/threads, user
-accounts and permissions, security hardening (stack ASLR and a guard page are
-present, as are kernel/user stack canaries; KASLR/full ASLR,
-capability/least-privilege policy and audit remain), ACPI suspend/resume,
+argument handoff are available). IPC base mechanisms are complete: message
+channels, handle inheritance and rights/transfer, blocking single-handle and
+wait-any, nonblocking select, stream pipes, shared-memory mappings and
+per-process capability masks. The next modern-OS milestones are SMP/threads,
+user accounts and permissions, security hardening (kernel KASLR, user image
+ASLR, stack and heap-base ASLR, a guard page, kernel/user stack canaries,
+per-process FS/NET/PROC/AUDIT capability masks, per-handle rights/transfer and
+the kernel audit ring are present; CPU feature fallbacks are documented), ACPI suspend/resume,
 APIC timer and device management, a modern filesystem
 engine and production TCP reliability.
 
@@ -105,13 +106,15 @@ engine and production TCP reliability.
 дескрипторами, драйверы AHCI/AC'97/E1000, DHCP-настроенный IPv4 с таблицей
 маршрутов, TCP и SSH-сервер. Process/SDK ABI v2 завершён (argv/env,
 wait/join/kill, priority, восемь слотов, user heap и передача аргументов из
-ZXFM). Следующие вехи современной ОС — оставшаяся часть IPC (shared memory,
-потоковые pipes и richer handle dispatch; message channels, наследование
-handles, blocking wait для одного handle или набора и nonblocking select уже
-есть), SMP/потоки,
+ZXFM). Базовые IPC-механизмы завершены: message channels, наследование
+handles и rights/transfer, blocking wait для одного handle или набора,
+nonblocking select, stream pipes, shared memory mappings и per-process
+capability masks. Следующие вехи — SMP/потоки,
 пользователи и права,
-усиление безопасности (stack ASLR, guard page и stack canaries уже есть;
-остаются KASLR/full ASLR, capability/least-privilege policy и аудит),
+усиление безопасности (KASLR, image ASLR, stack ASLR, heap-base ASLR, guard page,
+stack canaries, per-process FS/NET/PROC/AUDIT capability masks,
+per-handle rights/transfer и kernel audit ring уже есть; fallback-и CPU-функций
+документированы),
 ACPI suspend/resume, таймер APIC и управление устройствами, современный файловый
 движок и надёжный TCP.
 
@@ -134,8 +137,17 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
 - SMEP/SMAP when supported and W^X user mappings: ELF rejects W+X segments;
   SMAP user-memory access is confined to the syscall dispatch window, while
   interrupt and exception entry clears AC.
-- Per-process user-stack ASLR: eight stack locations are selected per spawn and
-  a guard page separates the 64 KiB stack window from the user heap.
+- Per-process user-stack and heap-base ASLR: eight stack locations are selected
+  per spawn, a guard page separates the 64 KiB stack window from the user heap,
+  and each process reserves a random 0-63-page base region in its heap.
+- Kernel KASLR: the UEFI loader selects one of 32 prelinked kernel layouts in
+  64 KiB steps, reserves the 2-8 MiB kernel/staging region and enters the
+  selected layout's base; the boot and TSS stacks stay at fixed top addresses.
+- User image ASLR: the ELF loader applies explicit relocation sections and maps
+  each native image at a random page-aligned bias inside the 8-10.75 MiB image
+  window, keeping it below the shared-memory, heap and stack regions.
+- CPU feature fallbacks and limitations are explicit in
+  [docs/CPU_FEATURES.md](docs/CPU_FEATURES.md).
 - Kernel and native apps are built with `-fstack-protector-strong` using a
   global guard; the kernel guard is randomized before its first C call, and the
   user runtime initializes its own canary from `zx_random` when available.
@@ -145,9 +157,15 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   replace an existing destination file; directories and
   copying or moving a file onto itself are rejected.
 - Three local text virtual consoles: each keeps its own framebuffer snapshot,
-  input line and current directory. Switch with `Ctrl+Alt+F1..F3` or shell
-  command `console N`; switching is refused while a foreground application or
-  graphics mode is active.
+  input line, command history and current directory. Histories persist in
+  `/VAR/LOG/SHELL.HST`, `SHELL2.HST` and `SHELL3.HST`. Switch with
+  `Ctrl+Alt+F1..F3` or shell command `console N`; switching is refused while a
+  foreground application or graphics mode is active. PageUp/PageDown browse a
+  128-line per-console shell scrollback and return to the live screen; shell
+  scrollback survives foreground application runs, and full-screen applications
+  return to the saved shell screen on normal exit. Text-screen cells,
+  attributes, full-screen mode, graphics state and foreground ownership are
+  per-console; graphics/input storage is PMM-backed.
 - VFS with FAT16 system disk, persistent `/HOME` data disk, process-owned
   streaming file handles, and a read-only `/MNT/VDISK` volume. The QEMU launcher creates
   `/MNT/VDISK` from the host `vdisk/` folder on each run; it is read-only to the
@@ -299,7 +317,9 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   replacement of existing destination files; `scripts/sshd-check.py` checks the
   same commands through OpenSSH.
 - Run `python3 scripts/test-console-vm.py` for text virtual console switching,
-  screen preservation and per-console current directories.
+  screen preservation, per-console current directories, history isolation and
+  scrollback restoration, including scrollback and shell-screen restoration
+  after ZXFM exits.
 - Run `python3 scripts/test-acpi-vm.py` for ACPI reboot (second boot), HPET
   timer 0 at 100 Hz, and poweroff (QEMU exits).
 - Run `python3 scripts/test-security-vm.py` for SMEP/SMAP CR4 state and a
@@ -319,8 +339,23 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
 - Run `python3 scripts/test-ipc-vm.py` for inherited message channels,
   blocking wait, wait-any, timeout, select, parent/child send/receive and
   channel close.
-- Run `python3 scripts/test-aslr-vm.py` for stack randomization, stack-window
-  validation and the guard-page fault.
+- Run `python3 scripts/test-pipe-vm.py` for inherited stream pipes, buffered
+  read/write, EOF, read-end inheritance and blocking readiness.
+- Run `python3 scripts/test-shm-vm.py` for shared-memory creation, mapping,
+  zero initialization, inherited handles, cross-process visibility and
+  unmap/remap.
+- Run `python3 scripts/test-cap-vm.py` for per-process FS/NET/PROC/AUDIT capability
+  masks, restricted-child inheritance and irreversible capability drops.
+- Run `python3 scripts/test-audit-vm.py` for the kernel audit ring, capability
+  drop/restriction/transfer events and AUDIT capability gating.
+- Run `python3 scripts/test-rights-vm.py` for per-handle channel/pipe/shared
+  memory rights, subset-only restriction and read-only shared mappings.
+- Run `python3 scripts/test-handle-transfer-vm.py` for channel/pipe/shared
+  handle transfer, rights attenuation, sender-close lifetime and cycle rejection.
+- Run `python3 scripts/test-aslr-vm.py` for stack/heap/image-base randomization,
+  stack-window, heap-window and image-window validation and the guard-page fault.
+- Run `python3 scripts/test-kaslr-vm.py` for eight boots across the randomized
+  prelinked kernel layouts.
 - Run `python3 scripts/test-ssp-vm.py` for a user stack-buffer overflow caught
   by the stack canary and reported as child exit status 1.
 - Run `make test-playwav` for the PLAYWAV WAV formats (PCM 8/16/24/32-bit,
@@ -337,17 +372,45 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   finite tick timeout or `ZX_CHANNEL_WAIT_FOREVER`; `zx_channel_wait_any`
   blocks on a handle mask and returns its ready mask, while
   `zx_channel_select` reports the ready subset without blocking.
+- Process-owned stream pipes: up to eight pipe handles per process and eight
+  live pipe objects, 4096-byte buffers, inherited read/write endpoints,
+  nonblocking read/write, blocking `zx_pipe_wait` readiness and EOF when all
+  write ends close.
+- Process-owned shared memory: up to eight handles per process, up to eight
+  live objects, up to 64 pages per object, inherited handles, a 256 KiB shared
+  mapping window per process and zero-initialized shared pages.
+- Per-process capability masks: `ZX_CAP_FS`, `ZX_CAP_NET`, `ZX_CAP_PROC` and
+  `ZX_CAP_AUDIT` gate filesystem, network, process-control and audit-read
+  syscalls; a parent can select
+  the capability mask inherited by future children without losing its own
+  rights, and a process can irreversibly drop its own capabilities.
+  Kernel-managed app-chain requests require all capabilities.
+- Per-handle rights: channel, pipe and shared-memory handles carry rights masks
+  inherited by children; `zx_handle_restrict` can only remove rights. Channel
+  send/receive/wait, pipe read/write/wait and shared-map rights are enforced,
+  and a shared handle without write rights maps read-only.
+- Capability handle transfer: a channel message can carry one channel, pipe or
+  shared-memory handle with preserved or narrowed rights. Receiving installs a
+  new local handle, queued references survive sender close, and channel-queue
+  cycles are rejected.
 - Native process calls: `zx_spawn`, `zx_spawn_args`, `zx_yield`, `zx_sleep`,
   `zx_wait`, `zx_kill`, `zx_set_priority`, `zx_get_priority`,
   `zx_exit_status`, `zx_alloc`, `zx_free`, `zx_get_argv`,
   `zx_get_argv_string`, `zx_get_env`,
   `zx_channel_create`, `zx_channel_send`, `zx_channel_receive`, and
   `zx_channel_close`, plus `zx_channel_wait`, `zx_channel_wait_any` and
-  `zx_channel_select`; each process has an independent address space, stack,
-  argv vector, environment vector, anonymous heap region and inherited IPC
-  channel handles.
+  `zx_channel_select`, plus `zx_pipe_create`, `zx_pipe_read`, `zx_pipe_write`
+  and `zx_pipe_close`, plus `zx_pipe_wait`, plus `zx_shm_create`,
+  `zx_shm_map`, `zx_shm_unmap` and `zx_shm_close`; each process has an
+  independent address space, stack, argv vector, environment vector, anonymous
+  heap region and inherited IPC channel/pipe/shared-memory handles, plus
+  `zx_capabilities`, `zx_drop_capability`, `zx_set_child_capabilities` and
+  `zx_handle_restrict`, `zx_channel_send_handle`/`zx_channel_receive_handle`
+  and `zx_audit_read`.
+  A 64-entry kernel audit ring records process spawn/exit, capability
+  changes, handle restrictions and handle transfer; `zx_audit_read` drains it.
 
-See [filesystem layout](docs/FILESYSTEM.md), [architecture direction](docs/ARCHITECTURE.md), [local terminal plan](docs/TERMINAL.md), [BASIC compatibility](docs/BASIC_COMPATIBILITY.md), [ZX48 runtime](docs/ZX48_RUNTIME.md), [SDK](docs/SDK.md), [ZXFM guide](docs/ZXFM.md), and the [complete verification protocol (Russian)](docs/FULL_VERIFICATION_RU.md) for details and current limitations.
+See [filesystem layout](docs/FILESYSTEM.md), [architecture direction](docs/ARCHITECTURE.md), [local terminal plan](docs/TERMINAL.md), [BASIC compatibility](docs/BASIC_COMPATIBILITY.md), [ZX48 runtime](docs/ZX48_RUNTIME.md), [SDK](docs/SDK.md), [CPU feature fallbacks](docs/CPU_FEATURES.md), [ZXFM guide](docs/ZXFM.md), and the [complete verification protocol (Russian)](docs/FULL_VERIFICATION_RU.md) for details and current limitations.
 
 ## Build and run / Сборка и запуск
 
@@ -499,8 +562,8 @@ text and writes its checks to `/HOME/PTY.TXT`.
 `RUN /USR/BIN/IPCTEST.ELF` creates an inherited message channel, blocks in
 `zx_channel_wait` and `zx_channel_wait_any`, exchanges `ping`/`pong`, checks
 timeout and select and writes its checks to `/HOME/IPC.TXT`.
-`RUN /USR/BIN/ASLRTEST.ELF` samples child stack addresses, checks the guard
-page and writes its checks to `/HOME/STACK.TXT`.
+`RUN /USR/BIN/ASLRTEST.ELF` samples child stack, heap and image addresses,
+checks the guard page and writes its checks to `/HOME/STACK.TXT`.
 `RUN /USR/BIN/SSPTEST.ELF` overflows a child stack buffer and writes the
 canary result to `/HOME/SSP.TXT`.
 

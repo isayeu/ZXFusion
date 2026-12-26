@@ -483,8 +483,9 @@
       SMAP AC поднимается только на окно `syscall_dispatch`, IRQ/exception
       entry его сбрасывает. W+X ELF-сегменты отклоняются. Добавлен
       `scripts/test-security-vm.py` (CR4-маркеры и пользовательский HELLO
-      под SMAP). Остаются ASLR/KASLR/guard pages, capability/least-privilege
-      политика syscall, аудит и stack protection.
+      под SMAP). ASLR/guard pages, capability policy и stack protection
+      добавлены позже (см. ниже), как и KASLR/image ASLR, аудит и
+      документирование CPU-фолбэков.
 - [x] Media/PLAYWAV: OGG Vorbis расширен до 1-8 каналов и 8-192 кГц;
       многоканальный звук усредняется в моно. Временные массивы codebook в
       Tremor перенесены с `alloca` в heap, чтобы 6-канальные файлы не
@@ -530,6 +531,33 @@
       `CONSOLE N`; во время foreground-приложения или graphics-режима
       переключение запрещено. `scripts/test-console-vm.py` проверяет
       сохранение экранов, command/keyboard-переключение и независимый cwd.
+- [x] Per-console shell history: история команд перенесена в состояние
+      консоли и сохраняется отдельно в `/VAR/LOG/SHELL.HST`, `SHELL2.HST` и
+      `SHELL3.HST`; build-image создаёт и сохраняет все три файла.
+      `scripts/test-console-vm.py` проверяет, что `Up` на второй консоли не
+      повторяет последнюю команду первой.
+- [x] Console scrollback: каждая консоль хранит 128 завершённых строк
+      shell-вывода; `PageUp`/`PageDown` показывают более старые строки и
+      возвращают live-экран при возврате вниз. `scripts/test-console-vm.py`
+      проверяет различие scroll-view и восстановление live-экрана.
+- [x] Console screen state и foreground ownership: cell pixels, ink/paper,
+      native colors, attributes и text full-screen mode перенесены в
+      per-console object; процесс запоминает привязанную консоль, foreground
+      root app устанавливает `foreground_pid`. Shell scrollback сохраняется
+      после запуска приложений; `scripts/test-console-vm.py` проверяет
+      scrollback после запуска и выхода ZXFM. Крупные cell-pixel буферы
+      консолей выделяются из PMM, чтобы не раздувать kernel BSS.
+- [x] Per-console graphics и full-screen input state: ZX bitmap, UDG, border/
+      scanline buffers, ink/paper/text/cursor, graphics mode, full-screen text
+      input line, input editor и blink phases перенесены в PMM-backed
+      per-console graphics object. Defaults инициализируются при создании
+      консолей; ZX48, BASIC, ZXFM и Console VM suites проходят.
+- [x] Alternate shell screen: перед цепочкой foreground-приложений
+      сохраняется framebuffer shell-экрана и позиция вывода; после
+      полноэкранного приложения или graphics-режима shell-экран и строка
+      восстановления возвращаются, а строки приложений остаются в отдельной
+      scrollback-истории. `scripts/test-console-vm.py` дополнительно проверяет
+      восстановление shell-экрана после ZXFM.
 - [x] User heap: регион 11-12 MiB user window зарезервирован под page-granular
       heap и stack; ELF-образы должны заканчиваться ниже 11 MiB. Добавлены
       `zx_alloc`/`zx_free`, bitmap страниц в процессе, zeroed RW/NX страницы
@@ -555,11 +583,75 @@
       ready bitmask, `0` по timeout и `-1` для пустой/невалидной маски.
       `IPCTEST.ELF` проверяет немедленный ready, blocking wake от ребёнка,
       timeout и invalid mask, `scripts/test-ipc-vm.py` проходит.
+- [x] Process-owned stream pipes: до восьми pipe handles на процесс и восьми
+      живых pipe-объектов, 4096-байтные буферы, наследуемые read/write ends,
+      nonblocking `zx_pipe_read`/`zx_pipe_write` с partial progress и EOF `-2`
+      после закрытия всех write ends. `PIPETEST.ELF` проверяет базовый
+      read/write, EOF и наследование read handle; `scripts/test-pipe-vm.py`
+      проходит.
+- [x] Blocking pipe readiness: `ZX_SYS_PIPE_WAIT` (`121`) и `zx_pipe_wait`
+      с poll (`0`), timeout и `ZX_PIPE_WAIT_FOREVER`; read-end ждёт данные или
+      EOF, write-end — свободное место, close читателя/писателя будит
+      противоположную сторону. `PIPETEST.ELF` проверяет timeout и пробуждение
+      read-end дочерним writer-процессом; `scripts/test-pipe-vm.py` проходит.
+- [x] Shared memory: `ZX_SYS_SHM_CREATE`/`MAP`/`UNMAP`/`CLOSE` (`122`–`125`),
+      до восьми наследуемых handles и восьми объектов, до 64 страниц на
+      объект, 256 KiB shared window в 10.75-11 MiB, zero-initialized страницы,
+      read/write mappings в адресных пространствах процессов и освобождение
+      при exit. `SHMTEST.ELF` проверяет mapping, наследование handle,
+      cross-process видимость и unmap/remap; `scripts/test-shm-vm.py` проходит.
 - [x] Stack ASLR и guard page: user stack выбирается из восьми page-offset
       позиций в 64 KiB stack window, под окном остаётся guard page, heap
       уменьшен до 960 KiB. `ASLRTEST.ELF` собирает адреса восьми дочерних
       стеков через channel, проверяет диапазон/разнообразие и fault на guard
       page; `scripts/test-aslr-vm.py` проходит.
+- [x] Heap-base ASLR: каждый процесс резервирует случайные 0-63 страницы в
+      начале 240-страничного heap, поэтому первая аллокация начинается после
+      случайного guard. `ASLRTEST.ELF` дополнительно собирает heap-адреса
+      восьми дочерних процессов, проверяет диапазон/разнообразие; обновлённый
+      `scripts/test-aslr-vm.py` проходит.
+- [x] Capability masks: каждый процесс имеет маску `ZX_CAP_FS`/`NET`/`PROC`/
+      `AUDIT`; syscall dispatcher отклоняет FS/NET/PROC-вызовы без
+      соответствующего бита. `zx_set_child_capabilities` задаёт маску для
+      будущих детей без потери прав родителя, `zx_drop_capability` необратимо
+      снимает биты.
+      `CAPTEST.ELF` проверяет restricted child, FS-доступ и drop у родителя;
+      `scripts/test-cap-vm.py` проходит.
+- [x] Per-handle rights: channel/pipe/shared-memory handles получили маски
+      `READ`/`WRITE`/`MAP`/`WAIT`/`SEND`/`RECEIVE`, наследуемые детьми;
+      `ZX_SYS_HANDLE_RESTRICT` (`129`) умеет только сузить текущие права.
+      Send/receive/wait, pipe read/write/wait, shared `MAP`/read-only mapping
+      проверяют rights; `RTTEST.ELF` проверяет channel/pipe rights,
+      read-only shared fault и запрет MAP; `scripts/test-rights-vm.py` проходит.
+- [x] Capability handle transfer: `ZX_SYS_CHANNEL_SEND_HANDLE` (`130`) и
+      `ZX_SYS_CHANNEL_RECEIVE_HANDLE` (`131`) передают channel/pipe/shared
+      handle в сообщении, сохраняя/сужая rights и удерживая reference до
+      получения. Нормальный receive не потребляет handle-сообщение; очередь
+      канала освобождает непереданные handles при уничтожении; channel-handle
+      transfer отвергает циклы очередей. `XFRTEST.ELF` проверяет channel/pipe/
+      shared transfer, lifetime после close отправителя, cycle rejection и
+      rights; `scripts/test-handle-transfer-vm.py` проходит.
+- [x] Kernel audit ring: 64-entry `zx_audit_entry` ring фиксирует process spawn/
+      exit, capability drop/child mask, handle restrict/transfer; `zx_audit_read`
+      (`132`) дренирует записи и требует `ZX_CAP_AUDIT`. `AUDTEST.ELF` проверяет
+      события, запрет audit-read для restricted child и capability drop;
+      `scripts/test-audit-vm.py` проходит.
+- [x] Kernel KASLR: UEFI loader выбирает один из 32 prelinked kernel layouts с
+      шагом 64 KiB в диапазоне 0x200000-0x3f0000, резервирует 2-8 MiB и
+      использует фиксированные boot/TSS stacks (0x7ffff0/0x7e0000). `kernel.ld`
+      параметризован `__kernel_base`; `scripts/test-kaslr-vm.py` проверяет
+      восемь загрузок и разные базовые адреса. Скан свободных кластеров FAT16
+      в `create_copy` кэширует текущий FAT-сектор, чтобы увеличенный образ не
+      превращал замену файла в чтение диска на каждый кластер.
+- [x] User image ASLR: native ELFs линкуются с relocation-секциями
+      (`--emit-relocs`); kernel ELF loader применяет абсолютные
+      `R_X86_64_64`/`32`/`32S` релокации (с корректной записью через границы
+      страниц) и выбирает page-aligned bias внутри 8-10.75 MiB image window.
+      `ASLRTEST.ELF` сообщает image-адрес; `scripts/test-aslr-vm.py` проверяет
+      image window и различимость баз.
+- [x] CPU feature fallbacks: `docs/CPU_FEATURES.md` явно документирует NX,
+      SMEP/SMAP, RDRAND, HPET/PIT, AVX/XSAVE и LA57, включая поведение при
+      отсутствии функции CPU.
 - [x] Stack protection: kernel и native user apps собраны с
       `-fstack-protector-strong` и global guard; kernel guard инициализируется
       в `entry.S` через CPUID/RDRAND до первого C-вызова, user runtime
@@ -692,22 +784,17 @@ ZX Fusion развивается одновременно как совреме�
       `GOSUB`/`RETURN` (`docs/BASIC_COMPATIBILITY.md`, `docs/ZX48_RUNTIME.md`).
 
 ### 3. Современная ОС: процессный ABI, приложения и файлы
-
-- [ ] **IPC.** Добавить базовые механизмы межпроцессного взаимодействия:
-      message channels, наследование handles, blocking wait, wait-any и
-      nonblocking select уже добавлены (см. «Сделано»); остаются shared memory,
-      потоковые pipes и capability/least-privilege dispatch (`docs/SDK.md`,
-      `docs/NETWORKING.md`).
 - [ ] **TTY и виртуальные консоли.** Довести до переиспользуемого
-      TTY/console object: отдельные экранные ячейки, атрибуты, курсор,
-      scrollback, очередь ввода и foreground-владелец; привязать процесс к
-      консоли и обобщить текущий PTY вместо дублирования. Три текстовые
-      виртуальные консоли с отдельными framebuffer snapshot, строкой ввода,
-      current directory и переключением `Ctrl+Alt+F1..F3`/`CONSOLE N` уже
-      добавлены (см. «Сделано»), но shell loop и history list общие; остаются
-      независимые kernel-side shell-сессии, затем user-space shell и
-      графические консоли. Зависит от users/permissions для локального логина
-      (`docs/TERMINAL.md`).
+      TTY/console object: обобщить текущий PTY вместо дублирования.
+      Три текстовые виртуальные консоли с отдельными framebuffer snapshot,
+      строкой ввода, current directory и переключением
+      `Ctrl+Alt+F1..F3`/`CONSOLE N` уже добавлены (см. «Сделано»); history,
+      current directory, line-based scrollback и text screen cells/attributes
+      теперь per-console, alternate shell screen восстанавливается после
+      полноэкранных приложений, graphics/full-screen input state теперь
+      per-console, но shell loop общий. Остаются user-space shell,
+      графические консоли и единый TTY-объект с PTY. Зависит от
+      users/permissions для локального логина (`docs/TERMINAL.md`).
 - [ ] **Нативный терминальный мультиплексор (zxmux).** Не портировать tmux
       сейчас. Сделать нативный полноэкранный мультиплексор на console/PTY API:
       окна/панели, status line, prefix-клавиша, запуск и завершение дочерних
@@ -768,11 +855,6 @@ ZX Fusion развивается одновременно как совреме�
       per-user HOME и ограничение SSH/SFTP; сейчас единственный аккаунт `zx` —
       администратор, а FAT16 не хранит права
       (`docs/NETWORKING.md`, `docs/FILESYSTEM.md`).
-- [ ] **Усиление безопасности.** SMEP/SMAP и W^X уже включены (см. «Сделано»).
-      Stack ASLR, guard page и stack canaries уже добавлены (см. «Сделано»);
-      остаются KASLR/полный ASLR для image/heap, capability/least-privilege
-      политика syscall, аудит и явное документирование ограничений, если
-      функция CPU недоступна.
 - [ ] **ACPI, питание и модель устройств.** ACPI RSDP/FADT/DSDT, `_S5`,
       PM1a/PM1b и reset register уже реализованы (см. «Сделано»). Остаётся
       suspend/resume, APIC timer, общая модель устройств/драйверов

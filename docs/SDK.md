@@ -63,12 +63,18 @@ by PID. PTY-attached children are text-oriented: bitmap graphics and native
 full-screen drawing calls remain unavailable. Local PTYs are the first building
 block for virtual consoles and a native multiplexer.
 
-The 11-12 MiB part of the user window contains the 960 KiB heap, a guard page
-and a 64 KiB stack window; each process maps its 32 KiB stack at one of eight
-randomized page offsets. ELF images must fit below 11 MiB. `zx_alloc` returns a
-page-aligned block for a byte size, and `zx_free` releases the same allocation
-with its original size. Heap pages are writable, non-executable and reclaimed
-when the process exits.
+The 10.75-11 MiB part of the user window is a 256 KiB shared-mapping window
+(64 pages). The 11-12 MiB part contains the 960 KiB heap, a guard page and a
+64 KiB stack window; each process maps its 32 KiB stack at one of eight
+randomized page offsets and reserves a random 0-63-page base region in its
+heap. ELF images must fit below 10.75 MiB. `zx_alloc`
+returns a page-aligned block for a byte size, and `zx_free` releases the same
+allocation with its original size. Heap pages are writable, non-executable and
+reclaimed when the process exits. Native ELF images retain relocation sections
+in the project link rules; the kernel chooses a random page-aligned image bias
+inside the image window and applies the absolute relocations before entry.
+Hand-written code must not embed absolute image addresses that are not
+represented as ELF relocations.
 
 Message channels are process-owned IPC objects. A process may hold up to eight
 channel handles; children inherit the handle table when spawned. Each channel
@@ -87,6 +93,66 @@ ignored.
 selected handle has a message, returning the ready handle mask; `0` means
 timeout and `-1` means the mask is empty, oversized or contains an invalid
 handle.
+
+Stream pipes are referenced-counted one-way IPC objects. A process may hold up
+to eight pipe handles inherited by children, and up to eight pipes may be live
+at once. Each pipe has a 4096-byte buffer. `zx_pipe_create` returns separate
+read/write handles; `zx_pipe_read` and `zx_pipe_write` are nonblocking, may
+transfer fewer bytes than requested, and `zx_pipe_write` returns `0` when the
+buffer is full. A read returns `0` when empty and `-2` after every write handle
+is closed; writing with no remaining read ends fails with `-1`. `zx_pipe_wait`
+polls or blocks on a read handle until data/EOF, or on a write handle until
+buffer space is available, up to a tick timeout or `ZX_PIPE_WAIT_FOREVER`; it
+returns `1` on readiness, `0` on timeout and `-1` for an invalid or closed
+endpoint.
+
+Shared-memory objects are referenced-counted, zero-initialized page ranges.
+A process may hold up to eight shared handles inherited by children, and up to
+eight objects may be live at once; each object is at most 64 pages (256 KiB).
+`zx_shm_create` returns a handle, `zx_shm_map` maps it into the calling
+process's shared window and returns its address, `zx_shm_unmap` removes the
+mapping while retaining the handle, and `zx_shm_close` releases the handle.
+`zx_shm_map` returns the existing address if that handle is already mapped.
+Handles and references are released on process exit; the shared pages remain
+alive while any handle exists.
+
+Each process carries a capability mask with `ZX_CAP_FS`, `ZX_CAP_NET`,
+`ZX_CAP_PROC` and `ZX_CAP_AUDIT` bits. Kernel-created root applications start
+with `ZX_CAP_ALL`;
+children inherit the parent's selected child mask. `zx_capabilities` returns
+the current mask, `zx_drop_capability` irreversibly clears bits, and
+`zx_set_child_capabilities` selects the mask for future children without
+changing the caller's own rights. Filesystem, network, process-control and
+audit-read syscalls return `-1` when the required capability is absent. Kernel-chained
+application requests (`zx_basic_open`, `zx_spectrum_open`, `zx_playwav_open`)
+require all capabilities because completion runs as a kernel-managed root
+application.
+
+Channel, pipe and shared-memory handles carry rights masks that are inherited
+by children. Defaults cover send/receive/wait for channels, read/write/wait for
+pipe endpoints and map/write for shared memory. `zx_handle_restrict` accepts
+`ZX_HANDLE_CHANNEL`, `ZX_HANDLE_PIPE` or `ZX_HANDLE_SHM` and can only remove
+rights from the current mask; it cannot grant a right back. Channel
+send/receive/wait, pipe read/write/wait and shared MAP/WRITE checks fail when
+the corresponding right is absent. Mapping a shared handle without write
+rights creates a read-only mapping.
+
+The kernel audit ring holds 64 `zx_audit_entry` records with sequence number,
+tick, PID, event type and value. It records process spawn/exit, capability
+drops and child-capability selection, handle restrictions and handle transfer.
+`zx_audit_read` drains up to `ZX_AUDIT_CAPACITY` entries into a caller buffer and
+requires `ZX_CAP_AUDIT`.
+
+A channel message may carry one handle descriptor. `zx_channel_send_handle`
+attaches a `zx_handle_info` (`type`, `handle`, `rights`) to a 1-256 byte
+message; rights `0` copies the sender's current handle rights, otherwise the
+request must be a subset. The queued message holds an object reference, so the
+sender may close its handle before receipt. `zx_channel_receive_handle`
+installs the transferred handle into the receiver and returns the message plus
+the new handle metadata. Normal `zx_channel_receive` refuses handle-carrying
+messages; receiving a normal message through the handle API returns
+`type == 0`. Channel-handle transfer rejects queue cycles and channel
+destruction releases queued references.
 
 ## Current calls
 
@@ -136,6 +202,22 @@ consumer when every short press matters.
 | `int zx_channel_wait(int handle, zx_size_t timeout_ticks)` | 113 | Polls with `0`, blocks for a positive tick count or `ZX_CHANNEL_WAIT_FOREVER`; returns `1` on data, `0` on timeout, `-1` on invalid/closed channel. |
 | `int zx_channel_select(unsigned int handle_mask)` | 115 | Nonblocking ready-subset query for handles 1..8 encoded in bits 0..7; returns the ready bitmask. |
 | `int zx_channel_wait_any(unsigned int handle_mask, zx_size_t timeout_ticks)` | 116 | Polls or blocks until any selected channel has data; returns the ready handle bitmask, `0` on timeout, or `-1` for an invalid mask/handle. |
+| `int zx_pipe_create(int handles[2])` | 117 | Creates a stream pipe and writes its read/write handles to `handles[0..1]`; returns `0` or `-1`. |
+| `int zx_pipe_read(int handle, void *buffer, zx_size_t capacity)` | 118 | Nonblocking read; returns bytes read, `0` when empty, `-2` at EOF, or `-1` for an invalid handle/buffer. |
+| `int zx_pipe_write(int handle, const void *buffer, zx_size_t length)` | 119 | Nonblocking write; returns bytes accepted (possibly partial, `0` when full) or `-1` for an invalid handle or closed reader. |
+| `int zx_pipe_close(int handle)` | 120 | Releases one local pipe handle; returns `0` or `-1`. |
+| `int zx_pipe_wait(int handle, zx_size_t timeout_ticks)` | 121 | Polls or blocks on a read/write pipe endpoint; returns `1` on readiness, `0` on timeout, or `-1` for an invalid/closed endpoint. |
+| `int zx_shm_create(zx_size_t size)` | 122 | Creates a zero-initialized shared object of up to 64 pages and returns a local handle (`1..8`) or `-1`. |
+| `void *zx_shm_map(int handle)` | 123 | Maps the shared object into the caller's 256 KiB shared window and returns its address, or `0` on failure. |
+| `int zx_shm_unmap(int handle)` | 124 | Removes the caller's mapping while keeping the handle open; returns `0` or `-1`. |
+| `int zx_shm_close(int handle)` | 125 | Unmaps and releases one local shared-memory handle; returns `0` or `-1`. |
+| `unsigned int zx_capabilities(void)` | 126 | Returns the caller's `ZX_CAP_FS`/`NET`/`PROC`/`AUDIT` capability mask. |
+| `int zx_drop_capability(unsigned int mask)` | 127 | Irreversibly clears capability bits from the caller and its child mask; returns `0` or `-1`. |
+| `int zx_set_child_capabilities(unsigned int mask)` | 128 | Selects the capability mask inherited by future children from the caller; returns `0` or `-1`. |
+| `int zx_handle_restrict(unsigned int type, int handle, unsigned int rights)` | 129 | Narrows rights on a channel/pipe/shared-memory handle; rejects grants and unknown bits; returns `0` or `-1`. |
+| `int zx_channel_send_handle(int channel, const void *message, zx_size_t length, const zx_handle_info *info)` | 130 | Sends a 1-256 byte message with one attached channel/pipe/shared handle; returns `0` or `-1`. |
+| `int zx_channel_receive_handle(int channel, void *message, zx_size_t capacity, zx_handle_info *info)` | 131 | Receives a message and installs any attached handle; returns message length, `0` when empty, or `-1`. |
+| `int zx_audit_read(zx_audit_entry *entries, unsigned int capacity)` | 132 | Drains up to `capacity` audit records; requires `ZX_CAP_AUDIT`. Returns the number copied or `-1`. |
 | `int zx_get_argv(char *buffer, zx_size_t capacity)` | 99 | Copies this process's double-NUL-terminated argv vector (including `argv[0]`) and returns its byte count, or `-1` if the buffer is too small. |
 | `int zx_get_argv_string(unsigned int index, char *buffer, zx_size_t capacity)` | — | Copies one argv entry; returns its length, `0` when absent, or `-1` for an invalid/short buffer. |
 | `int zx_get_env(char *buffer, zx_size_t capacity)` | 100 | Copies this process's double-NUL-terminated environment vector and returns its byte count, or `-1` if the buffer is too small. |
@@ -190,8 +272,11 @@ registers (`RDI`, `RSI`, `RDX`, `RCX`, up to four arguments). Apps enter the
 kernel with `int 0x80`. ABI constants
 and the version marker are shared through `src/abi/syscall.h`.
 ABI v2 includes the argv/env calls, wait/kill/exit-status and priority support,
-the eight-process table, user heap, message channels and ZXFM path delivery
-through `argv[1]`; `ZXOS_ABI_VERSION` is now 2. The legacy
+the eight-process table, user heap, message channels, stream pipes, shared
+memory, capability masks, per-handle rights, capability handle transfer and
+the kernel audit ring and ZXFM path delivery through `argv[1]`;
+`ZXOS_ABI_VERSION` is now 2.
+The legacy
 `zx_basic_take_path`/`zx_spectrum_take_path`/`zx_playwav_take_path` syscalls
 were removed, and `zx_beep_us` moved from the colliding number 91 to 114.
 
@@ -296,10 +381,12 @@ writes individual bitmap bytes there, and string markers `\a` through `\u`
 draw the corresponding 8×8 glyph. `zx_gfx_set_udg()` exposes the same glyph
 upload operation to native applications.
 
-The shell keeps the latest 16 non-empty commands in `/VAR/LOG/SHELL.HST` on the FAT16
-volume. Use the Up and Down arrow keys to browse them; this history belongs to
-the shell, survives reboot, and is independent of the BASIC program buffer.
-Image rebuilds preserve this file; the complete `/HOME` tree lives on its persistent disk.
+Each text console keeps its own latest 16 non-empty commands in
+`/VAR/LOG/SHELL.HST`, `/VAR/LOG/SHELL2.HST` or `/VAR/LOG/SHELL3.HST` on the
+FAT16 volume. Use the Up and Down arrow keys to browse the active console's
+history; it survives reboot and is independent of the BASIC program buffer.
+Image rebuilds preserve these files; the complete `/HOME` tree lives on its
+persistent disk.
 
 The PS/2 scan-code translator tracks left and right Shift and Ctrl separately.
 Caps Lock toggles once per physical press, ignoring typematic repeat make codes.

@@ -1,5 +1,93 @@
 # Changelog
 
+## 2026-12-26 — Kernel and image ASLR
+
+- Add 32 prelinked kernel layouts at 64 KiB spacing; the UEFI loader reserves the 2-8 MiB region, chooses a random layout, logs the base and enters it with fixed boot/TSS stacks.
+- Retain ELF relocation sections for native applications; the kernel loader picks a page-aligned random image bias, applies absolute relocations across page boundaries and validates the final image extent.
+- Cache the current FAT sector while scanning for free clusters in `create_copy`, avoiding one disk read per allocated cluster after the image grows with the KASLR layouts.
+- Add `scripts/test-kaslr-vm.py` and extend `ASLRTEST.ELF`/`scripts/test-aslr-vm.py` with image-base checks.
+- Document CPU feature fallbacks and limitations in `docs/CPU_FEATURES.md`.
+
+## 2026-12-26 — Kernel audit ring
+
+- Add a 64-entry `zx_audit_entry` ring for process spawn/exit, capability drops, child-capability selection, handle restriction and handle transfer.
+- Add `ZX_CAP_AUDIT` and `ZX_SYS_AUDIT_READ` (`132`) to drain audit records; restricted children without the capability cannot read them.
+- Add `AUDTEST.ELF` and `scripts/test-audit-vm.py` for audit events and gating.
+
+## 2026-12-26 — Capability handle transfer
+
+- Add `ZX_SYS_CHANNEL_SEND_HANDLE` (`130`) and `ZX_SYS_CHANNEL_RECEIVE_HANDLE` (`131`) for attaching one channel/pipe/shared handle to a message.
+- Transfer object references and rights across channels, refuse normal receive on handle messages, reject channel-queue cycles and release queued handles on channel destruction.
+- Add `XFRTEST.ELF` and `scripts/test-handle-transfer-vm.py` for channel/pipe/shared transfer, lifetime, rights, cycle and normal-receive checks.
+
+## 2026-12-26 — Per-handle rights
+
+- Add inherited channel, pipe and shared-memory rights masks and `ZX_SYS_HANDLE_RESTRICT` (`129`) for subset-only narrowing.
+- Enforce channel send/receive/wait, pipe read/write/wait and shared-map rights; shared mappings without write rights are read-only.
+- Add `RTTEST.ELF` and `scripts/test-rights-vm.py` for channel/pipe rights, read-only shared faults and MAP denial.
+
+## 2026-12-26 — Capability masks
+
+- Add per-process `ZX_CAP_FS`, `ZX_CAP_NET` and `ZX_CAP_PROC` masks with inheritance through a parent-selected child mask.
+- Enforce capability groups in syscall dispatch and add `ZX_SYS_GET_CAPABILITIES` (`126`), `ZX_SYS_DROP_CAPABILITY` (`127`) and `ZX_SYS_SET_CHILD_CAPABILITIES` (`128`).
+- Add `CAPTEST.ELF` and `scripts/test-cap-vm.py` for restricted-child and parent-drop checks.
+
+## 2026-12-26 — Heap-base ASLR
+
+- Reserve a random 0-63-page base region in each process heap and vary the first allocation address.
+- Extend `ASLRTEST.ELF` and `scripts/test-aslr-vm.py` with heap-window and heap-randomization checks.
+
+## 2026-12-26 — Per-console graphics and input state
+
+- Move ZX bitmap, UDG, border/scanline buffers, ink/paper/text/cursor state, graphics mode and full-screen text input buffers into a PMM-backed per-console graphics object.
+- Initialize per-console defaults at console setup and keep kernel BSS below the boot stack (`_bss_end` 0x5d2ef0).
+
+## 2026-12-26 — Alternate shell screen
+
+- Save the shell framebuffer and output row before foreground application chains and restore them after normal full-screen/graphics exits.
+- Keep application lines and shell history in the scrollback ring while the live shell screen returns.
+- Extend `scripts/test-console-vm.py` with a shell-screen restoration check after ZXFM.
+- Allocate per-console cell-pixel storage from PMM to keep kernel BSS below the boot stack.
+
+## 2026-12-26 — Shared memory mappings
+
+- Reserve a 256 KiB shared-mapping window at 10.75-11 MiB and keep ELF images below it.
+- Add referenced-counted shared-memory objects, inherited handles, mapping into per-process windows and shared page-table leaves marked for teardown.
+- Add `ZX_SYS_SHM_CREATE` (`122`), `ZX_SYS_SHM_MAP` (`123`), `ZX_SYS_SHM_UNMAP` (`124`) and `ZX_SYS_SHM_CLOSE` (`125`).
+- Add `SHMTEST.ELF` and `scripts/test-shm-vm.py` for mapping, inheritance, cross-process visibility and unmap/remap.
+
+## 2026-12-26 — Blocking pipe readiness
+
+- Add `ZX_SYS_PIPE_WAIT` (`121`) and `zx_pipe_wait` for read/write readiness with polling, timeout and `ZX_PIPE_WAIT_FOREVER`.
+- Wake pipe waiters from read/write progress and endpoint closes.
+- Extend `PIPETEST.ELF` and `scripts/test-pipe-vm.py` with timeout and blocking read-wake checks.
+
+## 2026-12-26 — Stream pipes
+
+- Add process-owned nonblocking stream pipes with inherited read/write handles and 4096-byte buffers.
+- Add `ZX_SYS_PIPE_CREATE` (`117`), `ZX_SYS_PIPE_READ` (`118`), `ZX_SYS_PIPE_WRITE` (`119`) and `ZX_SYS_PIPE_CLOSE` (`120`).
+- Add `PIPETEST.ELF` and `scripts/test-pipe-vm.py` for read/write, EOF and inherited read-end checks.
+
+## 2026-12-26 — Per-console screen state and foreground ownership
+
+- Move text-screen cell pixels, ink/paper/native colors, attributes and full-screen mode into per-console state.
+- Bind every process to its console and record the foreground owner for root applications.
+- Preserve shell line scrollback while foreground applications run and exit.
+- Extend `scripts/test-console-vm.py` with a ZXFM launch/exit scrollback check.
+
+## 2026-12-26 — Console scrollback
+
+- Record completed shell output lines in a 128-line per-console ring.
+- PageUp/PageDown view older lines and restore the live console screen on return.
+- Add the scrollback checks to `scripts/test-console-vm.py`.
+
+## 2026-12-26 — Per-console shell history
+
+- Move command history and history generation into per-console state.
+- Persist console 1/2/3 histories in `/VAR/LOG/SHELL.HST`, `SHELL2.HST` and `SHELL3.HST`.
+- Create and preserve the extra history files during image builds.
+- Extend the console VM test with cross-console history isolation checks.
+
 ## 2026-12-26 — Text virtual consoles
 
 - Add three local text consoles with per-console framebuffer snapshots, input lines, history drafts and current directories.

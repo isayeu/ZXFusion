@@ -136,7 +136,7 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img ./scripts/run-qemu.sh
   одном совпадении и при нескольких совпадениях.
 - [ ] **K-04 — история.** Введите несколько разных команд, вызовите их
   стрелками вверх/вниз, перезапустите ВМ и проверьте, что история сохранилась
-  в `/VAR/LOG/SHELL.HST`.
+  в соответствующем `/VAR/LOG/SHELL.HST`, `SHELL2.HST` или `SHELL3.HST`.
 - [ ] **K-05 — процессы.** `RUN /USR/BIN/PROCS.ELF` запускает дочернее
   приложение и возвращает управление оболочке; `RUN /USR/BIN/HELLO.ELF`
   выполняется после этого. Проверьте, что SSHD остаётся доступен во время
@@ -213,12 +213,13 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img ./scripts/run-qemu.sh
   Приложение `IPCTEST.ELF` должно записать `/HOME/IPC.TXT` с `CREATE=1`,
   `SEND=1`, `RECEIVE=1`, `WAIT=1`, `TIMEOUT=1`, `SELECT=1`, `ANY=1`,
   `CLOSE=1`.
-- [ ] **K-17 — stack ASLR и guard page.** Автоматически:
+- [ ] **K-17 — stack/heap/image ASLR и guard page.** Автоматически:
   `python3 scripts/test-aslr-vm.py` — ожидается
   `{"case": "stack-aslr", "channel": true, "aslr": true, "window": true,
-  "guard": true, "close": true}` и `Stack ASLR VM: 1 case passed`.
+  "heap": true, "image": true, "guard": true, "close": true}` и
+  `Stack ASLR VM: 1 case passed`.
   Приложение `ASLRTEST.ELF` должно записать `/HOME/STACK.TXT` с `CHANNEL=1`,
-  `ASLR=1`, `WINDOW=1`, `GUARD=1`, `CLOSE=1`.
+  `ASLR=1`, `WINDOW=1`, `HEAP=1`, `IMAGE=1`, `GUARD=1`, `CLOSE=1`.
 - [ ] **K-18 — stack canary.** Автоматически:
   `python3 scripts/test-ssp-vm.py` — ожидается
   `{"case": "stack-canary", "canary": true}` и
@@ -227,10 +228,67 @@ ZXFUSION_IMAGE=build/ZXFusion-verify.img ./scripts/run-qemu.sh
 - [ ] **K-19 — текстовые виртуальные консоли.** Автоматически:
   `python3 scripts/test-console-vm.py` — ожидается
   `{"case": "console", "command_switch": true, "keyboard_switch": true,
-  "screen_preserved": true, "cwd_isolated": true}` и
+  "screen_preserved": true, "cwd_isolated": true, "history_isolated": true,
+  "scrollback": true, "scrollback_app": true, "screen_restored": true}` и
   `Text console VM: 1 case passed`. Проверяются переключение
   `Ctrl+Alt+F1..F3` и shell-командой `CONSOLE N`, сохранение экранов и
-  независимые current directory.
+  независимые current directory и история команд, а также scrollback
+  PageUp/PageDown с восстановлением live-экрана и сохранением scrollback
+  после запуска/выхода ZXFM, включая восстановление shell-экрана.
+- [ ] **K-20 — stream pipes.** Автоматически:
+  `python3 scripts/test-pipe-vm.py` — ожидается
+  `{"case": "pipe-stream", "create": true, "write": true, "read": true,
+  "eof": true, "inherit": true, "wait": true, "close": true}` и
+  `Pipe stream VM: 1 case passed`. Приложение `PIPETEST.ELF` должно записать
+  `/HOME/PIPE.TXT` с `CREATE=1`, `WRITE=1`, `READ=1`, `EOF=1`,
+  `INHERIT=1`, `WAIT=1`, `CLOSE=1`.
+- [ ] **K-21 — shared memory.** Автоматически:
+  `python3 scripts/test-shm-vm.py` — ожидается
+  `{"case": "shared-memory", "create": true, "map": true, "zero": true,
+  "write": true, "inherit": true, "shared": true, "unmap": true,
+  "close": true}` и `Shared memory VM: 1 case passed`. Приложение
+  `SHMTEST.ELF` должно записать `/HOME/SHM.TXT` с `CREATE=1`, `MAP=1`,
+  `ZERO=1`, `WRITE=1`, `INHERIT=1`, `SHARED=1`, `UNMAP=1`, `CLOSE=1`.
+- [ ] **K-22 — capability masks.** Автоматически:
+  `python3 scripts/test-cap-vm.py` — ожидается
+  `{"case": "capabilities", "init": true, "set_child": true, "child": true,
+  "caps": true, "denied": true, "app": true, "fs": true, "parent": true,
+  "drop": true, "close": true}` и `Capability VM: 1 case passed`. Приложение
+  `CAPTEST.ELF` должно записать `/HOME/CAP.TXT` с `INIT=1`, `SETCHILD=1`,
+  `CHILD=1`, `CAPS=1`, `DENIED=1`, `APP=1`, `FS=1`, `PARENT=1`, `DROP=1`,
+  `CLOSE=1`.
+- [ ] **K-23 — per-handle rights.** Автоматически:
+  `python3 scripts/test-rights-vm.py` — ожидается
+  `{"case": "handle-rights", "channel": true, "pipe": true, "map": true,
+  "ro": true, "deny": true, "close": true}` и
+  `Handle rights VM: 1 case passed`. Приложение `RTTEST.ELF` должно записать
+  `/HOME/RIGHTS.TXT` с `CHANNEL=1`, `PIPE=1`, `MAP=1`, `RO=1`, `DENY=1`,
+  `CLOSE=1`.
+- [ ] **K-24 — capability handle transfer.** Автоматически:
+  `python3 scripts/test-handle-transfer-vm.py` — ожидается
+  `{"case": "handle-transfer", "channel": true, "pipe": true, "shm": true,
+  "rights": true, "cycle": true, "normal": true, "close": true}` и
+  `Handle transfer VM: 1 case passed`. Приложение `XFRTEST.ELF` должно
+  записать `/HOME/XFR.TXT` с `CHANNEL=1`, `PIPE=1`, `SHM=1`, `RIGHTS=1`,
+  `CYCLE=1`, `NORMAL=1`, `CLOSE=1`.
+- [ ] **K-25 — kernel audit ring.** Автоматически:
+  `python3 scripts/test-audit-vm.py` — ожидается
+  `{"case": "audit", "init": true, "child": true, "restrict": true,
+  "transfer": true, "spawn": true, "exit": true, "drop": true,
+  "read": true, "close": true}` и `Audit VM: 1 case passed`. Приложение
+  `AUDTEST.ELF` должно записать `/HOME/AUDIT.TXT` с `INIT=1`, `CHILD=1`,
+  `RESTRICT=1`, `TRANSFER=1`, `SPAWN=1`, `EXIT=1`, `DROP=1`, `READ=1`,
+  `CLOSE=1`.
+- [ ] **K-26 — kernel KASLR.** Автоматически:
+  `python3 scripts/test-kaslr-vm.py` — ожидается JSON вида
+  `{"case": "kernel-kaslr", "boots": 8, "distinct": N, "randomized": true,
+  "bases": [...]}` с `N >= 2`, где все базы лежат в
+  `0x200000..0x3f0000`, выровнены на `0x10000`, и
+  `Kernel KASLR VM: 1 case passed`. В debug-логе каждой загрузки должна быть
+  строка `ZX Fusion: kernel KASLR base=0x...`.
+- [ ] **K-27 — CPU feature fallback documentation.** Проверить, что
+  `docs/CPU_FEATURES.md` существует, перечисляет NX, SMEP, SMAP, RDRAND,
+  HPET/PIT, AVX/XSAVE и LA57, а README/ARCHITECTURE ссылаются на этот файл.
 
 Журналы хоста: `build/qemu-serial.log` и `build/qemu-debug.log`; путь можно
 изменить через `ZXFUSION_SERIAL_LOG` и `ZXFUSION_DEBUG_LOG`. QMP-сокет
