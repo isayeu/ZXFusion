@@ -2,6 +2,9 @@
 
 ## Сделано
 
+- [x] Вынести общий TTY core: `src/kernel/tty.[ch]` с input/output rings,
+      line editor/echo; `zx_pty` теперь содержит `zx_tty`, локальная консоль
+      использует общий line editor. Добавлен host-тест `make test-tty-editor`.
 - [x] Вынести сторонние Spectrum-ассеты в optional external corpus: ROM-образы,
       игры, аудио, +3-диски и golden-кадры находятся в игнорируемом `external/`,
       `scripts/run-qemu.sh` подмешивает `external/vdisk`, а тесты при отсутствии
@@ -791,8 +794,8 @@ ZX Fusion развивается одновременно как совреме�
       `GOSUB`/`RETURN` (`docs/BASIC_COMPATIBILITY.md`, `docs/ZX48_RUNTIME.md`).
 
 ### 3. Современная ОС: процессный ABI, приложения и файлы
-- [ ] **TTY и виртуальные консоли.** Довести до переиспользуемого
-      TTY/console object: обобщить текущий PTY вместо дублирования.
+- [ ] **TTY и виртуальные консоли.** Первый срез общего TTY core уже вынесен:
+      `zx_pty` использует `zx_tty`, локальная консоль — общий line editor.
       Три текстовые виртуальные консоли с отдельными framebuffer snapshot,
       строкой ввода, current directory и переключением
       `Ctrl+Alt+F1..F3`/`CONSOLE N` уже добавлены (см. «Сделано»); history,
@@ -800,7 +803,8 @@ ZX Fusion развивается одновременно как совреме�
       теперь per-console, alternate shell screen восстанавливается после
       полноэкранных приложений, graphics/full-screen input state теперь
       per-console, но shell loop общий. Остаются user-space shell,
-      графические консоли и единый TTY-объект с PTY. Зависит от
+      графические консоли, перевод локальной консоли на полный queued TTY path
+      и per-console очереди ввода-вывода. Зависит от
       users/permissions для локального логина (`docs/TERMINAL.md`).
 - [ ] **Нативный терминальный мультиплексор (zxmux).** Не портировать tmux
       сейчас. Сделать нативный полноэкранный мультиплексор на console/PTY API:

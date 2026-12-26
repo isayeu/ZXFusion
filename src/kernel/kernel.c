@@ -1,6 +1,7 @@
 #include "../boot/bootinfo.h"
 #include "interrupts.h"
 #include "memory.h"
+#include "tty.h"
 #include "elf64.h"
 #include "ahci.h"
 #include "ac97.h"
@@ -145,9 +146,7 @@ typedef struct {
     zx_graphics *graphics;
     zx_u32 row;
     zx_u32 prompt_row;
-    char line[96];
-    unsigned int line_length;
-    unsigned int line_cursor;
+    zx_tty_editor input;
     char draft[96];
     unsigned int draft_offset;
     char cwd[64];
@@ -176,9 +175,9 @@ static zx_console consoles[ZX_CONSOLE_LIMIT];
 static zx_console *active_console = &consoles[0];
 #define console_y (active_console->row)
 #define prompt_y (active_console->prompt_row)
-#define input_line (active_console->line)
-#define input_length (active_console->line_length)
-#define input_cursor (active_console->line_cursor)
+#define input_line (active_console->input.line)
+#define input_length (active_console->input.length)
+#define input_cursor (active_console->input.cursor)
 #define history_draft (active_console->draft)
 #define history_offset (active_console->draft_offset)
 #define current_directory (active_console->cwd)
@@ -361,13 +360,8 @@ enum { ZX_PTY_LIMIT = 4 };
 typedef struct {
     zx_u32 handle, owner_pid, child_pid;
     unsigned int child_slot;
-    unsigned int input_head, input_count, output_head, output_count;
-    unsigned short input[ZX_SYS_PTY_BUFFER_MAX];
-    unsigned char output[ZX_SYS_PTY_BUFFER_MAX];
-    unsigned char active, input_closed, last_output_cr;
-    unsigned char editor_active;
-    unsigned int editor_length, editor_cursor;
-    unsigned char editor_buffer[96];
+    zx_tty tty;
+    unsigned char active;
 } zx_pty;
 static zx_process processes[ZX_PROCESS_LIMIT];
 static zx_pty process_terminals[ZX_PTY_LIMIT];
@@ -1915,145 +1909,28 @@ static void terminal_owner_cleanup(unsigned int owner_pid) {
     for (unsigned int i = 0; i < ZX_PTY_LIMIT; ++i) {
         zx_pty *terminal = &process_terminals[i];
         if (!terminal->active || terminal->owner_pid != owner_pid) continue;
-        terminal->input_closed = 1;
+        terminal->tty.input_closed = 1;
         if (terminal->child_pid && terminal_child_alive(terminal))
             processes[terminal->child_slot].state = ZX_PROCESS_ZOMBIE;
         terminal->active = 0;
     }
 }
 
-static int terminal_put(unsigned char *buffer, unsigned int *head,
-                        unsigned int *count, unsigned char byte) {
-    if (*count >= ZX_SYS_PTY_BUFFER_MAX) return 0;
-    unsigned int tail = (*head + *count) % ZX_SYS_PTY_BUFFER_MAX;
-    buffer[tail] = byte;
-    ++*count;
-    return 1;
-}
-
-static int terminal_get(unsigned char *buffer, unsigned int *head,
-                        unsigned int *count) {
-    if (!*count) return -1;
-    unsigned char byte = buffer[*head];
-    *head = (*head + 1) % ZX_SYS_PTY_BUFFER_MAX;
-    --*count;
-    return byte;
-}
-
 static int terminal_input_put(zx_pty *terminal, unsigned short key) {
-    if (!terminal || terminal->input_closed ||
-        terminal->input_count >= ZX_SYS_PTY_BUFFER_MAX) return 0;
-    unsigned int tail = (terminal->input_head + terminal->input_count) %
-                        ZX_SYS_PTY_BUFFER_MAX;
-    terminal->input[tail] = key;
-    ++terminal->input_count;
-    return 1;
+    return terminal && zx_tty_input_put(&terminal->tty, key);
 }
 
 static int terminal_input_get(zx_pty *terminal) {
-    if (!terminal || !terminal->input_count) return -1;
-    unsigned short key = terminal->input[terminal->input_head];
-    terminal->input_head = (terminal->input_head + 1) % ZX_SYS_PTY_BUFFER_MAX;
-    --terminal->input_count;
-    return key;
+    return terminal ? zx_tty_input_get(&terminal->tty) : -1;
 }
 
 static int terminal_write_output(zx_pty *terminal, const unsigned char *data,
                                  unsigned int length) {
-    if (!terminal || terminal->input_closed) return 0;
-    for (unsigned int i = 0; i < length; ++i) {
-        unsigned char ch = data[i];
-        if (ch == '\n' && !terminal->last_output_cr &&
-            !terminal_put(terminal->output, &terminal->output_head,
-                          &terminal->output_count, '\r')) return 0;
-        if (!terminal_put(terminal->output, &terminal->output_head,
-                          &terminal->output_count, ch)) return 0;
-        terminal->last_output_cr = ch == '\r';
-    }
-    return 1;
+    return terminal && zx_tty_output_write(&terminal->tty, data, length);
 }
 
 static int terminal_put_char(zx_pty *terminal, int ch) {
-    if (!terminal) return 0;
-    if (ch == ZX_INPUT_START) {
-        terminal->editor_active = 1;
-        terminal->editor_length = terminal->editor_cursor = 0;
-        return 1;
-    }
-    if (!terminal->editor_active) {
-        if (ch == ZX_KEY_LEFT) return terminal_write_output(terminal,
-            (const unsigned char *)"\033[D", 3);
-        if (ch == ZX_KEY_RIGHT) return terminal_write_output(terminal,
-            (const unsigned char *)"\033[C", 3);
-        if (ch == ZX_KEY_HOME) return terminal_write_output(terminal,
-            (const unsigned char *)"\033[H", 3);
-        if (ch == ZX_KEY_END) return terminal_write_output(terminal,
-            (const unsigned char *)"\033[F", 3);
-        if (ch == ZX_KEY_DELETE) return terminal_write_output(terminal,
-            (const unsigned char *)"\033[P", 3);
-        if (ch < 0 || ch > 255) return 0;
-        unsigned char byte = (unsigned char)ch;
-        return terminal_write_output(terminal, &byte, 1);
-    }
-    unsigned char echo[512];
-    unsigned int used = 0;
-    if (ch == '\n') {
-        terminal->editor_active = 0;
-        return terminal_write_output(terminal, (const unsigned char *)"\r\n", 2);
-    }
-    if (ch == '\b' && terminal->editor_cursor) {
-        --terminal->editor_cursor;
-        for (unsigned int i = terminal->editor_cursor; i + 1 < terminal->editor_length; ++i)
-            terminal->editor_buffer[i] = terminal->editor_buffer[i + 1];
-        --terminal->editor_length;
-        echo[used++] = '\b';
-        for (unsigned int i = terminal->editor_cursor; i < terminal->editor_length; ++i)
-            echo[used++] = terminal->editor_buffer[i];
-        echo[used++] = ' ';
-        for (unsigned int i = terminal->editor_cursor; i <= terminal->editor_length; ++i)
-            echo[used++] = '\b';
-    } else if (ch == ZX_KEY_LEFT) {
-        if (terminal->editor_cursor) {
-            --terminal->editor_cursor;
-            echo[used++] = '\b';
-        }
-    } else if (ch == ZX_KEY_RIGHT) {
-        if (terminal->editor_cursor < terminal->editor_length) {
-            ++terminal->editor_cursor;
-            echo[used++] = 0x1b; echo[used++] = '['; echo[used++] = 'C';
-        }
-    } else if (ch == ZX_KEY_HOME) {
-        while (terminal->editor_cursor) {
-            --terminal->editor_cursor;
-            echo[used++] = '\b';
-        }
-    } else if (ch == ZX_KEY_END) {
-        while (terminal->editor_cursor < terminal->editor_length) {
-            ++terminal->editor_cursor;
-            echo[used++] = 0x1b; echo[used++] = '['; echo[used++] = 'C';
-        }
-    } else if (ch == ZX_KEY_DELETE && terminal->editor_cursor < terminal->editor_length) {
-        for (unsigned int i = terminal->editor_cursor; i + 1 < terminal->editor_length; ++i)
-            terminal->editor_buffer[i] = terminal->editor_buffer[i + 1];
-        --terminal->editor_length;
-        for (unsigned int i = terminal->editor_cursor; i < terminal->editor_length; ++i)
-            echo[used++] = terminal->editor_buffer[i];
-        echo[used++] = ' ';
-        for (unsigned int i = terminal->editor_cursor; i <= terminal->editor_length; ++i)
-            echo[used++] = '\b';
-    } else if (ch >= 32 && ch <= 126 && terminal->editor_length + 1 <
-               sizeof(terminal->editor_buffer)) {
-        for (unsigned int i = terminal->editor_length; i > terminal->editor_cursor; --i)
-            terminal->editor_buffer[i] = terminal->editor_buffer[i - 1];
-        terminal->editor_buffer[terminal->editor_cursor++] = (unsigned char)ch;
-        ++terminal->editor_length;
-        echo[used++] = (unsigned char)ch;
-        for (unsigned int i = terminal->editor_cursor; i < terminal->editor_length; ++i)
-            echo[used++] = terminal->editor_buffer[i];
-        for (unsigned int i = terminal->editor_cursor; i < terminal->editor_length; ++i)
-            echo[used++] = '\b';
-    }
-    return used == 0 || terminal_write_output(terminal, echo, used);
+    return terminal && zx_tty_line_key(&terminal->tty, ch);
 }
 
 static int scheduler_pick_next(int from) {
@@ -3951,6 +3828,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
             if (terminal->active) continue;
             for (unsigned int j = 0; j < sizeof(*terminal); ++j)
                 ((unsigned char *)terminal)[j] = 0;
+            zx_tty_init(&terminal->tty);
             terminal->active = 1;
             terminal->owner_pid = processes[current_process].pid;
             terminal->handle = next_terminal_handle++;
@@ -4002,7 +3880,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         zx_u32 owner_pid = processes[current_process].pid;
         zx_pty *terminal = terminal_owned((unsigned int)argument1, owner_pid);
         if (number == ZX_SYS_PTY_WRITE) {
-            if (!terminal || terminal->input_closed ||
+            if (!terminal || terminal->tty.input_closed ||
                 !process_user_range_mapped(argument2, argument3))
                 return (zx_u64)-1;
             unsigned int written = 0;
@@ -4016,8 +3894,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         unsigned int read = 0;
         unsigned char *output = (unsigned char *)argument2;
         while (read < argument3) {
-            int byte = terminal_get(terminal->output, &terminal->output_head,
-                                    &terminal->output_count);
+            int byte = zx_tty_output_get(&terminal->tty);
             if (byte < 0) break;
             output[read++] = (unsigned char)byte;
         }
@@ -4031,7 +3908,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         zx_pty *terminal = terminal_owned((unsigned int)argument1,
                                           processes[current_process].pid);
         if (!terminal) return (zx_u64)-1;
-        terminal->input_closed = 1;
+        terminal->tty.input_closed = 1;
         if (terminal_child_alive(terminal)) {
             process_publish_exit(terminal->child_slot,
                                  ZX_PROCESS_STATUS_KILLED, 0);
@@ -4104,7 +3981,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
                 return 0;
             }
             if (byte >= 0) return (zx_u64)byte;
-            return terminal->input_closed ? 4 : 0;
+            return terminal->tty.input_closed ? 4 : 0;
         }
         zx_graphics_cursor_blink();
         zx_graphics_flash_update();
@@ -4151,12 +4028,12 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
             unsigned short retained[ZX_SYS_PTY_BUFFER_MAX];
             unsigned int retained_count = 0;
             int pressed = keyboard_break_pending;
-            while (terminal->input_count) {
+            while (terminal->tty.input_count) {
                 int byte = terminal_input_get(terminal);
                 if (byte == 3) pressed = 1;
                 else retained[retained_count++] = (unsigned short)byte;
             }
-            terminal->input_head = 0;
+            terminal->tty.input_head = 0;
             for (unsigned int i = 0; i < retained_count; ++i)
                 (void)terminal_input_put(terminal, retained[i]);
             keyboard_break_pending = 0;
@@ -5275,9 +5152,8 @@ static void console_init(const zx_boot_info *boot) {
         consoles[i].graphics = 0;
         consoles[i].row = CONSOLE_CONTENT_TOP;
         consoles[i].prompt_row = console_height - 48;
-        consoles[i].line[0] = '\0';
-        consoles[i].line_length = 0;
-        consoles[i].line_cursor = 0;
+        zx_tty_editor_reset(&consoles[i].input);
+        consoles[i].input.active = 1;
         consoles[i].draft[0] = '\0';
         consoles[i].draft_offset = 0;
         consoles[i].cwd[0] = '/';
@@ -6950,12 +6826,7 @@ static void keyboard_handle(unsigned char scan) {
     if (ch == '\0') return;
     if (console_scrollback_key(ch)) return;
     if (ch == '\b') {
-        if (input_cursor != 0) {
-            for (unsigned int i = input_cursor - 1; i < input_length; ++i)
-                input_line[i] = input_line[i + 1];
-            --input_cursor;
-            --input_length;
-        }
+        (void)zx_tty_editor_backspace(&active_console->input);
         history_offset = 0;
         history_copy(history_draft, input_line);
         console_refresh_input();
@@ -6970,9 +6841,7 @@ static void keyboard_handle(unsigned char scan) {
             if (input_line[i] >= 'A' && input_line[i] <= 'Z')
                 input_line[i] = (char)(input_line[i] - 'A' + 'a');
         run_command();
-        command_console->line_length = 0;
-        command_console->line_cursor = 0;
-        command_console->line[0] = '\0';
+        zx_tty_editor_clear(&command_console->input);
         console_prompt();
         return;
     }
@@ -6985,30 +6854,27 @@ static void keyboard_handle(unsigned char scan) {
         return;
     }
     if (ch == ZX_KEY_LEFT) {
-        if (input_cursor != 0) --input_cursor;
+        (void)zx_tty_editor_left(&active_console->input);
         console_refresh_input();
         return;
     }
     if (ch == ZX_KEY_RIGHT) {
-        if (input_cursor < input_length) ++input_cursor;
+        (void)zx_tty_editor_right(&active_console->input);
         console_refresh_input();
         return;
     }
     if (ch == ZX_KEY_HOME) {
-        input_cursor = 0;
+        (void)zx_tty_editor_home(&active_console->input);
         console_refresh_input();
         return;
     }
     if (ch == ZX_KEY_END) {
-        input_cursor = input_length;
+        (void)zx_tty_editor_end(&active_console->input);
         console_refresh_input();
         return;
     }
     if (ch == ZX_KEY_DELETE) {
-        if (input_cursor < input_length) {
-            for (unsigned int i = input_cursor; i < input_length; ++i)
-                input_line[i] = input_line[i + 1];
-            --input_length;
+        if (zx_tty_editor_delete(&active_console->input)) {
             history_offset = 0;
             history_copy(history_draft, input_line);
         }
@@ -7016,12 +6882,8 @@ static void keyboard_handle(unsigned char scan) {
         return;
     }
     if (ch < 32 || ch > 126) return;
-    if (input_length >= sizeof(input_line) - 1) return;
-    for (unsigned int i = input_length; i > input_cursor; --i)
-        input_line[i] = input_line[i - 1];
-    input_line[input_cursor++] = (char)ch;
-    ++input_length;
-    input_line[input_length] = '\0';
+    if (!zx_tty_editor_insert(&active_console->input, (unsigned char)ch))
+        return;
     history_offset = 0;
     history_copy(history_draft, input_line);
     console_refresh_input();

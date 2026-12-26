@@ -19,11 +19,12 @@ KERNEL_FAT_OBJ := $(BUILD_DIR)/fat16.o
 KERNEL_UNICODE_OBJ := $(BUILD_DIR)/unicode-fold.o
 KERNEL_NET_OBJ := $(BUILD_DIR)/net.o
 KERNEL_ACPI_OBJ := $(BUILD_DIR)/acpi.o
+KERNEL_TTY_OBJ := $(BUILD_DIR)/tty.o
 KERNEL_VARIANT_COUNT := 32
 KERNEL_VARIANT_INDICES := $(shell seq 1 31)
 KERNEL_VARIANT_BINS := $(addprefix $(BUILD_DIR)/KERNEL,$(addsuffix .BIN,$(KERNEL_VARIANT_INDICES)))
 KERNEL_VARIANT_ELFS := $(addprefix $(BUILD_DIR)/kernel,$(addsuffix .elf,$(KERNEL_VARIANT_INDICES)))
-KERNEL_OBJECTS := $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_AC97_OBJ) $(KERNEL_ACPI_OBJ) $(KERNEL_FAT_OBJ) $(KERNEL_UNICODE_OBJ) $(BUILD_DIR)/vfs.o $(KERNEL_NET_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(KERNEL_OBJ)
+KERNEL_OBJECTS := $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_AC97_OBJ) $(KERNEL_ACPI_OBJ) $(KERNEL_TTY_OBJ) $(KERNEL_FAT_OBJ) $(KERNEL_UNICODE_OBJ) $(BUILD_DIR)/vfs.o $(KERNEL_NET_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(KERNEL_OBJ)
 DISK_IMAGE := $(BUILD_DIR)/ZXFusion.img
 APP_HELLO := $(BUILD_DIR)/HELLO.ELF
 APP_BASIC := $(BUILD_DIR)/BASIC.ELF
@@ -354,13 +355,27 @@ fpu-context-app:
 	$(CLANG) --target=x86_64-unknown-none-elf -c tests/fpu-context.S -o $(BUILD_DIR)/fpu-context.o
 	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $(BUILD_DIR)/FPUTEST.ELF $(BUILD_DIR)/fpu-context.o
 
+.PHONY: test-tty-editor
+test-tty-editor:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror \
+		tests/tty-editor.c src/kernel/tty.c -o $(BUILD_DIR)/test-tty-editor
+	$(BUILD_DIR)/test-tty-editor
+
 $(BUILD_DIR)/uefi.obj: src/boot/uefi.c src/boot/bootinfo.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-pc-win32-coff -O2 -Wall -Wextra -Werror \
 		-ffreestanding -fshort-wchar -fno-stack-protector -fno-builtin \
 		-mno-red-zone -c $< -o $@
 
-$(KERNEL_OBJ): src/kernel/kernel.c src/kernel/memory.h src/kernel/elf64.h src/kernel/ahci.h src/kernel/acpi.h src/kernel/fat16.h src/kernel/vfs.h src/kernel/net.h src/boot/bootinfo.h src/abi/syscall.h
+$(KERNEL_OBJ): src/kernel/kernel.c src/kernel/memory.h src/kernel/elf64.h src/kernel/ahci.h src/kernel/acpi.h src/kernel/tty.h src/kernel/fat16.h src/kernel/vfs.h src/kernel/net.h src/boot/bootinfo.h src/abi/syscall.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-Isrc/kernel \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -c $< -o $@
+
+$(KERNEL_TTY_OBJ): src/kernel/tty.c src/kernel/tty.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
 		-Isrc/kernel \
@@ -858,7 +873,7 @@ run: image
 
 clean:
 	rm -f $(ZX48_LOG_OBJ) $(BUILD_DIR)/vfs.o $(BUILD_DIR)/playwav-user.o $(OGG_OBJS) $(BUILD_DIR)/host-oggdecode
-	rm -f $(BUILD_DIR)/uefi.obj $(KERNEL_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(BUILD_DIR)/hello-user.o $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/draw-user.o $(BUILD_DIR)/mc-user.o $(BUILD_DIR)/MC.ELF $(BUILD_DIR)/zxfm-user.o $(BUILD_DIR)/stc-player-user.o $(BUILD_DIR)/ay-mixer-user.o $(BUILD_DIR)/protect-user.o $(BUILD_DIR)/process-demo-user.o $(BUILD_DIR)/args-user.o $(BUILD_DIR)/slots-user.o $(BUILD_DIR)/waittest-user.o $(BUILD_DIR)/priotest-user.o $(BUILD_DIR)/ptytest-user.o $(BUILD_DIR)/heaptest-user.o $(BUILD_DIR)/ipctest-user.o $(BUILD_DIR)/pipetest-user.o $(BUILD_DIR)/shmtst-user.o $(BUILD_DIR)/captest-user.o $(BUILD_DIR)/rttest-user.o $(BUILD_DIR)/xfrtest-user.o $(BUILD_DIR)/audittest-user.o $(BUILD_DIR)/aslrtest-user.o $(BUILD_DIR)/ssptest-user.o $(BUILD_DIR)/sshd-user.o $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(ZX48_FDC_OBJ) $(BUILD_DIR)/beeper-mixer-user.o $(BUILD_DIR)/z80-core-user.o $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_ARGS) $(APP_SLOTS) $(APP_WAITTEST) $(APP_PRIOTEST) $(APP_PTYTEST) $(APP_HEAPTEST) $(APP_IPCTEST) $(APP_PIPETEST) $(APP_SHMTEST) $(APP_CAPTEST) $(APP_RTTEST) $(APP_XFRTEST) $(APP_AUDTEST) $(APP_ASLRTEST) $(APP_SSPTEST) $(APP_SSHD) $(APP_ZX48) $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_ACPI_OBJ) $(KERNEL_FAT_OBJ) \
+	rm -f $(BUILD_DIR)/uefi.obj $(KERNEL_OBJ) $(KERNEL_TTY_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(BUILD_DIR)/hello-user.o $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/draw-user.o $(BUILD_DIR)/mc-user.o $(BUILD_DIR)/MC.ELF $(BUILD_DIR)/zxfm-user.o $(BUILD_DIR)/stc-player-user.o $(BUILD_DIR)/ay-mixer-user.o $(BUILD_DIR)/protect-user.o $(BUILD_DIR)/process-demo-user.o $(BUILD_DIR)/args-user.o $(BUILD_DIR)/slots-user.o $(BUILD_DIR)/waittest-user.o $(BUILD_DIR)/priotest-user.o $(BUILD_DIR)/ptytest-user.o $(BUILD_DIR)/heaptest-user.o $(BUILD_DIR)/ipctest-user.o $(BUILD_DIR)/pipetest-user.o $(BUILD_DIR)/shmtst-user.o $(BUILD_DIR)/captest-user.o $(BUILD_DIR)/rttest-user.o $(BUILD_DIR)/xfrtest-user.o $(BUILD_DIR)/audittest-user.o $(BUILD_DIR)/aslrtest-user.o $(BUILD_DIR)/ssptest-user.o $(BUILD_DIR)/sshd-user.o $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(ZX48_FDC_OBJ) $(BUILD_DIR)/beeper-mixer-user.o $(BUILD_DIR)/z80-core-user.o $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_ARGS) $(APP_SLOTS) $(APP_WAITTEST) $(APP_PRIOTEST) $(APP_PTYTEST) $(APP_HEAPTEST) $(APP_IPCTEST) $(APP_PIPETEST) $(APP_SHMTEST) $(APP_CAPTEST) $(APP_RTTEST) $(APP_XFRTEST) $(APP_AUDTEST) $(APP_ASLRTEST) $(APP_SSPTEST) $(APP_SSHD) $(APP_ZX48) $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_ACPI_OBJ) $(KERNEL_FAT_OBJ) \
 		$(KERNEL_ELF) $(KERNEL_BIN) $(EFI_APP) $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(USER_SHA256_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_AESGCM_OBJ) $(USER_SSH_AESGCM_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) $(KERNEL_NET_OBJ)
 	rm -f $(KERNEL_VARIANT_BINS) $(KERNEL_VARIANT_ELFS)
 

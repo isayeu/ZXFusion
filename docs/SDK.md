@@ -61,7 +61,9 @@ PTY objects are process-owned. Any process may create a PTY, spawn a child
 attached to it, exchange input/output bytes and close it; ownership is checked
 by PID. PTY-attached children are text-oriented: bitmap graphics and native
 full-screen drawing calls remain unavailable. Local PTYs are the first building
-block for virtual consoles and a native multiplexer.
+block for virtual consoles and a native multiplexer. PTYs embed the shared
+`zx_tty` core; the local console input line uses the same line-editor
+operations.
 
 The 10.75-11 MiB part of the user window is a 256 KiB shared-mapping window
 (64 pages). The 11-12 MiB part contains the 960 KiB heap, a guard page and a

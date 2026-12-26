@@ -1,8 +1,9 @@
 # Local terminals, virtual consoles and multiplexing
 
 Status: design note. Local process-owned PTYs and three text virtual consoles
-with a shared kernel shell exist; the unified reusable TTY object, per-console
-shells and `zxmux` remain unimplemented.
+with a shared kernel shell exist. A reusable `zx_tty` core now backs the SSHD
+PTY line discipline and the local console input line shares its editor;
+per-console shells and `zxmux` remain unimplemented.
 
 ## Decision
 
@@ -27,6 +28,9 @@ after a POSIX compatibility layer exists.
 - PTY objects are process-owned: any process can create one, attach a child
   with `zx_spawn_pty_args`, exchange bytes and close it. SSHD uses the same
   input/output rings and ownership model.
+- A reusable `zx_tty` core owns input/output rings, line editing, echo and
+  ownership flags. SSHD PTY objects embed it; the local console input line
+  uses the same editor operations.
 - Processes have independent address spaces, argv, environment, eight slots and
   a preemptive scheduler.
 - The 10.75-11 MiB part of the user window is a 256 KiB shared-mapping window;
@@ -60,13 +64,15 @@ after a POSIX compatibility layer exists.
   the application's lines remain in the scrollback history.
 - Switching is refused while a foreground application or graphics mode is
   active, so full-screen applications retain the existing console behavior.
-- PTY objects remain byte streams and are unchanged; local PTYs are still
-  available to every process.
+- Reusable TTY core: input/output rings and the line editor moved to
+  `src/kernel/tty.[ch]`; SSHD PTY objects embed `zx_tty`, while local console
+  input uses the shared editor. Local PTYs remain available to every process.
 
 ## Gaps
 
-- The local `zx_console` state is not yet unified with the PTY object, and
-  shell scrollback is line-based rather than a full screen-cell history.
+- The local `zx_console` uses the shared line editor but still renders
+  directly and does not yet use the full queued TTY path; shell scrollback is
+  line-based rather than a full screen-cell history.
 - The kernel shell execution loop is shared between consoles; each console has
   its own command history and history file.
 - Console, keyboard and graphics APIs are global rather than scoped to the
@@ -123,8 +129,10 @@ application port.
 
 ## Recommended staged plan
 
-1. Introduce a reusable TTY/console object and per-process console ownership;
-   generalize the existing SSHD PTY state instead of duplicating it.
+1. Reusable TTY/console object and per-process console ownership: the first
+   slice is implemented (`zx_tty`; SSHD PTY and local console input use the
+   shared line editor). Remaining: put the local console on the full queued
+   TTY path.
 2. Local multiplexer PTY ownership is available; use it while generalizing the
    PTY state into the reusable TTY object.
 3. Text virtual consoles with keyboard switching are implemented; add the

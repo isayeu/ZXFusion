@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-26 — Reusable TTY core
+
+- Add `src/kernel/tty.[ch]` with input/output rings, line editing, echo and ownership flags.
+- Embed `zx_tty` in process-owned PTY objects and use the same line editor for the local console input line.
+- Add the host-side `make test-tty-editor` regression.
+
 ## 2026-12-26 — Optional external Spectrum corpus
 
 - Move third-party Spectrum ROMs, games, audio samples, the +3 test disk and their golden frames out of the core repository into an ignored `external/` corpus with documented sources and terms.
