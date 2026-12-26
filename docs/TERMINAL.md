@@ -91,8 +91,10 @@ after a POSIX compatibility layer exists.
   After the child exits, USHELL consumes a pending chain request through
   `ZX_SYS_TAKE_CHAIN` and launches BASIC, ZX48, PLAYWAV or ZXFM as the next
   user-space child before resetting graphics/console state and redrawing its
-  transcript. The kernel shell and USHELL both resolve `/USR/BIN` names
-  directly, including `zx48` and `ushell`.
+  transcript. USHELL's `cd` updates the console current directory through
+  `zx_chdir`, so child applications inherit the selected directory. The kernel
+  shell and USHELL both resolve `/USR/BIN` names directly, including `zx48`
+  and `ushell`.
 - Per-console user-space shells: kernel-shell `ushell` starts a persistent
   USHELL process bound to the active console. Each console can have its own
   shell with independent screen, cwd, transcript and foreground children;
@@ -104,7 +106,8 @@ after a POSIX compatibility layer exists.
   back to a directly launched `ZXFM` process and verifies that it remains
   paused while inactive and resumes its input.
 - USHELL child chains: `scripts/test-ushell-chain-vm.py` launches ZXFM from
-  USHELL, opens a BASIC file, follows the BASIC chain and returns to ZXFM.
+  USHELL after changing directory inside it, opens a BASIC file, follows the
+  BASIC chain and returns to ZXFM.
 
 ## Gaps
 

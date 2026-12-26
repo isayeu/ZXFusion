@@ -130,11 +130,11 @@ def run_case() -> dict:
             time.sleep(0.1)
         sock, command = qmp_connect(qmp_path)
 
-        type_text(command, "cd /mnt/vdisk\n")
-        time.sleep(0.5)
         type_text(command, "ushell\n")
         wait_for_debug_count(debug_log, "user shell started on console 1", 1)
         time.sleep(1.5)
+        type_text(command, "cd /mnt/vdisk\n")
+        time.sleep(0.5)
         type_text(command, "zxfm\n")
         time.sleep(1.5)
         send_key(command, "ret", 80)

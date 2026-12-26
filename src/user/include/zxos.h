@@ -173,6 +173,8 @@ int zx_replace_file(const char *path, const char *buffer, zx_size_t length);
 int zx_set_file_metadata(const char *path, unsigned int flags,
                          unsigned int mode, const unsigned int times[2]);
 int zx_getcwd(char *buffer, zx_size_t capacity);
+/* Change the active console's current directory; children inherit it. */
+int zx_chdir(const char *path);
 /* Return free and total allocatable FAT16 data space for a volume path. */
 int zx_get_disk_space(const char *path, zx_disk_space *space);
 /* Ask the system to launch BASIC with this source as argv[1] after exit. */

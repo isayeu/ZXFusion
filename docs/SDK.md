@@ -287,6 +287,8 @@ pending child chain request. It returns `ZX_CHAIN_BASIC`, `ZX_CHAIN_SPECTRUM`,
 first three; other processes cannot query the chain mailbox. USHELL uses it to
 run a chained child before redrawing its transcript and to restore the file
 manager after a BASIC/ZX48/PLAYWAV run.
+`zx_chdir()` (syscall 134) changes the active console current directory after
+resolving and validating the path; child applications inherit it.
 
 `BASIC.ELF` implements a compact ZX-style BASIC with numbered program lines.
 Lines can contain `LET A=expression`, `INPUT A`, `PRINT expression`,

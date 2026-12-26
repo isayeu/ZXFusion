@@ -234,6 +234,10 @@ static void command_cd(char *arguments) {
         print_line("ushell: directory not found");
         return;
     }
+    if (zx_chdir(path) < 0) {
+        print_line("ushell: chdir failed");
+        return;
+    }
     unsigned int i = 0;
     while (path[i] && i + 1 < sizeof(shell_cwd)) {
         shell_cwd[i] = path[i];

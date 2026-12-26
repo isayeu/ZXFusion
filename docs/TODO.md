@@ -11,6 +11,8 @@
 - [x] USHELL обрабатывает цепочки дочерних запусков: `ZX_SYS_TAKE_CHAIN`
       отдаёт ожидающий запрос BASIC/ZX48/PLAYWAV/ZXFM, а `USHELL` запускает
       следующего ребёнка и перерисовывает transcript один раз в конце.
+      `zx_chdir` синхронизирует cwd консоли, чтобы дочерние приложения
+      наследовали каталог, выбранный в USHELL.
       `scripts/test-ushell-chain-vm.py` проверяет
       `USHELL -> ZXFM -> BASIC -> ZXFM -> USHELL`.
 - [x] Перевести все kernel-shell приложения на общий per-console foreground

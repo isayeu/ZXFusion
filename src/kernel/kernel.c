@@ -3046,6 +3046,7 @@ static unsigned int capability_required(zx_u64 number) {
     case ZX_SYS_WRITE_FILE:
     case ZX_SYS_LIST_DIR:
     case ZX_SYS_GET_CWD:
+    case ZX_SYS_CHDIR:
     case ZX_SYS_COPY_FILE:
     case ZX_SYS_MOVE_FILE:
     case ZX_SYS_MAKE_DIRECTORY:
@@ -4761,6 +4762,28 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         for (unsigned int i = 0; i <= length; ++i)
             ((char *)argument1)[i] = current_directory[i];
         return length;
+    }
+    if (number == ZX_SYS_CHDIR) {
+        if (!console_ready || !active_console || argument1 == 0)
+            return (zx_u64)-1;
+        char path[64], resolved_path[64];
+        unsigned int length = 0;
+        for (; length < sizeof(path); ++length) {
+            if (!process_user_range_mapped(argument1 + length, 1))
+                return (zx_u64)-1;
+            path[length] = ((const char *)argument1)[length];
+            if (path[length] == '\0') break;
+        }
+        if (length == sizeof(path) || !normalize_path(path, resolved_path) ||
+            !disk_ready || !vfs_directory_exists(resolved_path))
+            return (zx_u64)-1;
+        unsigned int i = 0;
+        while (resolved_path[i]) {
+            current_directory[i] = resolved_path[i];
+            ++i;
+        }
+        current_directory[i] = '\0';
+        return 0;
     }
     if (number == ZX_SYS_DISK_SPACE) {
         char path[64], resolved_path[64];

@@ -550,6 +550,13 @@ zx_getcwd:
     int $0x80
     ret
 
+.global zx_chdir
+.type zx_chdir, @function
+zx_chdir:
+    movq $ZX_SYS_CHDIR, %rax
+    int $0x80
+    ret
+
 .global zx_get_disk_space
 .type zx_get_disk_space, @function
 zx_get_disk_space:

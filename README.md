@@ -165,8 +165,9 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   clear and exit through the SDK line editor, and can launch `/USR/BIN`
   applications by name with arguments. It waits for the child, follows child
   chain requests for BASIC, ZX48, PLAYWAV and ZXFM, resets console state and
-  redraws its transcript. The kernel shell remains the default, but USHELL can
-  be started as a persistent shell on each virtual console.
+  redraws its transcript. Its `cd` also updates the console current directory
+  inherited by child applications. The kernel shell remains the default, but
+  USHELL can be started as a persistent shell on each virtual console.
 - Per-console USHELL sessions preserve their screen, current directory,
   transcript and foreground child when switching consoles; inactive console
   shells and applications are paused rather than running in the background.
@@ -344,8 +345,9 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
 - Run `python3 scripts/test-ushell-vm.py` to launch the user-space shell
   prototype and verify its line input, directory changes, file operations,
   external application launch and return from a full-screen child.
-- Run `python3 scripts/test-ushell-chain-vm.py` to launch ZXFM from USHELL,
-  open a BASIC file, follow the BASIC chain and return to ZXFM before exiting.
+- Run `python3 scripts/test-ushell-chain-vm.py` to change directory inside
+  USHELL, launch ZXFM, open a BASIC file, follow the BASIC chain and return to
+  ZXFM before exiting.
 - Run `python3 scripts/test-console-shell-vm.py` to run independent USHELL
   sessions on two consoles, switch between them and a full-screen child, and
   verify their current directories and saved screens survive switching.
