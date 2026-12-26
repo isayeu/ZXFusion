@@ -154,12 +154,12 @@ persistent per-console user-space shells. Three text virtual consoles keep
 separate framebuffer snapshots, input-line state, command histories and current
 directories, plus per-console text-screen cells/attributes, graphics state,
 full-screen input buffers and foreground ownership; `Ctrl+Alt+F1..F3` or
-shell `CONSOLE N` switches the active console,
-and switching is refused for a blocking kernel-shell foreground application;
-per-console USHELL foreground processes, including graphics children, pause
-and resume on switch. Processes record their bound console, but console, keyboard and
-graphics APIs still operate on the active console rather than routing through
-that binding. Full-screen applications run over an alternate shell screen that
+shell `CONSOLE N` switches the active console. Kernel-shell native apps and
+USHELL sessions run asynchronously under a per-console foreground manager;
+their processes, including graphics children, pause and resume on switch.
+Processes record their bound console, but console, keyboard and graphics APIs
+still operate on the active console rather than routing through that binding.
+Full-screen applications run over an alternate shell screen that
 is restored on normal exit while their lines remain in the scrollback history.
 Process-owned PTY objects can attach local or SSH children and
 exchange byte streams, but they are not screen consoles. The first reusable
@@ -168,8 +168,9 @@ TTY slices are implemented: PTYs embed `zx_tty`, and every local console embeds
 uses the SDK line editor, launches `/USR/BIN` children, and can run as a
 persistent shell on each console. The next terminal steps are default/
 auto-started per-console shells, background execution with process-bound
-console APIs, routing local console output through the queued TTY path, and
-adding a native multiplexer instead of porting upstream tmux.
+console APIs, USHELL child-app chaining through the kernel service, routing
+local console output through the queued TTY path, and adding a native
+multiplexer instead of porting upstream tmux.
 Native full-screen applications need per-console or
 per-pane console objects rather than raw ANSI byte streams. The staged design,
 options and tmux assessment are documented in [TERMINAL.md](TERMINAL.md).

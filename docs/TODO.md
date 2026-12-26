@@ -8,6 +8,12 @@
       child; неактивные процессы консоли приостанавливаются и возобновляются
       при возврате. `scripts/test-console-shell-vm.py` проверяет две
       независимые сессии USHELL, переключение во время ZXFM и выход.
+- [x] Перевести все kernel-shell приложения на общий per-console foreground
+      manager: запуск стал асинхронным, приложения сохраняют экран и
+      приостанавливаются вместе с консолью, а цепочки
+      `ZXFM -> BASIC/ZX48/PLAYWAV -> ZXFM` обрабатываются main-loop service.
+      `scripts/test-console-app-vm.py` проверяет переключение во время ZXFM,
+      запущенного напрямую из shell.
 - [x] Добавить Linux-подобный запуск программ из `/USR/BIN` по имени:
       kernel shell и `USHELL` разрешают `zx48`, `ushell`, `args` и другие
       имена без полного пути и с аргументами. `USHELL` запускает внешние
@@ -817,9 +823,10 @@ ZX Fusion развивается одновременно как совреме�
       каждая локальная консоль используют `zx_tty`; есть opt-in
       `USHELL.ELF`, который запускает `/USR/BIN` программы по имени. Остаются
       per-console shell по умолчанию/автозапуск, фоновая работа неактивных
-      консолей, полноценный foreground-root chaining и screen-snapshot path
-      для дочерних приложений, графические консоли и queued output path
-      локальной консоли.
+      консолей, chaining и screen-snapshot path для дочерних приложений
+      USHELL, графические консоли и queued output path локальной консоли.
+      Kernel-shell приложения уже используют асинхронный per-console manager
+      с chaining и сохранением экрана.
       Три текстовые виртуальные консоли с отдельными framebuffer snapshot,
       строкой ввода, current directory и переключением
       `Ctrl+Alt+F1..F3`/`CONSOLE N` уже добавлены (см. «Сделано»); history,

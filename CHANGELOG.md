@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-26 — Unified per-console foreground applications
+
+- Route every kernel-shell application launch through the per-console foreground manager instead of a blocking foreground-root loop.
+- Preserve application screens and pause/resume all foreground processes on console switches, including native full-screen and graphics applications.
+- Service app chains (`ZXFM` to `BASIC`/`ZX48`/`PLAYWAV` and back) from the main loop across console switches.
+- Keep the kernel shell idle loop from alternating with a live foreground app on every timer tick, so polling code such as BASIC `PAUSE` sees consecutive ticks; the shell still runs for switch requests and after app exit.
+- Add `test-console-app-vm.py` for switching away from and back to a kernel-shell-launched `ZXFM` process.
+
 ## 2026-12-26 — Per-console user-space shells
 
 - Start a persistent `USHELL` per console with the `ushell` command and keep kernel-shell fallback on consoles without one.

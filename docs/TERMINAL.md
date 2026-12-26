@@ -5,8 +5,9 @@ with a shared kernel shell exist. A reusable `zx_tty` core now backs the SSHD
 PTY line discipline, and each local console now owns a `zx_tty` object for its
 queued input path. An opt-in user-space shell prototype (`USHELL.ELF`) also
 exists, launches `/USR/BIN` applications, and can run as a persistent shell on
-each virtual console. Default per-console shells, background execution while
-inactive and `zxmux` remain unimplemented.
+each virtual console. Kernel-shell native applications and their chains now
+run asynchronously under a per-console foreground manager. Default per-console
+shells, background execution while inactive and `zxmux` remain unimplemented.
 
 ## Decision
 
@@ -31,6 +32,10 @@ after a POSIX compatibility layer exists.
   name with arguments as foreground child processes and can be started as a
   persistent per-console shell with `ushell`. The kernel shell remains the
   default launcher for this and other native applications.
+- Kernel-shell application launches are asynchronous and use the same
+  per-console foreground manager as USHELL. The main loop services exits and
+  app chains; a switch saves the application screen, pauses its processes, and
+  restores them when that console becomes active again.
 - The local console is line-oriented (`zx_write` plus native full-screen
   drawing calls); it does not interpret general ANSI/terminal escape streams.
 - PTY objects are process-owned: any process can create one, attach a child
@@ -63,16 +68,16 @@ after a POSIX compatibility layer exists.
   to the bottom.
 - Text-screen cell pixels, ink/paper/native colors, attributes, full-screen
   mode, ZX bitmap/UDG/border/cursor state and full-screen input buffers are
-  per-console and PMM-backed; a foreground root application sets that
+  per-console and PMM-backed; a managed foreground application sets that
   console's foreground owner, and every process records its bound console.
 - Shell line scrollback survives foreground application runs because
   application screen clears no longer discard the console's command history.
 - Full-screen and graphics applications run over a saved alternate shell
   screen; a normal exit restores the previous framebuffer and output row while
   the application's lines remain in the scrollback history.
-- Switching is refused for a blocking kernel-shell foreground application;
-  persistent per-console USHELL sessions and their foreground children,
-  including graphics children, are paused and resumed instead.
+- Any managed foreground application, including a kernel-shell-launched native
+  app and its foreground children, is paused on switch and resumed on return;
+  full-screen, graphics and USHELL screens are saved per console.
 - Reusable TTY core: input/output rings and the line editor moved to
   `src/kernel/tty.[ch]`; SSHD PTY objects and all three local consoles embed
   `zx_tty`. Local console keyboard events enter the per-console input queue and
@@ -92,6 +97,10 @@ after a POSIX compatibility layer exists.
   console switches pause inactive foreground processes and restore their
   screens. `scripts/test-console-shell-vm.py` verifies two independent shells,
   switching while a child is active, and resume/exit behavior.
+- Kernel-shell native applications run asynchronously through the same
+  per-console manager. `scripts/test-console-app-vm.py` switches away from and
+  back to a directly launched `ZXFM` process and verifies that it remains
+  paused while inactive and resumes its input.
 
 ## Gaps
 
@@ -112,9 +121,9 @@ after a POSIX compatibility layer exists.
   still part of the kernel. USHELL can be started per console, but it is not
   auto-started as the default shell. Inactive console shells and their
   foreground children are stopped and resume on return; they do not run in the
-  background. Child applications launched from USHELL use the user-space
-  launcher path rather than the kernel shell's foreground-root chaining and
-  screen-snapshot path.
+  background. Kernel-shell native apps use the shared per-console chain and
+  screen-restore service; child applications launched from USHELL still use
+  the user-space launcher and transcript repaint path.
 - No users, permissions or local login/getty model.
 
 ## Target user experience
@@ -170,10 +179,11 @@ application port.
 3. Text virtual consoles with keyboard switching are implemented; add the
    native `zxmux` screen and key bindings on top of the console object.
 4. Move or clone the shell per console. Persistent per-console USHELL sessions
-   and their switching are implemented; default/auto-started per-console
-   shells, background execution while inactive, kernel-shell-equivalent
-   chaining and screen snapshots remain. Process ABI v2 already provides the
-   process and argv foundation.
+   and their switching are implemented, and kernel-shell native applications
+   now use the same asynchronous per-console manager for chaining and screen
+   snapshots. Default/auto-started per-console shells, background execution
+   while inactive and USHELL child chaining remain. Process ABI v2 already
+   provides the process and argv foundation.
 5. Use the available `wait`/`join`/`kill`/priority support and enough process
    slots for local shells, SSH sessions and applications.
 6. Add users, permissions and local login/getty before treating consoles as

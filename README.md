@@ -169,13 +169,17 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
 - Per-console USHELL sessions preserve their screen, current directory,
   transcript and foreground child when switching consoles; inactive console
   shells and applications are paused rather than running in the background.
+- Native applications launched from the kernel shell use the same per-console
+  foreground manager: they start asynchronously, preserve their screen, and
+  pause or resume with console switches. Application chains such as
+  `ZXFM` -> `BASIC`/`ZX48`/`PLAYWAV` return through that service, including
+  when the user switches consoles while the chain is active.
 - Three local text virtual consoles: each keeps its own framebuffer snapshot,
   input line, command history and current directory. Histories persist in
   `/VAR/LOG/SHELL.HST`, `SHELL2.HST` and `SHELL3.HST`. Switch with
-  `Ctrl+Alt+F1..F3` or shell command `console N`. Switching is refused for a
-  blocking kernel-shell foreground application; per-console USHELL sessions
-  and their foreground children, including graphics children, remain
-  switchable and pause when inactive.
+  `Ctrl+Alt+F1..F3` or shell command `console N`. Foreground applications and
+  their children, including graphics children, remain switchable and pause
+  while their console is inactive.
   PageUp/PageDown browse a
   128-line per-console shell scrollback and return to the live screen; shell
   scrollback survives foreground application runs, and full-screen applications
@@ -342,6 +346,9 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
 - Run `python3 scripts/test-console-shell-vm.py` to run independent USHELL
   sessions on two consoles, switch between them and a full-screen child, and
   verify their current directories and saved screens survive switching.
+- Run `python3 scripts/test-console-app-vm.py` to switch away from and back to
+  a native `ZXFM` process launched directly from the kernel shell, verifying
+  that it stays paused while inactive and resumes its input.
 - Run `python3 scripts/test-acpi-vm.py` for ACPI reboot (second boot), HPET
   timer 0 at 100 Hz, and poweroff (QEMU exits).
 - Run `python3 scripts/test-security-vm.py` for SMEP/SMAP CR4 state and a

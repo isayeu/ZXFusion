@@ -173,6 +173,7 @@ typedef struct {
     zx_u32 foreground_pid;
     zx_u32 user_shell_pid;
     zx_u32 user_shell_row;
+    unsigned char foreground_faulted;
     unsigned char initialized;
 } zx_console;
 static zx_console consoles[ZX_CONSOLE_LIMIT];
@@ -333,6 +334,7 @@ typedef struct {
     unsigned char foreground;
     unsigned char foreground_root;
     unsigned char stopped;
+    unsigned char managed;
     unsigned char exit_published;
     unsigned int exit_kind;
     unsigned int exit_status;
@@ -1677,6 +1679,7 @@ static int process_create(const char *path, unsigned int *slot_out,
     process->foreground = foreground != 0;
     process->foreground_root = foreground_root != 0;
     process->stopped = 0;
+    process->managed = 0;
     process->parent_pid = current_process >= 0 &&
         current_process < ZX_PROCESS_LIMIT ?
         processes[current_process].pid : 0;
@@ -1988,6 +1991,20 @@ static zx_u64 scheduler_select(int old_index) {
     return process->saved_frame;
 }
 
+/* The kernel shell is the idle task. Do not alternate it with a live
+ * foreground application on every timer tick: polling code such as BASIC
+ * PAUSE must observe consecutive ticks, and the shell is only needed for a
+ * console-switch request or after the foreground process exits. */
+static int scheduler_idle_allowed(void) {
+    if (!console_ready || !active_console || !active_console->foreground_pid)
+        return 1;
+    if (console_switch_pending >= 0) return 1;
+    zx_process *foreground =
+        process_find_pid(active_console->foreground_pid, 1);
+    return !foreground || foreground->state == ZX_PROCESS_ZOMBIE ||
+           foreground->state == ZX_PROCESS_FREE;
+}
+
 zx_u64 scheduler_tick(zx_u64 frame_pointer) {
     zx_u64 now = timer_ticks();
     for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i)
@@ -2026,7 +2043,8 @@ zx_u64 scheduler_tick(zx_u64 frame_pointer) {
     if ((frame->cs & 3u) != 3u) return 0;
     process->saved_frame = frame_pointer;
     if (process->state == ZX_PROCESS_RUNNING) process->state = ZX_PROCESS_READY;
-    if (scheduler_idle_frame && scheduler_idle_safe && scheduler_idle_turn) {
+    if (scheduler_idle_frame && scheduler_idle_safe && scheduler_idle_turn &&
+        scheduler_idle_allowed()) {
         zx_u64 idle = scheduler_idle_frame;
         scheduler_idle_frame = 0;
         scheduler_idle_turn = 0;
@@ -2038,7 +2056,7 @@ zx_u64 scheduler_tick(zx_u64 frame_pointer) {
     }
     int next = scheduler_pick_next(old);
     if (next < 0) {
-        if (scheduler_idle_frame) {
+        if (scheduler_idle_frame && scheduler_idle_allowed()) {
             zx_u64 idle = scheduler_idle_frame;
             scheduler_idle_frame = 0;
             scheduler_idle_turn = 0;
@@ -2114,12 +2132,15 @@ zx_u64 scheduler_syscall_exit(zx_u64 frame_pointer) {
     if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT) return 0;
     int old = current_process;
     int foreground_root = process_is_foreground_root((unsigned int)old);
-    if (!foreground_root && processes[old].foreground)
+    if (!foreground_root && processes[old].foreground &&
+        !processes[old].managed)
         clear_foreground_child_launch_state();
     terminal_owner_cleanup(processes[old].pid);
     net_tcp_close_owner(processes[old].pid);
     process_publish_exit((unsigned int)old, processes[old].exit_kind,
                          processes[old].exit_status);
+    if (processes[old].managed)
+        debug_write("ZX Fusion: user application pages released\r\n");
     processes[old].state = ZX_PROCESS_ZOMBIE;
     if (foreground_root) return return_to_shell_from_foreground();
     return scheduler_select(old);
@@ -2129,7 +2150,8 @@ zx_u64 scheduler_fault(zx_u64 frame_pointer) {
     if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT) return 0;
     int old = current_process;
     int foreground_root = process_is_foreground_root((unsigned int)old);
-    if (!foreground_root && processes[old].foreground)
+    if (!foreground_root && processes[old].foreground &&
+        !processes[old].managed)
         clear_foreground_child_launch_state();
     processes[old].saved_frame = frame_pointer;
     terminal_owner_cleanup(processes[old].pid);
@@ -2139,6 +2161,11 @@ zx_u64 scheduler_fault(zx_u64 frame_pointer) {
     zx_interrupt_frame *fault_frame = (zx_interrupt_frame *)frame_pointer;
     process_publish_exit((unsigned int)old, ZX_PROCESS_STATUS_FAULTED,
                          fault_frame ? fault_frame->vector : 0);
+    if (processes[old].managed) {
+        if (processes[old].console)
+            processes[old].console->foreground_faulted = 1;
+        debug_write("ZX Fusion: user fault recovered; app pages released\r\n");
+    }
     processes[old].state = ZX_PROCESS_ZOMBIE;
     if (foreground_root) return return_to_shell_from_foreground();
     return scheduler_select(old);
@@ -5042,14 +5069,39 @@ static int application_is_ushell(const char *name) {
     return name[i] == '\0';
 }
 
-static void console_start_user_shell(const char *name, const char *arguments,
-                                     unsigned int arguments_length) {
+static int console_launch_foreground_process(const char *name,
+                                             const char *arguments,
+                                             unsigned int arguments_length,
+                                             int user_shell) {
+    unsigned int slot = 0;
+    if (process_create(name, &slot, 0, 1, 0, arguments, arguments_length,
+                       0, 0) < 0) {
+        console_error("USER APPLICATION LOAD FAILED");
+        return 0;
+    }
+    zx_process *process = &processes[slot];
+    process->managed = 1;
+    active_console->foreground_pid = process->pid;
+    active_console->user_shell_pid = user_shell ? process->pid : 0;
+    active_console->foreground_faulted = 0;
+    debug_write("ZX Fusion: entering user application from shell\r\n");
+    if (user_shell) {
+        debug_write("ZX Fusion: user shell started on console ");
+        char label[2] = {(char)('1' + (active_console - consoles)), '\0'};
+        debug_write(label);
+        debug_write("\r\n");
+    }
+    return 1;
+}
+
+static void console_start_foreground_app(const char *name, const char *arguments,
+                                         unsigned int arguments_length) {
     if (!console_ready || !active_console || !active_console->screen ||
         !active_console->user_screen) {
-        console_error("PER-CONSOLE SHELL STORAGE UNAVAILABLE");
+        console_error("FOREGROUND SCREEN STORAGE UNAVAILABLE");
         return;
     }
-    if (active_console->foreground_pid || active_console->user_shell_pid) {
+    if (active_console->foreground_pid) {
         console_error("FOREGROUND APPLICATION ALREADY RUNNING");
         return;
     }
@@ -5062,148 +5114,13 @@ static void console_start_user_shell(const char *name, const char *arguments,
     if (active_console->scroll_active) console_scrollback_exit();
     console_save_screen(active_console);
     active_console->user_shell_row = active_console->row;
-    unsigned int slot = 0;
-    if (process_create(name, &slot, 0, 1, 0, arguments, arguments_length,
-                       0, 0) < 0) {
-        console_error("USER SHELL LOAD FAILED");
-        return;
-    }
-    zx_u32 pid = processes[slot].pid;
-    active_console->foreground_pid = pid;
-    active_console->user_shell_pid = pid;
-    debug_write("ZX Fusion: user shell started on console ");
-    char label[2] = {(char)('1' + (active_console - consoles)), '\0'};
-    debug_write(label);
-    debug_write("\r\n");
+    (void)console_launch_foreground_process(name, arguments, arguments_length,
+                                            application_is_ushell(name));
 }
 
 static void run_application(const char *name, const char *arguments,
                             unsigned int arguments_length) {
-    if (application_is_ushell(name)) {
-        console_start_user_shell(name, arguments, arguments_length);
-        return;
-    }
-    for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i) {
-        if (processes[i].state != ZX_PROCESS_FREE && processes[i].foreground_root) {
-            console_error("FOREGROUND APPLICATION ALREADY RUNNING");
-            return;
-        }
-    }
-    zx_console *shell_console = active_console;
-    zx_u32 shell_row = shell_console->row;
-    int had_fullscreen = 0;
-    console_save_screen(shell_console);
-    char next_application[64];
-    unsigned int name_length = 0;
-    while (name[name_length] && name_length + 1 < sizeof(next_application)) {
-        next_application[name_length] = name[name_length];
-        ++name_length;
-    }
-    next_application[name_length] = '\0';
-    const char *launch_arguments = arguments;
-    unsigned int launch_arguments_length = arguments_length;
-    char pending_arguments[ZX_PROCESS_ARGS_MAX];
-    for (;;) {
-        unsigned int root_slot;
-        int created = process_create(next_application, &root_slot, 0, 1, 1,
-                                     launch_arguments, launch_arguments_length,
-                                     0, 0);
-        launch_arguments = 0;
-        launch_arguments_length = 0;
-        if (created < 0) {
-            console_error("USER APPLICATION LOAD FAILED");
-            return;
-        }
-        zx_interrupt_frame *root_frame =
-            (zx_interrupt_frame *)processes[root_slot].saved_frame;
-        paging_address_space_activate(&processes[root_slot].address_space);
-        processes[root_slot].state = ZX_PROCESS_RUNNING;
-        current_process = (int)root_slot;
-        tss.rsp0 = processes[root_slot].kernel_stack_top;
-        console_ok("ENTERING USER MODE");
-        app_line_active = 0;
-        app_line_length = 0;
-        app_faulted = 0;
-        app_fault_vector = 0;
-        app_active = 1;
-        processes[root_slot].console->foreground_pid =
-            processes[root_slot].pid;
-        debug_write("ZX Fusion: entering user application from shell\r\n");
-        user_enter(root_frame->rip, root_frame->user_rsp, (zx_u64)root_frame);
-        processes[root_slot].console->foreground_pid = 0;
-        app_active = 0;
-        if (zx_gfx_active) {
-            had_fullscreen = 1;
-            zx_gfx_active = 0;
-            console_clear_screen();
-        } else if (app_console_fullscreen) {
-            had_fullscreen = 1;
-            app_console_fullscreen = 0;
-            console_clear_screen();
-        }
-        paging_address_space_deactivate();
-        for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i)
-            if (processes[i].foreground && processes[i].state != ZX_PROCESS_FREE)
-                process_reap(i);
-        current_process = -1;
-        if (app_faulted) {
-            console_error("USER APP FAULTED - KERNEL RECOVERED");
-            debug_write("ZX Fusion: user fault recovered; app pages released\r\n");
-        } else {
-            console_ok("USER APPLICATION EXITED");
-            debug_write("ZX Fusion: user application pages released\r\n");
-        }
-        if (pending_basic_path[0] != '\0') {
-            unsigned int i = 0;
-            launch_arguments_length =
-                path_arguments(pending_arguments, pending_basic_path);
-            launch_arguments = pending_arguments;
-            pending_basic_path[0] = '\0';
-            const char *basic_path = "/USR/BIN/BASIC.ELF";
-            for (i = 0; basic_path[i]; ++i) next_application[i] = basic_path[i];
-            next_application[i] = '\0';
-            continue;
-        }
-        if (pending_spectrum_path[0] != '\0') {
-            unsigned int i = 0;
-            launch_arguments_length =
-                path_arguments(pending_arguments, pending_spectrum_path);
-            launch_arguments = pending_arguments;
-            pending_spectrum_path[0] = '\0';
-            const char *spectrum_path = "/USR/BIN/ZX48.ELF";
-            for (i = 0; spectrum_path[i]; ++i) next_application[i] = spectrum_path[i];
-            next_application[i] = '\0';
-            continue;
-        }
-        if (pending_playwav_path[0] != '\0') {
-            unsigned int i = 0;
-            launch_arguments_length =
-                path_arguments(pending_arguments, pending_playwav_path);
-            launch_arguments = pending_arguments;
-            pending_playwav_path[0] = '\0';
-            const char *playwav_path = "/USR/BIN/PLAYWAV.ELF";
-            for (i = 0; playwav_path[i]; ++i) next_application[i] = playwav_path[i];
-            next_application[i] = '\0';
-            continue;
-        }
-        if (return_to_file_manager) {
-            return_to_file_manager = 0;
-            file_manager_restore_pending = 1;
-            const char *manager_path = "/USR/BIN/ZXFM.ELF";
-            unsigned int i = 0;
-            while (manager_path[i]) {
-                next_application[i] = manager_path[i];
-                ++i;
-            }
-            next_application[i] = '\0';
-            continue;
-        }
-        if (had_fullscreen && !app_faulted) {
-            console_restore_screen(shell_console);
-            shell_console->row = shell_row;
-        }
-        return;
-    }
+    console_start_foreground_app(name, arguments, arguments_length);
 }
 
 static void console_error(const char *message) {
@@ -5254,6 +5171,7 @@ static void console_init(const zx_boot_info *boot) {
         consoles[i].foreground_pid = 0;
         consoles[i].user_shell_pid = 0;
         consoles[i].user_shell_row = CONSOLE_CONTENT_TOP;
+        consoles[i].foreground_faulted = 0;
         consoles[i].initialized = 0;
     }
     console_y = CONSOLE_CONTENT_TOP;
@@ -5663,35 +5581,99 @@ static void console_restore_kernel_shell(zx_console *console) {
     if (console == active_console) console_prompt();
 }
 
-static void console_service_user_shell(void) {
-    if (!console_ready || !active_console || !active_console->user_shell_pid)
+static int console_take_pending_application(char path[64],
+                                            char arguments[ZX_PROCESS_ARGS_MAX],
+                                            unsigned int *arguments_length) {
+    *arguments_length = 0;
+    arguments[0] = '\0';
+    if (pending_basic_path[0] != '\0') {
+        *arguments_length = path_arguments(arguments, pending_basic_path);
+        copy_kernel_string(path, 64, "/USR/BIN/BASIC.ELF");
+        pending_basic_path[0] = '\0';
+        return 1;
+    }
+    if (pending_spectrum_path[0] != '\0') {
+        *arguments_length = path_arguments(arguments, pending_spectrum_path);
+        copy_kernel_string(path, 64, "/USR/BIN/ZX48.ELF");
+        pending_spectrum_path[0] = '\0';
+        return 1;
+    }
+    if (pending_playwav_path[0] != '\0') {
+        *arguments_length = path_arguments(arguments, pending_playwav_path);
+        copy_kernel_string(path, 64, "/USR/BIN/PLAYWAV.ELF");
+        pending_playwav_path[0] = '\0';
+        return 1;
+    }
+    if (return_to_file_manager) {
+        return_to_file_manager = 0;
+        file_manager_restore_pending = 1;
+        copy_kernel_string(path, 64, "/USR/BIN/ZXFM.ELF");
+        return 1;
+    }
+    return 0;
+}
+
+static void console_service_foreground_app(void) {
+    if (!console_ready || !active_console || !active_console->foreground_pid)
         return;
     zx_console *console = active_console;
-    zx_process *shell = process_find_pid(console->user_shell_pid, 1);
-    if (shell && shell->state != ZX_PROCESS_ZOMBIE &&
-        shell->state != ZX_PROCESS_FREE)
+    zx_process *process = process_find_pid(console->foreground_pid, 1);
+    if (process && process->state != ZX_PROCESS_ZOMBIE &&
+        process->state != ZX_PROCESS_FREE)
         return;
-    console_kill_foreground_children(console, console->user_shell_pid);
+    int was_user_shell = console->user_shell_pid != 0;
+    int was_faulted = console->foreground_faulted;
+    console->foreground_faulted = 0;
+    console_kill_foreground_children(console, console->foreground_pid);
+    char next_path[64], next_arguments[ZX_PROCESS_ARGS_MAX];
+    unsigned int next_arguments_length = 0;
+    if (console_take_pending_application(next_path, next_arguments,
+                                         &next_arguments_length)) {
+        if (was_faulted)
+            console_error("USER APP FAULTED - KERNEL RECOVERED");
+        int clear_screen = console->app_fullscreen ||
+            (console->graphics && console->graphics->gfx_active);
+        if (console->graphics) {
+            console->graphics->gfx_active = 0;
+            console->graphics->line_active = 0;
+            console->graphics->line_length = 0;
+            console->graphics->input_editing = 0;
+            console->graphics->input_len = 0;
+            console->graphics->input_pos = 0;
+            console->graphics->input_buffer[0] = '\0';
+        }
+        console->app_fullscreen = 0;
+        if (clear_screen) console_clear_screen();
+        console->foreground_pid = 0;
+        console->user_shell_pid = 0;
+        if (console_launch_foreground_process(next_path, next_arguments,
+                                              next_arguments_length, 0))
+            return;
+    }
     console_restore_kernel_shell(console);
-    debug_write("ZX Fusion: user shell exited on console ");
-    char label[2] = {(char)('1' + (console - consoles)), '\0'};
-    debug_write(label);
-    debug_write("\r\n");
+    if (was_faulted)
+        console_error("USER APP FAULTED - KERNEL RECOVERED");
+    if (was_user_shell) {
+        debug_write("ZX Fusion: user shell exited on console ");
+        char label[2] = {(char)('1' + (console - consoles)), '\0'};
+        debug_write(label);
+        debug_write("\r\n");
+    }
 }
 
 static int console_switch_to(unsigned int index) {
     if (!console_ready || index >= ZX_CONSOLE_LIMIT) return -1;
-    if (!active_console->user_shell_pid && active_console->scroll_active)
+    if (!active_console->foreground_pid && active_console->scroll_active)
         console_scrollback_exit();
     if (active_console == &consoles[index]) return 0;
     if (!active_console->screen || !consoles[index].screen) return -1;
-    if (active_console->user_shell_pid && !active_console->user_screen)
+    if (active_console->foreground_pid && !active_console->user_screen)
         return -1;
-    if (consoles[index].user_shell_pid && !consoles[index].user_screen)
+    if (consoles[index].foreground_pid && !consoles[index].user_screen)
         return -1;
     zx_console *old = active_console;
     zx_console *target = &consoles[index];
-    if (old->user_shell_pid) {
+    if (old->foreground_pid) {
         console_save_user_screen(old);
         console_pause_foreground(old, 1);
     } else {
@@ -5699,7 +5681,7 @@ static int console_switch_to(unsigned int index) {
         console_save_screen(old);
     }
     active_console = target;
-    if (target->user_shell_pid) {
+    if (target->foreground_pid) {
         console_restore_user_screen(target);
         console_pause_foreground(target, 0);
     } else if (!target->initialized) {
@@ -7404,7 +7386,7 @@ void kernel_main(zx_boot_info *boot) {
         __asm__ __volatile__("sti; hlt" : : : "memory");
         scheduler_idle_safe = 0;
         scheduler_idle_frame = 0;
-        console_service_user_shell();
+        console_service_foreground_app();
         int requested_console = -1;
         __asm__ __volatile__("cli" ::: "memory");
         requested_console = console_switch_pending;
