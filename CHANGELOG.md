@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-26 — Per-console user-space shells
+
+- Start a persistent `USHELL` per console with the `ushell` command and keep kernel-shell fallback on consoles without one.
+- Pause and resume per-console foreground processes when switching consoles, preserving their screen buffer, cwd, transcript and children.
+- Move console-switch chord detection into the keyboard IRQ and remove those keys from app input while switching.
+- Add `test-console-shell-vm.py` for independent shells, switching during a full-screen child, and shell exit/relaunch.
+
 ## 2026-12-26 — Direct program names and USHELL app launch
 
 - Resolve bare `/USR/BIN` program names in the kernel shell, so `zx48`, `ushell` and other installed apps start without `RUN` or a full path.

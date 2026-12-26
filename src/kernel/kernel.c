@@ -144,6 +144,7 @@ typedef struct {
 } zx_graphics;
 typedef struct {
     zx_u32 *screen;
+    zx_u32 *user_screen;
     zx_graphics *graphics;
     zx_u32 row;
     zx_u32 prompt_row;
@@ -170,6 +171,8 @@ typedef struct {
     zx_u64 flash_phase;
     unsigned char app_fullscreen;
     zx_u32 foreground_pid;
+    zx_u32 user_shell_pid;
+    zx_u32 user_shell_row;
     unsigned char initialized;
 } zx_console;
 static zx_console consoles[ZX_CONSOLE_LIMIT];
@@ -329,6 +332,7 @@ typedef struct {
     unsigned char faulted;
     unsigned char foreground;
     unsigned char foreground_root;
+    unsigned char stopped;
     unsigned char exit_published;
     unsigned int exit_kind;
     unsigned int exit_status;
@@ -501,11 +505,14 @@ static int cpu_random_u64(zx_u64 *value) {
 /* Preserve Ctrl+C when a polling syscall consumes its scan code before BASIC
  * reaches ZX_SYS_CHECK_BREAK (for example, while executing PAUSE/INKEY$). */
 static volatile int keyboard_break_pending;
+static volatile int console_switch_pending = -1;
 static void console_error(const char *message);
 static void console_clear(void);
 static void console_clear_screen(void);
 static void console_save_screen(zx_console *console);
 static void console_restore_screen(zx_console *console);
+static void console_prompt(void);
+static void console_scrollback_exit(void);
 static void console_refresh_input(void);
 static void app_refresh_input(void);
 static void app_update_input_cursor(void);
@@ -1669,6 +1676,7 @@ static int process_create(const char *path, unsigned int *slot_out,
     process->console = active_console;
     process->foreground = foreground != 0;
     process->foreground_root = foreground_root != 0;
+    process->stopped = 0;
     process->parent_pid = current_process >= 0 &&
         current_process < ZX_PROCESS_LIMIT ?
         processes[current_process].pid : 0;
@@ -1940,7 +1948,7 @@ static int scheduler_pick_next(int from) {
     for (unsigned int offset = 1; offset <= ZX_PROCESS_LIMIT; ++offset) {
         unsigned int i = (unsigned int)((from + (int)offset + ZX_PROCESS_LIMIT) %
                                         ZX_PROCESS_LIMIT);
-        if (processes[i].state != ZX_PROCESS_READY) continue;
+        if (processes[i].state != ZX_PROCESS_READY || processes[i].stopped) continue;
         if (best < 0 || processes[i].priority > best_priority) {
             best = (int)i;
             best_priority = processes[i].priority;
@@ -5013,8 +5021,68 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
     return 0;
 }
 
+static int application_is_ushell(const char *name) {
+    static const char path[] = "/usr/bin/ushell";
+    static const char suffix[] = ".elf";
+    if (!name) return 0;
+    unsigned int i = 0;
+    for (; path[i]; ++i) {
+        if (!name[i]) return 0;
+        char left = name[i];
+        char right = path[i];
+        if (left >= 'A' && left <= 'Z') left = (char)(left - 'A' + 'a');
+        if (left != right) return 0;
+    }
+    if (!name[i]) return 1;
+    for (unsigned int j = 0; suffix[j]; ++j, ++i) {
+        char ch = name[i];
+        if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+        if (ch != suffix[j]) return 0;
+    }
+    return name[i] == '\0';
+}
+
+static void console_start_user_shell(const char *name, const char *arguments,
+                                     unsigned int arguments_length) {
+    if (!console_ready || !active_console || !active_console->screen ||
+        !active_console->user_screen) {
+        console_error("PER-CONSOLE SHELL STORAGE UNAVAILABLE");
+        return;
+    }
+    if (active_console->foreground_pid || active_console->user_shell_pid) {
+        console_error("FOREGROUND APPLICATION ALREADY RUNNING");
+        return;
+    }
+    for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i) {
+        if (processes[i].state != ZX_PROCESS_FREE && processes[i].foreground_root) {
+            console_error("FOREGROUND APPLICATION ALREADY RUNNING");
+            return;
+        }
+    }
+    if (active_console->scroll_active) console_scrollback_exit();
+    console_save_screen(active_console);
+    active_console->user_shell_row = active_console->row;
+    unsigned int slot = 0;
+    if (process_create(name, &slot, 0, 1, 0, arguments, arguments_length,
+                       0, 0) < 0) {
+        console_error("USER SHELL LOAD FAILED");
+        return;
+    }
+    zx_u32 pid = processes[slot].pid;
+    active_console->foreground_pid = pid;
+    active_console->user_shell_pid = pid;
+    debug_write("ZX Fusion: user shell started on console ");
+    char label[2] = {(char)('1' + (active_console - consoles)), '\0'};
+    debug_write(label);
+    debug_write("\r\n");
+}
+
 static void run_application(const char *name, const char *arguments,
                             unsigned int arguments_length) {
+    if (application_is_ushell(name)) {
+        console_start_user_shell(name, arguments, arguments_length);
+        return;
+    }
     for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i) {
         if (processes[i].state != ZX_PROCESS_FREE && processes[i].foreground_root) {
             console_error("FOREGROUND APPLICATION ALREADY RUNNING");
@@ -5160,6 +5228,7 @@ static void console_init(const zx_boot_info *boot) {
     active_console = &consoles[0];
     for (unsigned int i = 0; i < ZX_CONSOLE_LIMIT; ++i) {
         consoles[i].screen = 0;
+        consoles[i].user_screen = 0;
         consoles[i].cell_pixels = 0;
         consoles[i].graphics = 0;
         consoles[i].row = CONSOLE_CONTENT_TOP;
@@ -5183,6 +5252,8 @@ static void console_init(const zx_boot_info *boot) {
         consoles[i].flash_phase = ~0ULL;
         consoles[i].app_fullscreen = 0;
         consoles[i].foreground_pid = 0;
+        consoles[i].user_shell_pid = 0;
+        consoles[i].user_shell_row = CONSOLE_CONTENT_TOP;
         consoles[i].initialized = 0;
     }
     console_y = CONSOLE_CONTENT_TOP;
@@ -5421,26 +5492,46 @@ static void console_clear(void) {
     active_console->line_next = 0;
 }
 
-static void console_save_screen(zx_console *console) {
-    if (!console_ready || !console || !console->screen) return;
+static void console_save_buffer(zx_u32 *destination) {
+    if (!console_ready || !destination) return;
     for (zx_u32 y = 0; y < console_height; ++y) {
-        zx_u32 *destination = console->screen + (zx_u64)y * console_width;
+        zx_u32 *row = destination + (zx_u64)y * console_width;
         volatile zx_u32 *source =
             console_pixels + (zx_u64)y * console_stride;
         for (zx_u32 x = 0; x < console_width; ++x)
-            destination[x] = source[x];
+            row[x] = source[x];
     }
 }
 
-static void console_restore_screen(zx_console *console) {
-    if (!console_ready || !console || !console->screen) return;
+static void console_restore_buffer(const zx_u32 *source) {
+    if (!console_ready || !source) return;
     for (zx_u32 y = 0; y < console_height; ++y) {
-        const zx_u32 *source = console->screen + (zx_u64)y * console_width;
+        const zx_u32 *row = source + (zx_u64)y * console_width;
         volatile zx_u32 *destination =
             console_pixels + (zx_u64)y * console_stride;
         for (zx_u32 x = 0; x < console_width; ++x)
-            destination[x] = source[x];
+            destination[x] = row[x];
     }
+}
+
+static void console_save_screen(zx_console *console) {
+    if (!console) return;
+    console_save_buffer(console->screen);
+}
+
+static void console_restore_screen(zx_console *console) {
+    if (!console) return;
+    console_restore_buffer(console->screen);
+}
+
+static void console_save_user_screen(zx_console *console) {
+    if (!console) return;
+    console_save_buffer(console->user_screen);
+}
+
+static void console_restore_user_screen(zx_console *console) {
+    if (!console) return;
+    console_restore_buffer(console->user_screen);
 }
 
 static void console_scrollback_exit(void) {
@@ -5525,25 +5616,104 @@ static int console_scrollback_key(int ch) {
     return 0;
 }
 
-static int console_activate(unsigned int index) {
+static void console_pause_foreground(zx_console *console, int stopped) {
+    for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i) {
+        zx_process *process = &processes[i];
+        if (process->state == ZX_PROCESS_FREE || process->console != console ||
+            !process->foreground)
+            continue;
+        process->stopped = stopped ? 1 : 0;
+    }
+}
+
+static void console_kill_foreground_children(zx_console *console,
+                                             zx_u32 keep_pid) {
+    for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i) {
+        zx_process *process = &processes[i];
+        if (process->state == ZX_PROCESS_FREE ||
+            process->state == ZX_PROCESS_ZOMBIE ||
+            process->console != console || !process->foreground ||
+            process->pid == keep_pid)
+            continue;
+        terminal_owner_cleanup(process->pid);
+        net_tcp_close_owner(process->pid);
+        process->stopped = 0;
+        process->state = ZX_PROCESS_ZOMBIE;
+    }
+}
+
+static void console_restore_kernel_shell(zx_console *console) {
+    if (!console || !console->screen) return;
+    if (console->graphics) {
+        console->graphics->gfx_active = 0;
+        console->graphics->line_active = 0;
+        console->graphics->line_length = 0;
+        console->graphics->input_editing = 0;
+        console->graphics->input_len = 0;
+        console->graphics->input_pos = 0;
+        console->graphics->input_buffer[0] = '\0';
+    }
+    console->app_fullscreen = 0;
+    console->foreground_pid = 0;
+    console->user_shell_pid = 0;
+    console->row = console->user_shell_row;
+    console->scroll_offset = 0;
+    console->scroll_active = 0;
+    console_restore_screen(console);
+    if (console == active_console) console_prompt();
+}
+
+static void console_service_user_shell(void) {
+    if (!console_ready || !active_console || !active_console->user_shell_pid)
+        return;
+    zx_console *console = active_console;
+    zx_process *shell = process_find_pid(console->user_shell_pid, 1);
+    if (shell && shell->state != ZX_PROCESS_ZOMBIE &&
+        shell->state != ZX_PROCESS_FREE)
+        return;
+    console_kill_foreground_children(console, console->user_shell_pid);
+    console_restore_kernel_shell(console);
+    debug_write("ZX Fusion: user shell exited on console ");
+    char label[2] = {(char)('1' + (console - consoles)), '\0'};
+    debug_write(label);
+    debug_write("\r\n");
+}
+
+static int console_switch_to(unsigned int index) {
     if (!console_ready || index >= ZX_CONSOLE_LIMIT) return -1;
-    if (active_console->scroll_active) console_scrollback_exit();
+    if (!active_console->user_shell_pid && active_console->scroll_active)
+        console_scrollback_exit();
     if (active_console == &consoles[index]) return 0;
-    if (active_console->foreground_pid != 0 || zx_gfx_active) return -1;
     if (!active_console->screen || !consoles[index].screen) return -1;
-    console_save_screen(active_console);
-    active_console = &consoles[index];
-    if (!active_console->initialized) {
-        active_console->row = CONSOLE_CONTENT_TOP;
-        active_console->prompt_row = console_height - 48;
+    if (active_console->user_shell_pid && !active_console->user_screen)
+        return -1;
+    if (consoles[index].user_shell_pid && !consoles[index].user_screen)
+        return -1;
+    zx_console *old = active_console;
+    zx_console *target = &consoles[index];
+    if (old->user_shell_pid) {
+        console_save_user_screen(old);
+        console_pause_foreground(old, 1);
+    } else {
+        if (old->foreground_pid != 0 || zx_gfx_active) return -1;
+        console_save_screen(old);
+    }
+    active_console = target;
+    if (target->user_shell_pid) {
+        console_restore_user_screen(target);
+        console_pause_foreground(target, 0);
+    } else if (!target->initialized) {
+        target->row = CONSOLE_CONTENT_TOP;
+        target->prompt_row = console_height - 48;
         console_clear();
         console_prompt();
-        active_console->initialized = 1;
+        target->initialized = 1;
+        console_timer_indicator(~0ULL);
     } else {
-        console_restore_screen(active_console);
+        console_restore_screen(target);
         console_refresh_input();
+        console_timer_indicator(~0ULL);
     }
-    console_timer_indicator(~0ULL);
     debug_write("ZX Fusion: active console ");
     char label[2] = {(char)('1' + index), '\0'};
     debug_write(label);
@@ -5567,6 +5737,16 @@ static void console_setup_consoles(void) {
         for (unsigned int i = 0; i < ZX_CONSOLE_LIMIT; ++i)
             consoles[i].screen = 0;
         debug_write("ZX Fusion: virtual console storage unavailable\r\n");
+    }
+    int user_screens_ready = 1;
+    for (unsigned int i = 0; i < ZX_CONSOLE_LIMIT; ++i) {
+        consoles[i].user_screen = (zx_u32 *)pmm_alloc_pages(pages);
+        if (!consoles[i].user_screen) user_screens_ready = 0;
+    }
+    if (!user_screens_ready) {
+        for (unsigned int i = 0; i < ZX_CONSOLE_LIMIT; ++i)
+            consoles[i].user_screen = 0;
+        debug_write("ZX Fusion: per-console shell screens unavailable\r\n");
     }
     unsigned int cell_pages = (unsigned int)(
         (32u * 24u * 18u * sizeof(unsigned short) + 4095u) / 4096u);
@@ -6054,7 +6234,7 @@ static void run_command(void) {
         console_text("RUN PATH [ARGS]  START ELF BY PATH");
         console_text("RUN /USR/BIN/DRAW.ELF  GRAPHICS PAINT APP");
         console_text("ZX48  RUN ZX48.ELF");
-        console_text("USHELL  RUN USER-SPACE SHELL PROTOTYPE");
+        console_text("USHELL  START PER-CONSOLE USER SHELL");
         console_text("OTHER /USR/BIN NAME  RUN IT DIRECTLY WITH ARGS");
         console_text("CLEAR CLEAR THE SCREEN");
         console_text("CONSOLE N SWITCH TEXT CONSOLE 1-3");
@@ -6074,7 +6254,7 @@ static void run_command(void) {
         if (argument[0] >= '1' &&
             argument[0] <= (char)('0' + ZX_CONSOLE_LIMIT) &&
             argument[1] == '\0') {
-            if (console_activate((unsigned int)(argument[0] - '1')) < 0)
+            if (console_switch_to((unsigned int)(argument[0] - '1')) < 0)
                 console_error("CONSOLE UNAVAILABLE");
         } else {
             console_error("USAGE: CONSOLE 1-3");
@@ -6903,7 +7083,9 @@ static void console_handle_key(int ch) {
                 input_line[i] = (char)(input_line[i] - 'A' + 'a');
         run_command();
         zx_tty_editor_clear(&command_console->tty.editor);
-        console_prompt();
+        if (active_console == command_console &&
+            command_console->foreground_pid == 0)
+            console_prompt();
         return;
     }
     if (ch == ZX_KEY_UP) {
@@ -6952,18 +7134,20 @@ static void console_handle_key(int ch) {
 
 static void console_tty_poll(void) {
     if (!console_ready) return;
+    zx_console *console = active_console;
     int ch;
-    while ((ch = zx_tty_input_get(&active_console->tty)) >= 0)
+    while (active_console == console && console->foreground_pid == 0 &&
+           (ch = zx_tty_input_get(&console->tty)) >= 0)
         console_handle_key(ch);
 }
 
-static void console_handle_switch_scancode(unsigned char scan) {
+int console_switch_scancode(unsigned char scan) {
     static int extended;
     static int left_ctrl, right_ctrl;
     static int left_alt, right_alt;
     if (scan == 0xe0) {
         extended = 1;
-        return;
+        return 0;
     }
     unsigned char code = scan & 0x7f;
     int released = (scan & 0x80) != 0;
@@ -6972,16 +7156,20 @@ static void console_handle_switch_scancode(unsigned char scan) {
     if (code == 0x1d) {
         if (is_extended) right_ctrl = !released;
         else left_ctrl = !released;
-        return;
+        return 0;
     }
     if (code == 0x38) {
         if (is_extended) right_alt = !released;
         else left_alt = !released;
-        return;
+        return 0;
     }
-    if (!released && code >= 0x3b && code <= 0x3d &&
-        (left_ctrl || right_ctrl) && (left_alt || right_alt))
-        (void)console_activate((unsigned int)(code - 0x3b));
+    if (code >= 0x3b && code <= 0x3d &&
+        (left_ctrl || right_ctrl) && (left_alt || right_alt)) {
+        if (!released && code - 0x3b < ZX_CONSOLE_LIMIT)
+            console_switch_pending = (int)(code - 0x3b);
+        return 1;
+    }
+    return 0;
 }
 
 static char *shell_trim_text(char *text) {
@@ -7216,18 +7404,32 @@ void kernel_main(zx_boot_info *boot) {
         __asm__ __volatile__("sti; hlt" : : : "memory");
         scheduler_idle_safe = 0;
         scheduler_idle_frame = 0;
-        unsigned char scan;
-        while (keyboard_pop_scancode(&scan)) {
-            console_handle_switch_scancode(scan);
-            if ((scan & 0x7f) == 0x0f) {
-                if ((scan & 0x80) == 0)
-                    (void)zx_tty_input_put(&active_console->tty,
-                                           CONSOLE_KEY_COMPLETE);
-            } else {
-                int key = keyboard_translate_scancode(scan);
-                if (key != '\0')
-                    (void)zx_tty_input_put(&active_console->tty,
-                                           (unsigned short)key);
+        console_service_user_shell();
+        int requested_console = -1;
+        __asm__ __volatile__("cli" ::: "memory");
+        requested_console = console_switch_pending;
+        console_switch_pending = -1;
+        __asm__ __volatile__("sti" ::: "memory");
+        if (requested_console >= 0 && requested_console < ZX_CONSOLE_LIMIT)
+            (void)console_switch_to((unsigned int)requested_console);
+        if (!active_console->foreground_pid) {
+            zx_console *shell_console = active_console;
+            unsigned char scan;
+            while (keyboard_pop_scancode(&scan)) {
+                if ((scan & 0x7f) == 0x0f) {
+                    if ((scan & 0x80) == 0)
+                        (void)zx_tty_input_put(&active_console->tty,
+                                               CONSOLE_KEY_COMPLETE);
+                } else {
+                    int key = keyboard_translate_scancode(scan);
+                    if (key != '\0')
+                        (void)zx_tty_input_put(&active_console->tty,
+                                               (unsigned short)key);
+                }
+                console_tty_poll();
+                if (active_console != shell_console ||
+                    shell_console->foreground_pid != 0)
+                    break;
             }
             console_tty_poll();
         }
@@ -7236,7 +7438,9 @@ void kernel_main(zx_boot_info *boot) {
             sshd_autostart_pending = 0;
             if (!sshd_service_start()) console_error("SSHD AUTOSTART FAILED");
         }
-        console_timer_indicator(timer_ticks() / 50);
-        console_update_input_cursor();
+        if (!active_console->foreground_pid) {
+            console_timer_indicator(timer_ticks() / 50);
+            console_update_input_cursor();
+        }
     }
 }

@@ -151,7 +151,7 @@ def run_case() -> dict:
         sock, command = qmp_connect(qmp_path)
 
         type_text(command, "ushell\n")
-        wait_for_debug(debug_log, "entering user application from shell")
+        wait_for_debug(debug_log, "user shell started on console 1")
         time.sleep(1.0)
         type_text(command, "cd /home/a\n")
         type_text(command, "mkdir sub\n")
@@ -171,7 +171,7 @@ def run_case() -> dict:
         send_key(command, "esc", 60)
         time.sleep(1.0)
         type_text(command, "exit\n")
-        wait_for_debug(debug_log, "user application pages released")
+        wait_for_debug(debug_log, "user shell exited on console 1")
     finally:
         try:
             if sock is not None:

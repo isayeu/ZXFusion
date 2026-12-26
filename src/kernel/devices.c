@@ -3,6 +3,8 @@
 #include "ahci.h"
 #include "acpi.h"
 
+extern int console_switch_scancode(unsigned char scan);
+
 static volatile zx_u64 ticks;
 /* Byte-sized indices wrap naturally, so the queue must have 256 slots. */
 static volatile unsigned char scancodes[256];
@@ -237,10 +239,12 @@ zx_u64 irq_dispatch(zx_u64 vector, zx_u64 frame_pointer) {
         }
         unsigned char scan = 0;
         __asm__ __volatile__("inb $0x60, %0" : "=a"(scan));
-        unsigned char next = (unsigned char)(queue_head + 1);
-        if (next != queue_tail) {
-            scancodes[queue_head] = scan;
-            queue_head = next;
+        if (!console_switch_scancode(scan)) {
+            unsigned char next = (unsigned char)(queue_head + 1);
+            if (next != queue_tail) {
+                scancodes[queue_head] = scan;
+                queue_head = next;
+            }
         }
     } else if (vector >= 32 && vector < 48) {
         unsigned int line = vector - 32u;

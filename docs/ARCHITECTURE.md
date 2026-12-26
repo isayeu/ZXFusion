@@ -149,13 +149,15 @@ kernel services for storage, scheduling, and devices.
 
 ## Local terminals and multiplexing
 
-The local shell is currently kernel-side. Three text virtual consoles keep
+The local shell is kernel-side by default; opt-in USHELL sessions can run as
+persistent per-console user-space shells. Three text virtual consoles keep
 separate framebuffer snapshots, input-line state, command histories and current
 directories, plus per-console text-screen cells/attributes, graphics state,
 full-screen input buffers and foreground ownership; `Ctrl+Alt+F1..F3` or
 shell `CONSOLE N` switches the active console,
-and switching is refused while a foreground application or graphics mode is
-active. Processes record their bound console, but console, keyboard and
+and switching is refused for a blocking kernel-shell foreground application;
+per-console USHELL foreground processes, including graphics children, pause
+and resume on switch. Processes record their bound console, but console, keyboard and
 graphics APIs still operate on the active console rather than routing through
 that binding. Full-screen applications run over an alternate shell screen that
 is restored on normal exit while their lines remain in the scrollback history.
@@ -163,10 +165,11 @@ Process-owned PTY objects can attach local or SSH children and
 exchange byte streams, but they are not screen consoles. The first reusable
 TTY slices are implemented: PTYs embed `zx_tty`, and every local console embeds
 `zx_tty` for its queued input path; an opt-in user-space shell prototype also
-uses the SDK line editor and launches `/USR/BIN` children. The next terminal
-steps are routing local console output through the queued TTY path, per-console
-shells and process-bound console APIs, and adding a native multiplexer instead
-of porting upstream tmux.
+uses the SDK line editor, launches `/USR/BIN` children, and can run as a
+persistent shell on each console. The next terminal steps are default/
+auto-started per-console shells, background execution with process-bound
+console APIs, routing local console output through the queued TTY path, and
+adding a native multiplexer instead of porting upstream tmux.
 Native full-screen applications need per-console or
 per-pane console objects rather than raw ANSI byte streams. The staged design,
 options and tmux assessment are documented in [TERMINAL.md](TERMINAL.md).

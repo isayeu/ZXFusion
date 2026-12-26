@@ -24,9 +24,10 @@ nonblocking select, stream pipes, shared-memory mappings and per-process
 capability masks. The modern-OS roadmap continues with SMP/threads, user
 permissions,
 ACPI suspend/resume, APIC timer, security hardening and a richer storage
-stack. Three text virtual consoles with a shared kernel shell are implemented;
-the remaining local terminal, per-console shell and native-multiplexer plan is
-in [docs/TERMINAL.md](docs/TERMINAL.md); upstream tmux is deferred until a
+stack. Three text virtual consoles with a shared kernel shell and opt-in
+persistent per-console USHELL sessions are implemented; the remaining local
+terminal, default per-console shell and native-multiplexer plan is in
+[docs/TERMINAL.md](docs/TERMINAL.md); upstream tmux is deferred until a
 POSIX compatibility layer exists.
 
 **Экспериментальная современная ОС для x86-64 с подсистемой совместимости
@@ -56,9 +57,10 @@ per-process capability masks. Следующие вехи — SMP/потоки,
 права пользователей,
 ACPI suspend/resume,
 таймер APIC, усиление безопасности и более развитый стек хранения. Три
-текстовые виртуальные консоли с общим kernel-shell уже реализованы; план
-оставшихся локальных терминалов, per-console shell и нативного мультиплексора
-— в [docs/TERMINAL.md](docs/TERMINAL.md); upstream tmux отложен до появления
+текстовые виртуальные консоли с общим kernel-shell и opt-in постоянными
+per-console сессиями USHELL уже реализованы; план оставшихся локальных
+терминалов, per-console shell по умолчанию и нативного мультиплексора — в
+[docs/TERMINAL.md](docs/TERMINAL.md); upstream tmux отложен до появления
 POSIX-слоя.
 
 ## Design direction / Направление развития
@@ -162,13 +164,19 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   (or `run ushell`); it implements file-system commands, hostname, uptime, echo,
   clear and exit through the SDK line editor, and can launch `/USR/BIN`
   applications by name with arguments. It waits for the child, resets console
-  state and redraws its transcript. The kernel shell remains the default, and
-  USHELL is not yet a per-console shell.
+  state and redraws its transcript. The kernel shell remains the default, but
+  USHELL can be started as a persistent shell on each virtual console.
+- Per-console USHELL sessions preserve their screen, current directory,
+  transcript and foreground child when switching consoles; inactive console
+  shells and applications are paused rather than running in the background.
 - Three local text virtual consoles: each keeps its own framebuffer snapshot,
   input line, command history and current directory. Histories persist in
   `/VAR/LOG/SHELL.HST`, `SHELL2.HST` and `SHELL3.HST`. Switch with
-  `Ctrl+Alt+F1..F3` or shell command `console N`; switching is refused while a
-  foreground application or graphics mode is active. PageUp/PageDown browse a
+  `Ctrl+Alt+F1..F3` or shell command `console N`. Switching is refused for a
+  blocking kernel-shell foreground application; per-console USHELL sessions
+  and their foreground children, including graphics children, remain
+  switchable and pause when inactive.
+  PageUp/PageDown browse a
   128-line per-console shell scrollback and return to the live screen; shell
   scrollback survives foreground application runs, and full-screen applications
   return to the saved shell screen on normal exit. Text-screen cells,
@@ -331,6 +339,9 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
 - Run `python3 scripts/test-ushell-vm.py` to launch the user-space shell
   prototype and verify its line input, directory changes, file operations,
   external application launch and return from a full-screen child.
+- Run `python3 scripts/test-console-shell-vm.py` to run independent USHELL
+  sessions on two consoles, switch between them and a full-screen child, and
+  verify their current directories and saved screens survive switching.
 - Run `python3 scripts/test-acpi-vm.py` for ACPI reboot (second boot), HPET
   timer 0 at 100 Hz, and poweroff (QEMU exits).
 - Run `python3 scripts/test-security-vm.py` for SMEP/SMAP CR4 state and a
