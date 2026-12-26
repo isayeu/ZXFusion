@@ -210,6 +210,7 @@ typedef struct {
     unsigned char channel_handles[ZX_CHANNEL_HANDLE_LIMIT];
     zx_u64 user_stack_top;
     int wait_channel;
+    unsigned int wait_channel_mask;
 } zx_process;
 
 enum { ZX_PTY_LIMIT = 4 };
@@ -733,16 +734,53 @@ static unsigned int channel_ready_mask(const zx_process *process,
     return ready;
 }
 
+static int channel_mask_valid(const zx_process *process,
+                              unsigned int handle_mask) {
+    for (unsigned int i = 0; i < ZX_CHANNEL_HANDLE_LIMIT; ++i) {
+        if ((handle_mask & (1u << i)) == 0) continue;
+        if (channel_handle_slot(process, (int)i + 1) < 0) return 0;
+    }
+    return 1;
+}
+
+static int channel_mask_has_slot(const zx_process *process,
+                                 unsigned int handle_mask,
+                                 unsigned int slot) {
+    for (unsigned int i = 0; i < ZX_CHANNEL_HANDLE_LIMIT; ++i) {
+        if ((handle_mask & (1u << i)) == 0) continue;
+        if (process->channel_handles[i] == (unsigned char)(slot + 1))
+            return 1;
+    }
+    return 0;
+}
+
 static void channel_wake_waiters(unsigned int slot, int result) {
     for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i) {
-        if (processes[i].state != ZX_PROCESS_SLEEPING ||
-            processes[i].wait_channel != (int)slot) continue;
-        processes[i].wait_channel = -1;
-        processes[i].state = ZX_PROCESS_READY;
-        processes[i].wake_tick = 0;
+        zx_process *process = &processes[i];
+        if (process->state != ZX_PROCESS_SLEEPING) continue;
+        zx_u64 value = (zx_u64)(long long)result;
+        int wake = 0;
+        if (process->wait_channel == (int)slot) {
+            process->wait_channel = -1;
+            wake = 1;
+        } else {
+            unsigned int mask = process->wait_channel_mask;
+            if (mask && channel_mask_has_slot(process, mask, slot)) {
+                if (result >= 0) {
+                    unsigned int ready = channel_ready_mask(process, mask);
+                    if (ready == 0) continue;
+                    value = ready;
+                }
+                process->wait_channel_mask = 0;
+                wake = 1;
+            }
+        }
+        if (!wake) continue;
+        process->state = ZX_PROCESS_READY;
+        process->wake_tick = 0;
         zx_interrupt_frame *frame =
-            (zx_interrupt_frame *)processes[i].saved_frame;
-        if (frame) frame->rax = (zx_u64)(long long)result;
+            (zx_interrupt_frame *)process->saved_frame;
+        if (frame) frame->rax = value;
     }
 }
 
@@ -901,6 +939,7 @@ static int process_create(const char *path, unsigned int *slot_out,
     process->child_result_count = 0;
     process->user_stack_top = 0;
     process->wait_channel = -1;
+    process->wait_channel_mask = 0;
     for (unsigned int i = 0; i < ZX_HEAP_BITMAP_WORDS; ++i)
         process->heap_bitmap[i] = 0;
     for (unsigned int i = 0; i < ZX_CHANNEL_HANDLE_LIMIT; ++i)
@@ -1278,6 +1317,7 @@ zx_u64 scheduler_tick(zx_u64 frame_pointer) {
             processes[i].wake_tick <= now) {
             processes[i].state = ZX_PROCESS_READY;
             processes[i].wait_channel = -1;
+            processes[i].wait_channel_mask = 0;
         }
 
     if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT) {
@@ -2577,6 +2617,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         if (argument1 == 0) return 0;
         zx_process *process = &processes[current_process];
         process->wait_channel = -1;
+        process->wait_channel_mask = 0;
         process->wake_tick = timer_ticks() + argument1;
         process->state = ZX_PROCESS_SLEEPING;
         return 0;
@@ -2763,6 +2804,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         if (channels[slot].count > 0) return 1;
         if (argument2 == 0) return 0;
         process->wait_channel = slot;
+        process->wait_channel_mask = 0;
         process->wake_tick = argument2 == ZX_CHANNEL_WAIT_FOREVER ?
             ~0ULL : timer_ticks() + argument2;
         process->state = ZX_PROCESS_SLEEPING;
@@ -2775,6 +2817,26 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
             return (zx_u64)-1;
         return channel_ready_mask(&processes[current_process],
                                   (unsigned int)argument1);
+    }
+    if (number == ZX_SYS_CHANNEL_WAIT_ANY) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || argument1 > 0xffULL ||
+            (argument2 > 360000ULL &&
+             argument2 != ZX_CHANNEL_WAIT_FOREVER))
+            return (zx_u64)-1;
+        zx_process *process = &processes[current_process];
+        unsigned int mask = (unsigned int)argument1;
+        if (!channel_mask_valid(process, mask)) return (zx_u64)-1;
+        unsigned int ready = channel_ready_mask(process, mask);
+        if (ready != 0) return ready;
+        if (argument2 == 0) return 0;
+        process->wait_channel = -1;
+        process->wait_channel_mask = mask;
+        process->wake_tick = argument2 == ZX_CHANNEL_WAIT_FOREVER ?
+            ~0ULL : timer_ticks() + argument2;
+        process->state = ZX_PROCESS_SLEEPING;
+        syscall_schedule_pending = 1;
+        return 0;
     }
     if (number == ZX_SYS_PTY_CREATE) {
         if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT)

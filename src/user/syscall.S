@@ -137,6 +137,13 @@ zx_channel_select:
     int $0x80
     ret
 
+.global zx_channel_wait_any
+.type zx_channel_wait_any, @function
+zx_channel_wait_any:
+    movq $ZX_SYS_CHANNEL_WAIT_ANY, %rax
+    int $0x80
+    ret
+
 .global zx_pty_create
 .type zx_pty_create, @function
 zx_pty_create:

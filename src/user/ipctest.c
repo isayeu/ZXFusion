@@ -65,6 +65,12 @@ static void run_child(const char *mode) {
         handle_argument[0] - '0' : 0;
     if (handle <= 0) zx_exit_status(1);
 
+    if (text_equal(mode, "sender")) {
+        (void)zx_sleep(5);
+        if (zx_channel_send(handle, "any", 3) == 0) zx_exit_status(0);
+        zx_exit_status(7);
+    }
+
     if (text_equal(mode, "timeout")) {
         if (zx_channel_wait(handle, 2) == 0) zx_exit_status(0);
         zx_exit_status(6);
@@ -96,6 +102,7 @@ static void run_parent(void) {
     int receive_ok = 0;
     int timeout_ok = 0;
     int select_ok = 0;
+    int any_ok = 0;
 
     if (channel > 0) {
         char child_arguments[16];
@@ -143,6 +150,38 @@ static void run_parent(void) {
                 ready == select_bit && selected_receive == 4;
             (void)zx_channel_close(select_channel);
         }
+
+        int any_channel = zx_channel_create();
+        if (any_channel > 0) {
+            unsigned int main_bit = 1u << (unsigned int)(channel - 1);
+            unsigned int any_bit = 1u << (unsigned int)(any_channel - 1);
+            unsigned int both = main_bit | any_bit;
+            int empty_any = zx_channel_wait_any(both, 0);
+            int invalid_any = zx_channel_wait_any(0, 0) == -1 &&
+                zx_channel_wait_any(0x100u, 0) == -1;
+            char sender_arguments[16];
+            unsigned int sender_length = 0;
+            build_arguments(sender_arguments, &sender_length, "sender",
+                            any_channel);
+            int sender_pid = zx_spawn_args("/USR/BIN/IPCTEST.ELF",
+                                           sender_arguments, 0);
+            int ready = sender_pid > 0 ?
+                zx_channel_wait_any(both, 100) : -2;
+            char any_message[8];
+            int any_received = zx_channel_receive(any_channel, any_message,
+                                                  sizeof(any_message));
+            zx_process_status sender_status = {0};
+            int sender_waited = sender_pid > 0 ?
+                zx_wait(sender_pid, &sender_status) : -1;
+            int timed_out = zx_channel_wait_any(both, 2) == 0;
+            any_ok = empty_any == 0 && invalid_any && sender_pid > 0 &&
+                ready == (int)any_bit && any_received == 3 &&
+                any_message[0] == 'a' && any_message[1] == 'n' &&
+                any_message[2] == 'y' && sender_waited == sender_pid &&
+                sender_status.kind == ZX_PROCESS_STATUS_EXITED &&
+                sender_status.value == 0 && timed_out;
+            (void)zx_channel_close(any_channel);
+        }
     }
 
     int close_ok = channel > 0 && zx_channel_close(channel) == 0;
@@ -154,6 +193,7 @@ static void run_parent(void) {
     append_result(&used, "WAIT", wait_ok);
     append_result(&used, "TIMEOUT", timeout_ok);
     append_result(&used, "SELECT", select_ok);
+    append_result(&used, "ANY", any_ok);
     append_result(&used, "CLOSE", close_ok);
     (void)zx_replace_file("/HOME/IPC.TXT", report, used);
     zx_exit();
@@ -162,7 +202,8 @@ static void run_parent(void) {
 void zx_main(void) {
     arguments_length = zx_get_argv(arguments, sizeof(arguments));
     char *mode = argument_at(1);
-    if (mode && (text_equal(mode, "child") || text_equal(mode, "timeout"))) {
+    if (mode && (text_equal(mode, "child") || text_equal(mode, "timeout") ||
+                 text_equal(mode, "sender"))) {
         run_child(mode);
         zx_exit();
     }

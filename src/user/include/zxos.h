@@ -58,6 +58,8 @@ int zx_channel_close(int handle);
 int zx_channel_wait(int handle, zx_size_t timeout_ticks);
 /* Bits 0..7 map to local handles 1..8; returns the ready subset. */
 int zx_channel_select(unsigned int handle_mask);
+/* Block until any selected handle is ready; returns its bitmask, 0 on timeout. */
+int zx_channel_wait_any(unsigned int handle_mask, zx_size_t timeout_ticks);
 /* Process-owned text terminal: create a PTY, attach a child and exchange bytes. */
 int zx_pty_create(void);
 int zx_spawn_pty(const char *path, unsigned int terminal);

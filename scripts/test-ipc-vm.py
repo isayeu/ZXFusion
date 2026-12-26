@@ -172,6 +172,7 @@ def run_case() -> dict:
         b"WAIT=1\n"
         b"TIMEOUT=1\n"
         b"SELECT=1\n"
+        b"ANY=1\n"
         b"CLOSE=1\n"
     )
     content = result_file.read_bytes()
@@ -179,7 +180,7 @@ def run_case() -> dict:
         raise AssertionError(f"unexpected IPC.TXT: {content!r}")
     return {"case": "ipc-channel", "create": True, "send": True,
             "receive": True, "wait": True, "timeout": True,
-            "select": True, "close": True}
+            "select": True, "any": True, "close": True}
 
 
 def main() -> int:
