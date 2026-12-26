@@ -393,6 +393,8 @@ static unsigned int sshd_log_length;
 static int sshd_log_loaded;
 static zx_u32 next_process_pid = 1;
 static unsigned int stack_aslr_counter;
+static unsigned int heap_aslr_counter;
+static unsigned int image_aslr_counter;
 static zx_u32 speaker_tone_owner;
 zx_u64 scheduler_syscall_exit(zx_u64 frame_pointer);
 zx_u64 scheduler_fault(zx_u64 frame_pointer);
@@ -589,7 +591,7 @@ static void arch_init(void) {
     gdt[2] = 0x00cf92000000ffffULL; /* kernel data */
     gdt[3] = 0x00cff2000000ffffULL; /* user data */
     gdt[4] = 0x00affa000000ffffULL; /* user code */
-    tss.rsp0 = 0x5e0000ULL;
+    tss.rsp0 = 0x7e0000ULL;
     tss.io_map_base = sizeof(tss);
     zx_u64 base = (zx_u64)&tss;
     zx_u64 limit = sizeof(tss) - 1;
@@ -1646,13 +1648,21 @@ static int process_create(const char *path, unsigned int *slot_out,
 
     zx_u32 image_size = 0;
     if (!disk_ready || !vfs_read_app(path, app_image, sizeof(app_image), &image_size)) {
-        debug_write("ZX Fusion: process image read failed\r\n");
+        debug_write("ZX Fusion: process image read failed: ");
+        debug_write(path);
+        debug_write("\r\n");
         return -1;
     }
     if (!elf64_validate(app_image, image_size)) {
         debug_write("ZX Fusion: process ELF validation failed\r\n");
         return -1;
     }
+    zx_u64 image_highest = 0;
+    if (!elf64_image_extent(app_image, image_size, &image_highest)) {
+        debug_write("ZX Fusion: process ELF extent invalid\r\n");
+        return -1;
+    }
+    zx_u64 image_aslr_max = ZX_USER_IMAGE_TOP - image_highest;
 
     zx_process *process = &processes[slot];
     process->state = ZX_PROCESS_FREE;
@@ -1770,6 +1780,17 @@ static int process_create(const char *path, unsigned int *slot_out,
     }
     process->user_stack_top = user_stack_top;
 
+    zx_u64 heap_entropy = 0;
+    if (cpu_rdrand_available) {
+        for (unsigned int attempt = 0; attempt < 10; ++attempt) {
+            if (cpu_random_u64(&heap_entropy)) break;
+        }
+    }
+    heap_entropy ^= (zx_u64)heap_aslr_counter++;
+    unsigned int heap_guard_pages = (unsigned int)(heap_entropy % 64ULL);
+    for (unsigned int i = 0; i < heap_guard_pages; ++i)
+        process->heap_bitmap[i / 64u] |= 1ULL << (i % 64u);
+
     int stack_ready = 1;
     for (unsigned int i = 0; i < ZX_USER_STACK_PAGES; ++i) {
         void *page = pmm_alloc_page();
@@ -1781,10 +1802,21 @@ static int process_create(const char *path, unsigned int *slot_out,
         }
     }
     zx_u64 entry = 0;
-    int image_ready = stack_ready && elf64_load(app_image, image_size, &entry,
-                                                process->lazy_ranges,
-                                                ELF64_LAZY_RANGE_LIMIT,
-                                                &process->lazy_range_count);
+    zx_u64 image_entropy = 0;
+    if (cpu_rdrand_available) {
+        for (unsigned int attempt = 0; attempt < 10; ++attempt) {
+            if (cpu_random_u64(&image_entropy)) break;
+        }
+    }
+    image_entropy ^= (zx_u64)image_aslr_counter++;
+    unsigned int image_slots =
+        (unsigned int)(image_aslr_max / 4096ULL) + 1u;
+    zx_u64 image_bias =
+        (image_entropy % image_slots) * 4096ULL;
+    int image_ready = stack_ready &&
+        elf64_load(app_image, image_size, image_bias, &entry,
+                   process->lazy_ranges, ELF64_LAZY_RANGE_LIMIT,
+                   &process->lazy_range_count);
     if (!image_ready) {
         debug_write(stack_ready ? "ZX Fusion: process ELF mapping failed\r\n" :
                                   "ZX Fusion: process stack allocation failed\r\n");
@@ -2045,7 +2077,7 @@ static zx_u64 scheduler_select(int old_index) {
         current_process = -1;
         app_active = 0;
         paging_address_space_deactivate();
-        tss.rsp0 = 0x5e0000ULL;
+        tss.rsp0 = 0x7e0000ULL;
         for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i)
             if (processes[i].state == ZX_PROCESS_ZOMBIE) process_reap(i);
         if (scheduler_idle_frame) {
@@ -2115,7 +2147,7 @@ zx_u64 scheduler_tick(zx_u64 frame_pointer) {
         current_process = -1;
         app_active = 0;
         paging_address_space_deactivate();
-        tss.rsp0 = 0x5e0000ULL;
+        tss.rsp0 = 0x7e0000ULL;
         return idle;
     }
     int next = scheduler_pick_next(old);
@@ -2127,7 +2159,7 @@ zx_u64 scheduler_tick(zx_u64 frame_pointer) {
             current_process = -1;
             app_active = 0;
             paging_address_space_deactivate();
-            tss.rsp0 = 0x5e0000ULL;
+            tss.rsp0 = 0x7e0000ULL;
             return idle;
         }
         if (process->state == ZX_PROCESS_READY) process->state = ZX_PROCESS_RUNNING;
@@ -2171,7 +2203,7 @@ static zx_u64 return_to_shell_from_foreground(void) {
     current_process = -1;
     app_active = 0;
     paging_address_space_deactivate();
-    tss.rsp0 = 0x5e0000ULL;
+    tss.rsp0 = 0x7e0000ULL;
     return 1;
 }
 

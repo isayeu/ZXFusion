@@ -1079,10 +1079,15 @@ static int create_copy(const char *destination, const u8 *contents, zx_u32 size,
     if (needed > FAT16_REPLACE_MAX / 512) return 0;
     static u16 chain[FAT16_REPLACE_MAX / 512];
     u32 found = 0;
+    u32 loaded_lba = 0xffffffffu;
     for (u32 c = 2; c < data_clusters + 2 && found < needed; ++c) {
         u32 offset = c * 2;
         u32 lba = reserved_sectors + offset / 512;
-        if (lba >= reserved_sectors + sectors_per_fat || !read_relative(lba, sector)) return 0;
+        if (lba >= reserved_sectors + sectors_per_fat) return 0;
+        if (loaded_lba != lba) {
+            if (!read_relative(lba, sector)) return 0;
+            loaded_lba = lba;
+        }
         if (get16(sector + offset % 512) == 0) chain[found++] = (u16)c;
     }
     if (found != needed) return 0;

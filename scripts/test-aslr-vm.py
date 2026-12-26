@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""End-to-end VM test for user-stack ASLR and the stack guard page.
+"""End-to-end VM test for user-stack and heap-base ASLR.
 
-ASLRTEST.ELF spawns eight sequential children, receives their stack page
-addresses over an inherited channel, and spawns one child that writes to the
-guard page.  It verifies address randomization, the valid stack window and the
-expected faulted child.
+ASLRTEST.ELF spawns eight sequential children, receives their stack and
+first-heap page addresses over an inherited channel, and spawns one child that
+writes to the guard page.  It verifies address randomization, valid stack/heap
+windows and the expected faulted child.
 """
 
 from __future__ import annotations
@@ -58,7 +58,7 @@ def type_text(command, text: str) -> None:
         command("send-key", {"keys": [
             {"type": "qcode", "data": QCODES.get(char, char.lower())}],
             "hold-time": 60})
-        time.sleep(0.15)
+        time.sleep(0.25)
 
 
 def safe_rmtree(path: pathlib.Path) -> None:
@@ -165,6 +165,8 @@ def run_case() -> dict:
         b"CHANNEL=1\n"
         b"ASLR=1\n"
         b"WINDOW=1\n"
+        b"HEAP=1\n"
+        b"IMAGE=1\n"
         b"GUARD=1\n"
         b"CLOSE=1\n"
     )
@@ -172,7 +174,8 @@ def run_case() -> dict:
     if content != expected:
         raise AssertionError(f"unexpected STACK.TXT: {content!r}")
     return {"case": "stack-aslr", "channel": True, "aslr": True,
-            "window": True, "guard": True, "close": True}
+            "window": True, "heap": True, "image": True, "guard": True,
+            "close": True}
 
 
 def main() -> int:

@@ -7,6 +7,7 @@ IMAGE="${ZXFUSION_IMAGE:-$BUILD_DIR/ZXFusion.img}"
 HOME_IMAGE="${ZXFUSION_HOME_IMAGE:-${IMAGE%.img}.home.img}"
 EFI_APP="$BUILD_DIR/esp/EFI/BOOT/BOOTX64.EFI"
 KERNEL_BIN="$BUILD_DIR/KERNEL.BIN"
+KERNEL_VARIANT_COUNT=32
 APP_HELLO="$BUILD_DIR/HELLO.ELF"
 APP_BASIC="$BUILD_DIR/BASIC.ELF"
 APP_DRAW="$BUILD_DIR/DRAW.ELF"
@@ -54,6 +55,13 @@ if [[ ! -f "$EFI_APP" || ! -f "$KERNEL_BIN" || ! -f "$APP_HELLO" || ! -f "$APP_B
   echo "UEFI loader, kernel or native app images not found; run 'make image' first." >&2
   exit 1
 fi
+for ((i=1; i<KERNEL_VARIANT_COUNT; ++i)); do
+    if [[ ! -f "$BUILD_DIR/KERNEL$i.BIN" ]]; then
+        echo "Missing kernel KASLR variant: $BUILD_DIR/KERNEL$i.BIN" >&2
+        exit 1
+    fi
+done
+
 mkdir -p "$BUILD_DIR" "$(dirname -- "$IMAGE")"
 # Shared staging files require one image builder at a time.
 exec 8>"$BUILD_DIR/image-build.lock"
@@ -297,6 +305,9 @@ mcopy -o -i "$IMAGE_PARTITION" "$BUILD_DIR/GOLFCRS.DAT" ::/HOME/GOLFCRS.DAT
 mcopy -o -i "$IMAGE_PARTITION" "$BUILD_DIR/BASICDAT.DAT" ::/HOME/BASICDAT.DAT
 printf 'ZXFUSION\n' > "$BUILD_DIR/HOSTNAME"
 mcopy -o -i "$IMAGE_PARTITION" "$BUILD_DIR/HOSTNAME" ::/ETC/HOSTNAME
+for ((i=1; i<KERNEL_VARIANT_COUNT; ++i)); do
+    mcopy -o -i "$IMAGE_PARTITION" "$BUILD_DIR/KERNEL$i.BIN" "::/BOOT/KERNEL$i.BIN"
+done
 dd if="$PARTITION_IMAGE" of="$IMAGE" bs=512 seek="$PARTITION_OFFSET_SECTORS" \
   conv=notrunc status=none
 echo "Created bootable UEFI image: $IMAGE"

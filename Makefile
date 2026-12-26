@@ -18,6 +18,10 @@ KERNEL_FAT_OBJ := $(BUILD_DIR)/fat16.o
 KERNEL_UNICODE_OBJ := $(BUILD_DIR)/unicode-fold.o
 KERNEL_NET_OBJ := $(BUILD_DIR)/net.o
 KERNEL_ACPI_OBJ := $(BUILD_DIR)/acpi.o
+KERNEL_VARIANT_COUNT := 32
+KERNEL_VARIANT_INDICES := $(shell seq 1 31)
+KERNEL_VARIANT_BINS := $(addprefix $(BUILD_DIR)/KERNEL,$(addsuffix .BIN,$(KERNEL_VARIANT_INDICES)))
+KERNEL_VARIANT_ELFS := $(addprefix $(BUILD_DIR)/kernel,$(addsuffix .elf,$(KERNEL_VARIANT_INDICES)))
 KERNEL_OBJECTS := $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_AC97_OBJ) $(KERNEL_ACPI_OBJ) $(KERNEL_FAT_OBJ) $(KERNEL_UNICODE_OBJ) $(BUILD_DIR)/vfs.o $(KERNEL_NET_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(KERNEL_OBJ)
 DISK_IMAGE := $(BUILD_DIR)/ZXFusion.img
 APP_HELLO := $(BUILD_DIR)/HELLO.ELF
@@ -74,7 +78,7 @@ USER_SSH_AESGCM_OBJ := $(BUILD_DIR)/ssh-aesgcm-user.o
 
 all: image
 
-image: crypto $(EFI_APP) $(KERNEL_BIN) $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_SSHD) $(APP_ZX48) $(APP_PLAYWAV) $(APP_ARGS) $(APP_SLOTS) $(APP_WAITTEST) $(APP_PRIOTEST) $(APP_PTYTEST) $(APP_HEAPTEST) $(APP_IPCTEST) $(APP_PIPETEST) $(APP_SHMTEST) $(APP_CAPTEST) $(APP_RTTEST) $(APP_XFRTEST) $(APP_AUDTEST) $(APP_ASLRTEST) $(APP_SSPTEST)
+image: crypto $(EFI_APP) $(KERNEL_BIN) $(KERNEL_VARIANT_BINS) $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_SSHD) $(APP_ZX48) $(APP_PLAYWAV) $(APP_ARGS) $(APP_SLOTS) $(APP_WAITTEST) $(APP_PRIOTEST) $(APP_PTYTEST) $(APP_HEAPTEST) $(APP_IPCTEST) $(APP_PIPETEST) $(APP_SHMTEST) $(APP_CAPTEST) $(APP_RTTEST) $(APP_XFRTEST) $(APP_AUDTEST) $(APP_ASLRTEST) $(APP_SSPTEST)
 	python3 scripts/make-z80-demo.py
 	python3 scripts/make-zx48-plus3-demo.py
 	python3 scripts/make-zx48-16k-demo.py
@@ -324,7 +328,7 @@ test-basic-space:
 fpu-context-app:
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -c tests/fpu-context.S -o $(BUILD_DIR)/fpu-context.o
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $(BUILD_DIR)/FPUTEST.ELF $(BUILD_DIR)/fpu-context.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $(BUILD_DIR)/FPUTEST.ELF $(BUILD_DIR)/fpu-context.o
 
 $(BUILD_DIR)/uefi.obj: src/boot/uefi.c src/boot/bootinfo.h
 	@mkdir -p $(BUILD_DIR)
@@ -558,7 +562,7 @@ $(USER_SSH_KEX_OBJ): src/user/crypto/ssh_kex.c src/user/crypto/ssh_kex.h src/use
 		-fno-pic -fno-pie -Isrc/user/crypto -Isrc/user/include -c $< -o $@
 
 $(APP_HELLO): $(BUILD_DIR)/hello-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/hello-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/hello-user.o
 
 $(BUILD_DIR)/spectrum-input-user.o: src/user/spectrum_input.c src/user/include/zxos.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
@@ -567,13 +571,13 @@ $(BUILD_DIR)/spectrum-input-user.o: src/user/spectrum_input.c src/user/include/z
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
 $(APP_BASIC): $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/spectrum-input-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/spectrum-input-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/spectrum-input-user.o
 
 $(APP_DRAW): $(BUILD_DIR)/draw-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/draw-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/draw-user.o
 
 $(APP_ZXFM): $(BUILD_DIR)/zxfm-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/zxfm-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/zxfm-user.o
 
 $(BUILD_DIR)/playwav-user.o: src/user/playwav.c src/user/include/zxos.h src/abi/syscall.h src/user/ogg/ogg_decode.h src/user/stc_player.h src/user/ay_mixer.h
 	@mkdir -p $(BUILD_DIR)
@@ -612,7 +616,7 @@ $(BUILD_DIR)/ogg-decode-user.o: src/user/ogg/ogg_decode.c src/user/ogg/ogg_decod
 		-c $< -o $@
 
 $(APP_PLAYWAV): $(BUILD_DIR)/playwav-user.o $(BUILD_DIR)/stc-player-user.o $(BUILD_DIR)/ay-mixer-user.o $(OGG_OBJS) $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/playwav-user.o $(BUILD_DIR)/stc-player-user.o $(BUILD_DIR)/ay-mixer-user.o $(OGG_OBJS)
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/playwav-user.o $(BUILD_DIR)/stc-player-user.o $(BUILD_DIR)/ay-mixer-user.o $(OGG_OBJS)
 
 $(BUILD_DIR)/host-oggdecode: tests/ogg-decode.c $(HOST_OGG_SRCS) src/user/ogg/ivorbisfile.h src/user/ogg/ivorbiscodec.h src/user/ogg/libogg/include/ogg/ogg.h
 	@mkdir -p $(BUILD_DIR)
@@ -621,55 +625,55 @@ $(BUILD_DIR)/host-oggdecode: tests/ogg-decode.c $(HOST_OGG_SRCS) src/user/ogg/iv
 		$(HOST_OGG_SRCS) tests/ogg-decode.c -o $@ -lm
 
 $(APP_PROTECT): $(BUILD_DIR)/protect-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/protect-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/protect-user.o
 
 $(APP_PROCESS_DEMO): $(BUILD_DIR)/process-demo-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/process-demo-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/process-demo-user.o
 
 $(APP_ARGS): $(BUILD_DIR)/args-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/args-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/args-user.o
 
 $(APP_SLOTS): $(BUILD_DIR)/slots-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/slots-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/slots-user.o
 
 $(APP_WAITTEST): $(BUILD_DIR)/waittest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/waittest-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/waittest-user.o
 
 $(APP_PRIOTEST): $(BUILD_DIR)/priotest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/priotest-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/priotest-user.o
 
 $(APP_PTYTEST): $(BUILD_DIR)/ptytest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/ptytest-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/ptytest-user.o
 
 $(APP_HEAPTEST): $(BUILD_DIR)/heaptest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/heaptest-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/heaptest-user.o
 
 $(APP_IPCTEST): $(BUILD_DIR)/ipctest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/ipctest-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/ipctest-user.o
 
 $(APP_PIPETEST): $(BUILD_DIR)/pipetest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/pipetest-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/pipetest-user.o
 
 $(APP_SHMTEST): $(BUILD_DIR)/shmtst-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/shmtst-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/shmtst-user.o
 
 $(APP_CAPTEST): $(BUILD_DIR)/captest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/captest-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/captest-user.o
 
 $(APP_RTTEST): $(BUILD_DIR)/rttest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/rttest-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/rttest-user.o
 
 $(APP_XFRTEST): $(BUILD_DIR)/xfrtest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/xfrtest-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/xfrtest-user.o
 
 $(APP_AUDTEST): $(BUILD_DIR)/audittest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/audittest-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/audittest-user.o
 
 $(APP_ASLRTEST): $(BUILD_DIR)/aslrtest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/aslrtest-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/aslrtest-user.o
 
 $(APP_SSPTEST): $(BUILD_DIR)/ssptest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/ssptest-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/ssptest-user.o
 
 $(BUILD_DIR)/zx48-user.o: src/user/zx48.c src/user/zx48_tap_stream.h src/user/z80/z80.h src/user/zx48_timing.h src/user/zx48_tap.h src/user/zx48_pulse.h src/user/zx48_tzx.h src/user/zx48_z80.h src/user/zx48_log.h src/user/zx48_paging.h src/user/zx48_fdc.h src/user/upd765.h src/user/include/zxos.h src/abi/syscall.h src/user/beeper_mixer.h
 	@mkdir -p $(BUILD_DIR)
@@ -726,7 +730,7 @@ $(BUILD_DIR)/z80-core-user.o: src/user/z80/z80.c src/user/z80/z80.h
 		-fno-pic -fno-pie -DZX_FREESTANDING -c $< -o $@
 
 $(APP_ZX48): $(ZX48_LOG_OBJ) $(ZX48_FDC_OBJ) $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(BUILD_DIR)/ay-mixer-user.o $(BUILD_DIR)/beeper-mixer-user.o $(BUILD_DIR)/pcm-sink-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/z80-core-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(ZX48_LOG_OBJ) $(ZX48_FDC_OBJ) $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(BUILD_DIR)/ay-mixer-user.o $(BUILD_DIR)/beeper-mixer-user.o $(BUILD_DIR)/pcm-sink-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/z80-core-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(ZX48_LOG_OBJ) $(ZX48_FDC_OBJ) $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(BUILD_DIR)/ay-mixer-user.o $(BUILD_DIR)/beeper-mixer-user.o $(BUILD_DIR)/pcm-sink-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/z80-core-user.o
 
 $(BUILD_DIR)/ay-mixer-user.o: src/user/ay_mixer.c src/user/ay_mixer.h
 	@mkdir -p $(BUILD_DIR)
@@ -755,7 +759,7 @@ $(BUILD_DIR)/sshd-user.o: src/user/sshd.c src/user/include/zxos.h src/abi/syscal
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
 $(APP_SSHD): $(BUILD_DIR)/sshd-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(USER_SHA256_OBJ) $(USER_SHA512_OBJ) $(USER_ED25519_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_AESGCM_OBJ) $(USER_SSH_AESGCM_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(USER_SHA256_OBJ) $(USER_SHA512_OBJ) $(USER_ED25519_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_AESGCM_OBJ) $(USER_SSH_AESGCM_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) $(BUILD_DIR)/sshd-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(USER_SHA256_OBJ) $(USER_SHA512_OBJ) $(USER_ED25519_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_AESGCM_OBJ) $(USER_SSH_AESGCM_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) $(BUILD_DIR)/sshd-user.o
 
 $(KERNEL_ENTRY_OBJ): src/kernel/entry.S
 	@mkdir -p $(BUILD_DIR)
@@ -815,6 +819,11 @@ $(KERNEL_BIN): $(KERNEL_OBJECTS) src/kernel/kernel.ld
 	$(LD_LLD) -T src/kernel/kernel.ld -nostdlib -o $(KERNEL_ELF) $(KERNEL_OBJECTS)
 	$(LLVM_OBJCOPY) -O binary $(KERNEL_ELF) $@
 
+$(BUILD_DIR)/KERNEL%.BIN: $(KERNEL_OBJECTS) src/kernel/kernel.ld
+	@idx=$*; base=$$(printf '0x%x' $$((0x200000 + idx * 0x10000))); \
+	$(LD_LLD) -T src/kernel/kernel.ld --defsym=__kernel_base=$$base -nostdlib -o $(BUILD_DIR)/kernel$$idx.elf $(KERNEL_OBJECTS); \
+	$(LLVM_OBJCOPY) -O binary $(BUILD_DIR)/kernel$$idx.elf $@
+
 $(EFI_APP): $(BUILD_DIR)/uefi.obj
 	@mkdir -p $(EFI_BOOT_DIR)
 	$(LLD_LINK) /subsystem:efi_application /entry:efi_main /nodefaultlib \
@@ -827,6 +836,7 @@ clean:
 	rm -f $(ZX48_LOG_OBJ) $(BUILD_DIR)/vfs.o $(BUILD_DIR)/playwav-user.o $(OGG_OBJS) $(BUILD_DIR)/host-oggdecode
 	rm -f $(BUILD_DIR)/uefi.obj $(KERNEL_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(BUILD_DIR)/hello-user.o $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/draw-user.o $(BUILD_DIR)/mc-user.o $(BUILD_DIR)/MC.ELF $(BUILD_DIR)/zxfm-user.o $(BUILD_DIR)/stc-player-user.o $(BUILD_DIR)/ay-mixer-user.o $(BUILD_DIR)/protect-user.o $(BUILD_DIR)/process-demo-user.o $(BUILD_DIR)/args-user.o $(BUILD_DIR)/slots-user.o $(BUILD_DIR)/waittest-user.o $(BUILD_DIR)/priotest-user.o $(BUILD_DIR)/ptytest-user.o $(BUILD_DIR)/heaptest-user.o $(BUILD_DIR)/ipctest-user.o $(BUILD_DIR)/pipetest-user.o $(BUILD_DIR)/shmtst-user.o $(BUILD_DIR)/captest-user.o $(BUILD_DIR)/rttest-user.o $(BUILD_DIR)/xfrtest-user.o $(BUILD_DIR)/audittest-user.o $(BUILD_DIR)/aslrtest-user.o $(BUILD_DIR)/ssptest-user.o $(BUILD_DIR)/sshd-user.o $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(ZX48_FDC_OBJ) $(BUILD_DIR)/beeper-mixer-user.o $(BUILD_DIR)/z80-core-user.o $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_ARGS) $(APP_SLOTS) $(APP_WAITTEST) $(APP_PRIOTEST) $(APP_PTYTEST) $(APP_HEAPTEST) $(APP_IPCTEST) $(APP_PIPETEST) $(APP_SHMTEST) $(APP_CAPTEST) $(APP_RTTEST) $(APP_XFRTEST) $(APP_AUDTEST) $(APP_ASLRTEST) $(APP_SSPTEST) $(APP_SSHD) $(APP_ZX48) $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_ACPI_OBJ) $(KERNEL_FAT_OBJ) \
 		$(KERNEL_ELF) $(KERNEL_BIN) $(EFI_APP) $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(USER_SHA256_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_AESGCM_OBJ) $(USER_SSH_AESGCM_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) $(KERNEL_NET_OBJ)
+	rm -f $(KERNEL_VARIANT_BINS) $(KERNEL_VARIANT_ELFS)
 
 $(BUILD_DIR)/vfs.o: src/kernel/vfs.c src/kernel/vfs.h src/kernel/fat16.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
@@ -855,4 +865,4 @@ $(BUILD_DIR)/fdtest-user.o: tests/file-io-app.c src/user/include/zxos.h src/abi/
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror -ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone -fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 $(BUILD_DIR)/FDTEST.ELF: $(BUILD_DIR)/fdtest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
-	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/fdtest-user.o
+	$(LD_LLD) -T src/user/app.ld -nostdlib --emit-relocs -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/fdtest-user.o

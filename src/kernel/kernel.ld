@@ -1,7 +1,7 @@
 ENTRY(kernel_entry)
 SECTIONS
 {
-    . = 0x200000;
+    . = DEFINED(__kernel_base) ? __kernel_base : 0x200000;
     .text ALIGN(4096) : {
         _text_start = .;
         *(.text.entry) *(.text .text.*)
@@ -27,3 +27,4 @@ SECTIONS
     }
     /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
 }
+ASSERT(_bss_end <= 0x7e0000, "kernel BSS overlaps fixed stacks")

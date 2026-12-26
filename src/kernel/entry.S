@@ -3,7 +3,7 @@
 kernel_entry:
     cli
     mov %rdi, %rbx
-    mov $0x5ffff0, %rsp
+    mov $0x7ffff0, %rsp
     and $-16, %rsp
     /* KERNEL.BIN does not contain the NOLOAD BSS. Firmware may leave old
        process, device and console state here, especially after a reset. */
