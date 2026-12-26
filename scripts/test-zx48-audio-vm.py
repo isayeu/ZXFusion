@@ -259,6 +259,9 @@ def run_case(name, case):
         subprocess.run(["mkfs.fat", "-F", "16", "-n", "ZXHOME",
                         str(home_copy)], check=True,
                        stdout=subprocess.DEVNULL)
+    subprocess.run(["mdel", "-i", str(home_copy), "::/ZXFM.STA"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   check=False)
     env["ZXFUSION_HOME_IMAGE"] = str(home_copy)
 
     log_file = open(qemu_log, "w")

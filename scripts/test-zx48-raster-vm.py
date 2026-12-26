@@ -654,6 +654,9 @@ def main():
     elif home.exists():
         shutil.copy2(home, home_copy)
         env["ZXFUSION_HOME_IMAGE"] = str(home_copy)
+    subprocess.run(["mdel", "-i", str(home_copy), "::/ZXFM.STA"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   check=False)
     log_file = open(qemu_log, "w")
     vm = subprocess.Popen(["scripts/run-qemu.sh", str(image)], cwd=ROOT,
                           env=env, stdout=log_file, stderr=log_file)

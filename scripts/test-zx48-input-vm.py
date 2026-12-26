@@ -147,6 +147,9 @@ def run_case(name):
         subprocess.run(["mkfs.fat", "-F", "16", "-n", "ZXHOME",
                         str(home_copy)], check=True,
                        stdout=subprocess.DEVNULL)
+    subprocess.run(["mdel", "-i", str(home_copy), "::/ZXFM.STA"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   check=False)
     qmp_path = out / "qmp.sock"
     debug_log = out / "debug.log"
     serial_log = out / "serial.log"

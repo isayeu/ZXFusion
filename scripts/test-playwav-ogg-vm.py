@@ -202,6 +202,9 @@ def start_vm(name, fixtures):
     if home.exists():
         home_copy = folder / "home.img"
         shutil.copy2(home, home_copy)
+        subprocess.run(["mdel", "-i", str(home_copy), "::/ZXFM.STA"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       check=False)
         env["ZXFUSION_HOME_IMAGE"] = str(home_copy)
     log_file = open(qemu_log, "w")
     vm = subprocess.Popen(["scripts/run-qemu.sh", str(image)], cwd=ROOT,

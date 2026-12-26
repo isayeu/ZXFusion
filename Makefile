@@ -167,7 +167,7 @@ test-zx48-audio:
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
 		-Isrc/user -Isrc/user/include tests/zx48-audio.c \
 		src/user/ay_mixer.c src/user/beeper_mixer.c src/user/pcm_sink.c \
-		src/user/z80/z80.c -Wl,--gc-sections \
+		src/user/z80/z80.c src/user/zx48_fdc.c -Wl,--gc-sections \
 		-o $(BUILD_DIR)/test-zx48-audio
 	$(BUILD_DIR)/test-zx48-audio
 
@@ -207,7 +207,8 @@ test-zx48-pulse-rom:
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
 		-Isrc/user -Isrc/user/include tests/zx48-pulse-rom.c \
 		src/user/z80/z80.c src/user/zx48_pulse.c src/user/zx48_tzx.c \
-		src/user/zx48_tap.c src/user/ay_mixer.c -Wl,--gc-sections \
+		src/user/zx48_tap.c src/user/ay_mixer.c src/user/zx48_fdc.c \
+		-Wl,--gc-sections \
 		-o $(BUILD_DIR)/test-zx48-pulse-rom
 	$(BUILD_DIR)/test-zx48-pulse-rom
 
