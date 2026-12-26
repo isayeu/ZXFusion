@@ -76,20 +76,38 @@ static void debug_write_ipv4(const unsigned char address[4]) {
 }
 
 static volatile zx_u32 *console_pixels;
-static zx_u32 console_width, console_height, console_stride, console_y;
-static char input_line[96];
+static zx_u32 console_width, console_height, console_stride;
+enum { ZX_CONSOLE_LIMIT = 3 };
+typedef struct {
+    zx_u32 *screen;
+    zx_u32 row;
+    zx_u32 prompt_row;
+    char line[96];
+    unsigned int line_length;
+    unsigned int line_cursor;
+    char draft[96];
+    unsigned int draft_offset;
+    char cwd[64];
+    unsigned char initialized;
+} zx_console;
+static zx_console consoles[ZX_CONSOLE_LIMIT];
+static zx_console *active_console = &consoles[0];
+#define console_y (active_console->row)
+#define prompt_y (active_console->prompt_row)
+#define input_line (active_console->line)
+#define input_length (active_console->line_length)
+#define input_cursor (active_console->line_cursor)
+#define history_draft (active_console->draft)
+#define history_offset (active_console->draft_offset)
+#define current_directory (active_console->cwd)
 static unsigned char shell_file_buffer[32768];
-static unsigned int input_length;
-static unsigned int input_cursor;
 static zx_u64 shell_cursor_blink_phase = ~0ULL;
 static char command_history[SHELL_HISTORY_SIZE][96];
-static char history_draft[96];
-static unsigned int history_count, history_next, history_offset;
+static unsigned int history_count, history_next;
 static unsigned char keyboard_held_character[256];
 static unsigned char keyboard_held[256];
 static zx_u32 history_generation;
 static int history_file_ready;
-static char current_directory[64] = "/";
 static char pending_basic_path[64];
 static char pending_spectrum_path[64];
 static char pending_playwav_path[64];
@@ -100,7 +118,7 @@ static int return_to_file_manager;
 static int file_manager_restore_pending;
 static int normalize_path(const char *argument, char result[64]);
 static void shell_complete_input(void);
-static zx_u32 prompt_y;
+static void console_timer_indicator(zx_u64 phase);
 static unsigned char app_image[512 * 1024] __attribute__((aligned(4096)));
 static int disk_ready;
 static int console_ready;
@@ -4152,6 +4170,20 @@ static void console_init(const zx_boot_info *boot) {
     draw_text(console_pixels, console_stride, 32, 24, "ZX FUSION", 3, 0x00ffffff);
     draw_text(console_pixels, console_stride, 32, 53, "BOOT LOG / X86-64", 1, 0x0000d8ff);
     fill_rect(console_pixels, console_stride, 32, 72, console_width - 64, 2, 0x0000d8ff);
+    active_console = &consoles[0];
+    for (unsigned int i = 0; i < ZX_CONSOLE_LIMIT; ++i) {
+        consoles[i].screen = 0;
+        consoles[i].row = CONSOLE_CONTENT_TOP;
+        consoles[i].prompt_row = console_height - 48;
+        consoles[i].line[0] = '\0';
+        consoles[i].line_length = 0;
+        consoles[i].line_cursor = 0;
+        consoles[i].draft[0] = '\0';
+        consoles[i].draft_offset = 0;
+        consoles[i].cwd[0] = '/';
+        consoles[i].cwd[1] = '\0';
+        consoles[i].initialized = 0;
+    }
     console_y = CONSOLE_CONTENT_TOP;
     console_ready = 1;
     prompt_y = console_height - 48;
@@ -4352,6 +4384,72 @@ static void console_clear(void) {
     draw_text(console_pixels, console_stride, 32, 53, "ZX OS / X86-64", 1, 0x0000d8ff);
     fill_rect(console_pixels, console_stride, 32, 72, console_width - 64, 2, 0x0000d8ff);
     console_y = CONSOLE_CONTENT_TOP;
+}
+
+static void console_save_screen(zx_console *console) {
+    if (!console_ready || !console || !console->screen) return;
+    for (zx_u32 y = 0; y < console_height; ++y) {
+        zx_u32 *destination = console->screen + (zx_u64)y * console_width;
+        volatile zx_u32 *source =
+            console_pixels + (zx_u64)y * console_stride;
+        for (zx_u32 x = 0; x < console_width; ++x)
+            destination[x] = source[x];
+    }
+}
+
+static void console_restore_screen(zx_console *console) {
+    if (!console_ready || !console || !console->screen) return;
+    for (zx_u32 y = 0; y < console_height; ++y) {
+        const zx_u32 *source = console->screen + (zx_u64)y * console_width;
+        volatile zx_u32 *destination =
+            console_pixels + (zx_u64)y * console_stride;
+        for (zx_u32 x = 0; x < console_width; ++x)
+            destination[x] = source[x];
+    }
+}
+
+static int console_activate(unsigned int index) {
+    if (!console_ready || index >= ZX_CONSOLE_LIMIT) return -1;
+    if (active_console == &consoles[index]) return 0;
+    if (app_active || zx_gfx_active) return -1;
+    if (!active_console->screen || !consoles[index].screen) return -1;
+    console_save_screen(active_console);
+    active_console = &consoles[index];
+    if (!active_console->initialized) {
+        active_console->row = CONSOLE_CONTENT_TOP;
+        active_console->prompt_row = console_height - 48;
+        console_clear();
+        console_prompt();
+        active_console->initialized = 1;
+    } else {
+        console_restore_screen(active_console);
+        console_refresh_input();
+    }
+    console_timer_indicator(~0ULL);
+    debug_write("ZX Fusion: active console ");
+    char label[2] = {(char)('1' + index), '\0'};
+    debug_write(label);
+    debug_write("\r\n");
+    return 0;
+}
+
+static void console_setup_consoles(void) {
+    if (!console_ready) return;
+    zx_u64 bytes = (zx_u64)console_width * console_height * sizeof(zx_u32);
+    unsigned int pages = (unsigned int)((bytes + 4095) / 4096);
+    if (pages == 0) return;
+    for (unsigned int i = 0; i < ZX_CONSOLE_LIMIT; ++i) {
+        consoles[i].screen = (zx_u32 *)pmm_alloc_pages(pages);
+        if (consoles[i].screen && i == 0) {
+            console_save_screen(&consoles[0]);
+            consoles[0].initialized = 1;
+        }
+    }
+    if (!consoles[0].screen) {
+        for (unsigned int i = 0; i < ZX_CONSOLE_LIMIT; ++i)
+            consoles[i].screen = 0;
+        debug_write("ZX Fusion: virtual console storage unavailable\r\n");
+    }
 }
 
 static void append_decimal(char *buffer, unsigned int *length, zx_u64 value) {
@@ -4760,6 +4858,7 @@ static void run_command(void) {
         console_text("RUN PATH [ARGS]  START ELF BY PATH");
         console_text("RUN /USR/BIN/DRAW.ELF  GRAPHICS PAINT APP");
         console_text("CLEAR CLEAR THE SCREEN");
+        console_text("CONSOLE N SWITCH TEXT CONSOLE 1-3");
         console_text("MEM   SHOW PHYSICAL MEMORY");
         console_text("UPTIME SHOW TIME SINCE BOOT");
         console_text("HOSTNAME SHOW SYSTEM NAME FROM /ETC/HOSTNAME");
@@ -4769,6 +4868,17 @@ static void run_command(void) {
     } else if (input_length == 5 && input_line[0] == 'c' && input_line[1] == 'l' &&
                input_line[2] == 'e' && input_line[3] == 'a' && input_line[4] == 'r') {
         console_clear();
+    } else if (shell_command_prefix("console")) {
+        const char *argument = input_line + 7;
+        while (*argument == ' ') ++argument;
+        if (argument[0] >= '1' &&
+            argument[0] <= (char)('0' + ZX_CONSOLE_LIMIT) &&
+            argument[1] == '\0') {
+            if (console_activate((unsigned int)(argument[0] - '1')) < 0)
+                console_error("CONSOLE UNAVAILABLE");
+        } else {
+            console_error("USAGE: CONSOLE 1-3");
+        }
     } else if (input_length == 2 && input_line[0] == 'l' && input_line[1] == 's') {
         char names[ZX_SYS_DIR_MAX * 16];
         unsigned char directories[ZX_SYS_DIR_MAX];
@@ -5587,6 +5697,7 @@ static void keyboard_handle(unsigned char scan) {
         return;
     }
     if (ch == '\n') {
+        zx_console *command_console = active_console;
         console_record_command();
         history_store_current();
         history_offset = 0;
@@ -5594,9 +5705,9 @@ static void keyboard_handle(unsigned char scan) {
             if (input_line[i] >= 'A' && input_line[i] <= 'Z')
                 input_line[i] = (char)(input_line[i] - 'A' + 'a');
         run_command();
-        input_length = 0;
-        input_cursor = 0;
-        input_line[0] = '\0';
+        command_console->line_length = 0;
+        command_console->line_cursor = 0;
+        command_console->line[0] = '\0';
         console_prompt();
         return;
     }
@@ -5649,6 +5760,33 @@ static void keyboard_handle(unsigned char scan) {
     history_offset = 0;
     history_copy(history_draft, input_line);
     console_refresh_input();
+}
+
+static void console_handle_switch_scancode(unsigned char scan) {
+    static int extended;
+    static int left_ctrl, right_ctrl;
+    static int left_alt, right_alt;
+    if (scan == 0xe0) {
+        extended = 1;
+        return;
+    }
+    unsigned char code = scan & 0x7f;
+    int released = (scan & 0x80) != 0;
+    int is_extended = extended;
+    extended = 0;
+    if (code == 0x1d) {
+        if (is_extended) right_ctrl = !released;
+        else left_ctrl = !released;
+        return;
+    }
+    if (code == 0x38) {
+        if (is_extended) right_alt = !released;
+        else left_alt = !released;
+        return;
+    }
+    if (!released && code >= 0x3b && code <= 0x3d &&
+        (left_ctrl || right_ctrl) && (left_alt || right_alt))
+        (void)console_activate((unsigned int)(code - 0x3b));
 }
 
 static char *shell_trim_text(char *text) {
@@ -5825,6 +5963,7 @@ void kernel_main(zx_boot_info *boot) {
         debug_write("ZX Fusion: physical page allocator has no free pages\r\n");
         console_error("PMM HAS NO FREE PAGES");
     }
+    console_setup_consoles();
     console_ok("ZX FUSION KERNEL READY");
     interrupts_init();
     console_ok("PIC REMAPPED: IRQ0/IRQ1");
@@ -5883,7 +6022,10 @@ void kernel_main(zx_boot_info *boot) {
         scheduler_idle_safe = 0;
         scheduler_idle_frame = 0;
         unsigned char scan;
-        while (keyboard_pop_scancode(&scan)) keyboard_handle(scan);
+        while (keyboard_pop_scancode(&scan)) {
+            console_handle_switch_scancode(scan);
+            keyboard_handle(scan);
+        }
         net_poll();
         if (sshd_autostart_pending) {
             sshd_autostart_pending = 0;

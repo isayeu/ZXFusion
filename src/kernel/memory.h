@@ -20,6 +20,7 @@ typedef struct {
 void paging_init(void);
 void pmm_init(const zx_boot_info *boot);
 void *pmm_alloc_page(void);
+void *pmm_alloc_pages(unsigned int count);
 void pmm_free_page(void *page);
 zx_u64 pmm_total_pages(void);
 zx_u64 pmm_free_pages(void);

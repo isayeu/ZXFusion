@@ -204,6 +204,20 @@ void *pmm_alloc_page(void) {
     return (void *)page_address;
 }
 
+void *pmm_alloc_pages(unsigned int count) {
+    if (count == 0) return 0;
+    zx_u64 bytes = (zx_u64)count * PAGE_SIZE;
+    for (unsigned int i = 0; i < range_count; ++i) {
+        if (ranges[i].end - ranges[i].next < bytes) continue;
+        zx_u64 page_address = ranges[i].next;
+        ranges[i].next += bytes;
+        volatile zx_u64 *words = (volatile zx_u64 *)page_address;
+        for (zx_u64 j = 0; j < bytes / sizeof(zx_u64); ++j) words[j] = 0;
+        return (void *)page_address;
+    }
+    return 0;
+}
+
 static void copy_page_table(zx_u64 *destination, const zx_u64 *source) {
     for (unsigned int i = 0; i < 512; ++i) destination[i] = source[i];
 }
