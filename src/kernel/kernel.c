@@ -29,6 +29,28 @@ static void debug_write(const char *text) {
     }
 }
 
+static zx_audit_entry audit_ring[ZX_AUDIT_CAPACITY];
+static unsigned int audit_head;
+static unsigned int audit_count;
+static zx_u64 audit_sequence;
+
+static void audit_event(unsigned int type, unsigned int pid, zx_u64 value) {
+    unsigned int index;
+    if (audit_count == ZX_AUDIT_CAPACITY) {
+        index = audit_head;
+        audit_head = (audit_head + 1) % ZX_AUDIT_CAPACITY;
+    } else {
+        index = (audit_head + audit_count) % ZX_AUDIT_CAPACITY;
+        ++audit_count;
+    }
+    zx_audit_entry *entry = &audit_ring[index];
+    entry->sequence = ++audit_sequence;
+    entry->tick = timer_ticks();
+    entry->pid = pid;
+    entry->type = type;
+    entry->value = value;
+}
+
 zx_u64 __stack_chk_guard;
 
 /* Called from entry.S before the first stack-protected C function. */
@@ -190,10 +212,29 @@ typedef struct {
 typedef struct {
     unsigned char messages[ZX_CHANNEL_MESSAGES][ZX_CHANNEL_MESSAGE_MAX];
     unsigned int lengths[ZX_CHANNEL_MESSAGES];
+    unsigned char handle_kinds[ZX_CHANNEL_MESSAGES];
+    unsigned char handle_slots[ZX_CHANNEL_MESSAGES];
+    unsigned char handle_rights[ZX_CHANNEL_MESSAGES];
     unsigned int head;
     unsigned int count;
     unsigned int refcount;
 } zx_channel;
+#define ZX_PIPE_LIMIT 8
+#define ZX_PIPE_HANDLE_LIMIT 8
+typedef struct {
+    unsigned char *buffer;
+    unsigned int head;
+    unsigned int count;
+    unsigned int read_refs;
+    unsigned int write_refs;
+} zx_pipe;
+#define ZX_SHM_LIMIT 8
+#define ZX_SHM_HANDLE_LIMIT 8
+typedef struct {
+    unsigned char *memory;
+    unsigned int pages;
+    unsigned int refcount;
+} zx_shm;
 typedef struct {
     zx_u32 pid;
     unsigned int kind;
@@ -226,9 +267,20 @@ typedef struct {
     unsigned int child_result_count;
     zx_u64 heap_bitmap[ZX_HEAP_BITMAP_WORDS];
     unsigned char channel_handles[ZX_CHANNEL_HANDLE_LIMIT];
+    unsigned char pipe_handles[ZX_PIPE_HANDLE_LIMIT];
+    unsigned char shm_handles[ZX_SHM_HANDLE_LIMIT];
+    unsigned char shm_map_start[ZX_SHM_HANDLE_LIMIT];
+    unsigned char shm_map_pages[ZX_SHM_HANDLE_LIMIT];
+    unsigned char channel_rights[ZX_CHANNEL_HANDLE_LIMIT];
+    unsigned char pipe_rights[ZX_PIPE_HANDLE_LIMIT];
+    unsigned char shm_rights[ZX_SHM_HANDLE_LIMIT];
     zx_u64 user_stack_top;
     int wait_channel;
     unsigned int wait_channel_mask;
+    int wait_pipe;
+    unsigned char wait_pipe_write;
+    unsigned int capabilities;
+    unsigned int child_capabilities;
 } zx_process;
 
 enum { ZX_PTY_LIMIT = 4 };
@@ -246,6 +298,8 @@ typedef struct {
 static zx_process processes[ZX_PROCESS_LIMIT];
 static zx_pty process_terminals[ZX_PTY_LIMIT];
 static zx_channel channels[ZX_CHANNEL_LIMIT];
+static zx_pipe pipes[ZX_PIPE_LIMIT];
+static zx_shm shm_objects[ZX_SHM_LIMIT];
 static zx_u32 next_terminal_handle = 1;
 static unsigned char process_kernel_stacks[ZX_PROCESS_LIMIT][ZX_PROCESS_STACK_SIZE]
     __attribute__((aligned(16)));
@@ -278,6 +332,10 @@ static zx_pty *terminal_owned(unsigned int handle, unsigned int owner_pid);
 static int process_user_range_mapped(zx_u64 address, zx_u64 length);
 static int process_user_range_writable(zx_u64 address, zx_u64 length);
 static void process_close_channels(unsigned int index);
+static void process_close_pipes(unsigned int index);
+static void process_close_shm(unsigned int index);
+static void pipe_release_endpoint(unsigned int slot, int write_end);
+static void shm_object_release(unsigned int slot);
 
 static int current_process_is_sshd(void) {
     static const char name[] = "/USR/BIN/SSHD.ELF";
@@ -563,6 +621,8 @@ static void process_reap(unsigned int index) {
     }
     vfs_close_all(processes[index].pid);
     process_close_channels(index);
+    process_close_pipes(index);
+    process_close_shm(index);
     paging_address_space_destroy(&processes[index].address_space);
     processes[index].saved_frame = 0;
     processes[index].lazy_range_count = 0;
@@ -608,7 +668,11 @@ static void process_publish_exit(unsigned int index, unsigned int kind,
     process->exit_status = value;
     process->exit_published = 1;
     process_close_channels(index);
+    process_close_pipes(index);
+    process_close_shm(index);
     process_record_child_result(process->parent_pid, process->pid, kind, value);
+    audit_event(ZX_AUDIT_PROCESS_EXIT, process->pid,
+                ((zx_u64)kind << 32) | (zx_u64)value);
 }
 
 static int process_take_child_result(zx_process *parent, zx_u32 pid,
@@ -741,6 +805,12 @@ static int channel_handle_slot(const zx_process *process, int handle) {
     return channels[slot].refcount ? (int)slot : -1;
 }
 
+static unsigned int channel_handle_rights(const zx_process *process,
+                                          int handle) {
+    if (channel_handle_slot(process, handle) < 0) return 0;
+    return process->channel_rights[handle - 1];
+}
+
 static unsigned int channel_ready_mask(const zx_process *process,
                                        unsigned int handle_mask) {
     unsigned int ready = 0;
@@ -756,7 +826,9 @@ static int channel_mask_valid(const zx_process *process,
                               unsigned int handle_mask) {
     for (unsigned int i = 0; i < ZX_CHANNEL_HANDLE_LIMIT; ++i) {
         if ((handle_mask & (1u << i)) == 0) continue;
-        if (channel_handle_slot(process, (int)i + 1) < 0) return 0;
+        if (channel_handle_slot(process, (int)i + 1) < 0 ||
+            (process->channel_rights[i] & ZX_RIGHT_WAIT) == 0)
+            return 0;
     }
     return 1;
 }
@@ -807,6 +879,18 @@ static void channel_release(unsigned int slot) {
     zx_channel *channel = &channels[slot];
     if (channel->refcount) --channel->refcount;
     if (!channel->refcount) {
+        for (unsigned int i = 0; i < channel->count; ++i) {
+            unsigned int index =
+                (channel->head + i) % ZX_CHANNEL_MESSAGES;
+            unsigned char kind = channel->handle_kinds[index];
+            unsigned int object = channel->handle_slots[index];
+            if (kind == 1 && object < ZX_CHANNEL_LIMIT)
+                channel_release(object);
+            else if ((kind == 2 || kind == 3) && object < ZX_PIPE_LIMIT)
+                pipe_release_endpoint(object, kind == 3);
+            else if (kind == 4 && object < ZX_SHM_LIMIT)
+                shm_object_release(object);
+        }
         channel->head = 0;
         channel->count = 0;
         channel_wake_waiters(slot, -1);
@@ -821,6 +905,7 @@ static void process_close_channels(unsigned int index) {
         if (value && value <= ZX_CHANNEL_LIMIT)
             channel_release((unsigned int)(value - 1));
         process->channel_handles[i] = 0;
+        process->channel_rights[i] = 0;
     }
 }
 
@@ -835,6 +920,372 @@ static void process_inherit_channels(zx_process *child) {
         if (channels[slot].refcount == 0) continue;
         ++channels[slot].refcount;
         child->channel_handles[i] = value;
+        child->channel_rights[i] = parent->channel_rights[i];
+    }
+}
+
+static int pipe_handle_decode(const zx_process *process, int handle,
+                              unsigned int *slot, int *write_end) {
+    if (!process || handle <= 0 || handle > ZX_PIPE_HANDLE_LIMIT) return 0;
+    unsigned char value = process->pipe_handles[handle - 1];
+    if (!value) return 0;
+    unsigned int index = (unsigned int)(value & 0x7fu);
+    if (index == 0 || index > ZX_PIPE_LIMIT) return 0;
+    *slot = index - 1;
+    *write_end = (value & 0x80u) != 0;
+    zx_pipe *pipe = &pipes[*slot];
+    return pipe->read_refs != 0 || pipe->write_refs != 0;
+}
+
+static unsigned int pipe_handle_rights(const zx_process *process, int handle) {
+    unsigned int slot = 0;
+    int write_end = 0;
+    if (!pipe_handle_decode(process, handle, &slot, &write_end)) return 0;
+    return process->pipe_rights[handle - 1];
+}
+
+static void pipe_wake_waiters(unsigned int slot, int write_waiters,
+                              int result) {
+    for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i) {
+        zx_process *process = &processes[i];
+        if (process->state != ZX_PROCESS_SLEEPING ||
+            process->wait_pipe != (int)slot ||
+            (int)process->wait_pipe_write != write_waiters) continue;
+        process->wait_pipe = -1;
+        process->wait_pipe_write = 0;
+        process->state = ZX_PROCESS_READY;
+        process->wake_tick = 0;
+        zx_interrupt_frame *frame =
+            (zx_interrupt_frame *)process->saved_frame;
+        if (frame) frame->rax = (zx_u64)(long long)result;
+    }
+}
+
+static int pipe_alloc_handle(zx_process *process, unsigned char value) {
+    for (unsigned int i = 0; i < ZX_PIPE_HANDLE_LIMIT; ++i) {
+        if (process->pipe_handles[i]) continue;
+        process->pipe_handles[i] = value;
+        return (int)i + 1;
+    }
+    return -1;
+}
+
+static int pipe_create(zx_process *process, int *read_handle,
+                       int *write_handle) {
+    if (!process) return 0;
+    unsigned int slot = ZX_PIPE_LIMIT;
+    for (unsigned int i = 0; i < ZX_PIPE_LIMIT; ++i) {
+        if (pipes[i].read_refs == 0 && pipes[i].write_refs == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == ZX_PIPE_LIMIT) return 0;
+    unsigned char *buffer = (unsigned char *)pmm_alloc_page();
+    if (!buffer) return 0;
+    int read = pipe_alloc_handle(process, (unsigned char)(slot + 1));
+    if (read < 0) {
+        pmm_free_page(buffer);
+        return 0;
+    }
+    int write =
+        pipe_alloc_handle(process, (unsigned char)(0x80u | (slot + 1)));
+    if (write < 0) {
+        process->pipe_handles[read - 1] = 0;
+        pmm_free_page(buffer);
+        return 0;
+    }
+    zx_pipe *pipe = &pipes[slot];
+    pipe->buffer = buffer;
+    pipe->head = 0;
+    pipe->count = 0;
+    pipe->read_refs = 1;
+    pipe->write_refs = 1;
+    process->pipe_rights[read - 1] = ZX_RIGHT_PIPE_READ;
+    process->pipe_rights[write - 1] = ZX_RIGHT_PIPE_WRITE;
+    *read_handle = read;
+    *write_handle = write;
+    return 1;
+}
+
+static int pipe_read(zx_process *process, int handle, zx_u64 buffer,
+                     unsigned int capacity) {
+    unsigned int slot = 0;
+    int write_end = 0;
+    if (!pipe_handle_decode(process, handle, &slot, &write_end) ||
+        write_end || capacity == 0)
+        return -1;
+    if ((pipe_handle_rights(process, handle) & ZX_RIGHT_READ) == 0)
+        return -1;
+    zx_pipe *pipe = &pipes[slot];
+    if (pipe->count == 0)
+        return pipe->write_refs == 0 ? -2 : 0;
+    unsigned int length = pipe->count;
+    if (capacity < length) length = capacity;
+    if (!process_user_range_writable(buffer, length)) return -1;
+    unsigned char *destination = (unsigned char *)buffer;
+    for (unsigned int i = 0; i < length; ++i) {
+        destination[i] = pipe->buffer[pipe->head];
+        pipe->head = (pipe->head + 1) % ZX_PIPE_BUFFER_MAX;
+    }
+    pipe->count -= length;
+    pipe_wake_waiters(slot, 1, 1);
+    return (int)length;
+}
+
+static int pipe_write(zx_process *process, int handle, zx_u64 buffer,
+                      unsigned int length) {
+    unsigned int slot = 0;
+    int write_end = 0;
+    if (!pipe_handle_decode(process, handle, &slot, &write_end) ||
+        !write_end)
+        return -1;
+    if ((pipe_handle_rights(process, handle) & ZX_RIGHT_WRITE) == 0)
+        return -1;
+    zx_pipe *pipe = &pipes[slot];
+    if (pipe->read_refs == 0) return -1;
+    if (length == 0) return 0;
+    unsigned int space = ZX_PIPE_BUFFER_MAX - pipe->count;
+    if (space == 0) return 0;
+    unsigned int chunk = length < space ? length : space;
+    if (!process_user_range_mapped(buffer, chunk)) return -1;
+    const unsigned char *source = (const unsigned char *)buffer;
+    unsigned int tail = (pipe->head + pipe->count) % ZX_PIPE_BUFFER_MAX;
+    for (unsigned int i = 0; i < chunk; ++i) {
+        pipe->buffer[tail] = source[i];
+        tail = (tail + 1) % ZX_PIPE_BUFFER_MAX;
+    }
+    pipe->count += chunk;
+    pipe_wake_waiters(slot, 0, 1);
+    return (int)chunk;
+}
+
+static void pipe_release_endpoint(unsigned int slot, int write_end) {
+    if (slot >= ZX_PIPE_LIMIT) return;
+    zx_pipe *pipe = &pipes[slot];
+    if (write_end) {
+        if (pipe->write_refs) --pipe->write_refs;
+        if (pipe->write_refs == 0) pipe_wake_waiters(slot, 0, 1);
+    } else {
+        if (pipe->read_refs) --pipe->read_refs;
+        if (pipe->read_refs == 0) pipe_wake_waiters(slot, 1, -1);
+    }
+    if (pipe->read_refs == 0 && pipe->write_refs == 0) {
+        if (pipe->buffer) pmm_free_page(pipe->buffer);
+        pipe->buffer = 0;
+        pipe->head = 0;
+        pipe->count = 0;
+    }
+}
+
+static int pipe_close(zx_process *process, int handle) {
+    unsigned int slot = 0;
+    int write_end = 0;
+    if (!pipe_handle_decode(process, handle, &slot, &write_end)) return 0;
+    process->pipe_handles[handle - 1] = 0;
+    process->pipe_rights[handle - 1] = 0;
+    pipe_release_endpoint(slot, write_end);
+    return 1;
+}
+
+static void process_close_pipes(unsigned int index) {
+    if (index >= ZX_PROCESS_LIMIT) return;
+    zx_process *process = &processes[index];
+    for (unsigned int i = 0; i < ZX_PIPE_HANDLE_LIMIT; ++i)
+        if (process->pipe_handles[i]) (void)pipe_close(process, (int)i + 1);
+}
+
+static void process_inherit_pipes(zx_process *child) {
+    if (!child || current_process < 0 || current_process >= ZX_PROCESS_LIMIT)
+        return;
+    const zx_process *parent = &processes[current_process];
+    for (unsigned int i = 0; i < ZX_PIPE_HANDLE_LIMIT; ++i) {
+        unsigned char value = parent->pipe_handles[i];
+        if (!value) continue;
+        unsigned int slot = 0;
+        int write_end = 0;
+        if (!pipe_handle_decode(parent, (int)i + 1, &slot, &write_end))
+            continue;
+        if (write_end) {
+            if (pipes[slot].write_refs == 0) continue;
+            ++pipes[slot].write_refs;
+        } else {
+            if (pipes[slot].read_refs == 0) continue;
+            ++pipes[slot].read_refs;
+        }
+        child->pipe_handles[i] = value;
+        child->pipe_rights[i] = parent->pipe_rights[i];
+    }
+}
+
+static int shm_handle_slot(const zx_process *process, int handle) {
+    if (!process || handle <= 0 || handle > ZX_SHM_HANDLE_LIMIT) return -1;
+    unsigned char value = process->shm_handles[handle - 1];
+    if (!value || value > ZX_SHM_LIMIT) return -1;
+    unsigned int slot = (unsigned int)(value - 1);
+    if (shm_objects[slot].refcount == 0) return -1;
+    return (int)slot;
+}
+
+static unsigned int shm_handle_rights(const zx_process *process, int handle) {
+    if (shm_handle_slot(process, handle) < 0) return 0;
+    return process->shm_rights[handle - 1];
+}
+
+static void shm_object_release(unsigned int slot) {
+    if (slot >= ZX_SHM_LIMIT) return;
+    zx_shm *object = &shm_objects[slot];
+    if (object->refcount) --object->refcount;
+    if (object->refcount) return;
+    if (object->memory) {
+        for (unsigned int i = 0; i < object->pages; ++i)
+            pmm_free_page(object->memory + (zx_u64)i * 4096ULL);
+    }
+    object->memory = 0;
+    object->pages = 0;
+}
+
+static int shm_create(zx_process *process, zx_u64 size) {
+    if (!process || size == 0 || size > ZX_SHM_MAX_SIZE) return 0;
+    unsigned int pages = (unsigned int)((size + 4095ULL) / 4096ULL);
+    if (pages == 0 || pages > ZX_USER_SHARED_PAGES) return 0;
+    int handle = -1;
+    for (unsigned int i = 0; i < ZX_SHM_HANDLE_LIMIT; ++i) {
+        if (!process->shm_handles[i]) {
+            handle = (int)i;
+            break;
+        }
+    }
+    unsigned int slot = ZX_SHM_LIMIT;
+    for (unsigned int i = 0; i < ZX_SHM_LIMIT; ++i) {
+        if (shm_objects[i].refcount == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (handle < 0 || slot == ZX_SHM_LIMIT) return 0;
+    unsigned char *memory = (unsigned char *)pmm_alloc_pages(pages);
+    if (!memory) return 0;
+    zx_shm *object = &shm_objects[slot];
+    object->memory = memory;
+    object->pages = pages;
+    object->refcount = 1;
+    process->shm_handles[handle] = (unsigned char)(slot + 1);
+    process->shm_map_start[handle] = 0;
+    process->shm_map_pages[handle] = 0;
+    process->shm_rights[handle] = ZX_RIGHT_SHM;
+    return handle + 1;
+}
+
+static int shm_range_overlaps(const zx_process *process, unsigned int start,
+                              unsigned int pages) {
+    for (unsigned int i = 0; i < ZX_SHM_HANDLE_LIMIT; ++i) {
+        unsigned int other_pages = process->shm_map_pages[i];
+        if (!other_pages) continue;
+        unsigned int other_start = process->shm_map_start[i];
+        if (start < other_start + other_pages &&
+            other_start < start + pages)
+            return 1;
+    }
+    return 0;
+}
+
+static void *shm_map(zx_process *process, int handle) {
+    int slot = shm_handle_slot(process, handle);
+    if (slot < 0) return 0;
+    unsigned int rights = shm_handle_rights(process, handle);
+    if ((rights & ZX_RIGHT_MAP) == 0) return 0;
+    unsigned int index = (unsigned int)(handle - 1);
+    if (process->shm_map_pages[index] != 0)
+        return (void *)(ZX_USER_SHARED_BOTTOM +
+                        (zx_u64)process->shm_map_start[index] * 4096ULL);
+    zx_shm *object = &shm_objects[slot];
+    unsigned int pages = object->pages;
+    unsigned int start = ZX_USER_SHARED_PAGES;
+    for (unsigned int candidate = 0;
+         candidate + pages <= ZX_USER_SHARED_PAGES; ++candidate) {
+        if (!shm_range_overlaps(process, candidate, pages)) {
+            start = candidate;
+            break;
+        }
+    }
+    if (start == ZX_USER_SHARED_PAGES) return 0;
+    for (unsigned int i = 0; i < pages; ++i) {
+        zx_u64 virtual_address =
+            ZX_USER_SHARED_BOTTOM + (zx_u64)(start + i) * 4096ULL;
+        zx_u64 physical_address =
+            (zx_u64)object->memory + (zx_u64)i * 4096ULL;
+        if (!paging_map_shared_user_page(virtual_address, physical_address,
+                                         (rights & ZX_RIGHT_WRITE) != 0)) {
+            for (unsigned int j = 0; j < i; ++j)
+                (void)paging_unmap_user_page(
+                    ZX_USER_SHARED_BOTTOM +
+                    (zx_u64)(start + j) * 4096ULL);
+            return 0;
+        }
+    }
+    process->shm_map_start[index] = (unsigned char)start;
+    process->shm_map_pages[index] = (unsigned char)pages;
+    return (void *)(ZX_USER_SHARED_BOTTOM + (zx_u64)start * 4096ULL);
+}
+
+static int shm_unmap(zx_process *process, int handle) {
+    int slot = shm_handle_slot(process, handle);
+    if (slot < 0) return 0;
+    unsigned int index = (unsigned int)(handle - 1);
+    unsigned int pages = process->shm_map_pages[index];
+    if (pages == 0) return 0;
+    unsigned int start = process->shm_map_start[index];
+    for (unsigned int i = 0; i < pages; ++i)
+        (void)paging_unmap_user_page(
+            ZX_USER_SHARED_BOTTOM + (zx_u64)(start + i) * 4096ULL);
+    process->shm_map_start[index] = 0;
+    process->shm_map_pages[index] = 0;
+    return 1;
+}
+
+static int shm_close(zx_process *process, int handle) {
+    int slot = shm_handle_slot(process, handle);
+    if (slot < 0) return 0;
+    unsigned int index = (unsigned int)(handle - 1);
+    if (process->shm_map_pages[index] != 0)
+        (void)shm_unmap(process, handle);
+    process->shm_handles[index] = 0;
+    process->shm_map_start[index] = 0;
+    process->shm_map_pages[index] = 0;
+    process->shm_rights[index] = 0;
+    shm_object_release((unsigned int)slot);
+    return 1;
+}
+
+static void process_close_shm(unsigned int index) {
+    if (index >= ZX_PROCESS_LIMIT) return;
+    zx_process *process = &processes[index];
+    for (unsigned int i = 0; i < ZX_SHM_HANDLE_LIMIT; ++i) {
+        unsigned char value = process->shm_handles[i];
+        process->shm_handles[i] = 0;
+        process->shm_map_start[i] = 0;
+        process->shm_map_pages[i] = 0;
+        process->shm_rights[i] = 0;
+        if (value && value <= ZX_SHM_LIMIT)
+            shm_object_release((unsigned int)(value - 1));
+    }
+}
+
+static void process_inherit_shm(zx_process *child) {
+    if (!child || current_process < 0 || current_process >= ZX_PROCESS_LIMIT)
+        return;
+    const zx_process *parent = &processes[current_process];
+    for (unsigned int i = 0; i < ZX_SHM_HANDLE_LIMIT; ++i) {
+        unsigned char value = parent->shm_handles[i];
+        if (!value || value > ZX_SHM_LIMIT) continue;
+        unsigned int slot = (unsigned int)(value - 1);
+        if (shm_objects[slot].refcount == 0) continue;
+        ++shm_objects[slot].refcount;
+        child->shm_handles[i] = value;
+        child->shm_map_start[i] = 0;
+        child->shm_map_pages[i] = 0;
+        child->shm_rights[i] = parent->shm_rights[i];
     }
 }
 
@@ -861,6 +1312,7 @@ static int channel_create(zx_process *process) {
     channel->count = 0;
     channel->refcount = 1;
     process->channel_handles[local_handle] = (unsigned char)(slot + 1);
+    process->channel_rights[local_handle] = ZX_RIGHT_CHANNEL;
     return local_handle + 1;
 }
 
@@ -870,6 +1322,8 @@ static int channel_send(zx_process *process, int handle, zx_u64 message,
         return 0;
     int slot = channel_handle_slot(process, handle);
     if (slot < 0) return 0;
+    if ((channel_handle_rights(process, handle) & ZX_RIGHT_SEND) == 0)
+        return 0;
     if (!process_user_range_mapped(message, length)) return 0;
     zx_channel *channel = &channels[slot];
     if (channel->count >= ZX_CHANNEL_MESSAGES) return 0;
@@ -879,6 +1333,9 @@ static int channel_send(zx_process *process, int handle, zx_u64 message,
     for (unsigned int i = 0; i < length; ++i)
         channel->messages[tail][i] = source[i];
     channel->lengths[tail] = length;
+    channel->handle_kinds[tail] = 0;
+    channel->handle_slots[tail] = 0;
+    channel->handle_rights[tail] = 0;
     ++channel->count;
     channel_wake_waiters((unsigned int)slot, 1);
     return 1;
@@ -889,16 +1346,204 @@ static int channel_receive(zx_process *process, int handle, zx_u64 message,
     if (!process || capacity == 0) return -1;
     int slot = channel_handle_slot(process, handle);
     if (slot < 0) return -1;
+    if ((channel_handle_rights(process, handle) & ZX_RIGHT_RECEIVE) == 0)
+        return -1;
     zx_channel *channel = &channels[slot];
     if (channel->count == 0) return 0;
-    unsigned int length = channel->lengths[channel->head];
+    unsigned int head = channel->head;
+    if (channel->handle_kinds[head] != 0) return -1;
+    unsigned int length = channel->lengths[head];
     if (length > capacity) return -1;
     if (!process_user_range_writable(message, length)) return -1;
     unsigned char *destination = (unsigned char *)message;
     for (unsigned int i = 0; i < length; ++i)
-        destination[i] = channel->messages[channel->head][i];
-    channel->head = (channel->head + 1) % ZX_CHANNEL_MESSAGES;
+        destination[i] = channel->messages[head][i];
+    channel->head = (head + 1) % ZX_CHANNEL_MESSAGES;
+    channel->handle_kinds[head] = 0;
+    channel->handle_slots[head] = 0;
+    channel->handle_rights[head] = 0;
     --channel->count;
+    return (int)length;
+}
+
+static int channel_reaches(unsigned int from, unsigned int target,
+                           unsigned int visited) {
+    if (from == target) return 1;
+    if (from >= ZX_CHANNEL_LIMIT || (visited & (1u << from)) != 0)
+        return 0;
+    visited |= 1u << from;
+    const zx_channel *channel = &channels[from];
+    for (unsigned int i = 0; i < channel->count; ++i) {
+        unsigned int index =
+            (channel->head + i) % ZX_CHANNEL_MESSAGES;
+        if (channel->handle_kinds[index] != 1) continue;
+        unsigned int next = channel->handle_slots[index];
+        if (channel_reaches(next, target, visited)) return 1;
+    }
+    return 0;
+}
+
+static int channel_transfer_source(const zx_process *process,
+                                   const zx_handle_info *info,
+                                   unsigned int *kind, unsigned int *slot,
+                                   unsigned int *rights) {
+    if (!process || !info) return 0;
+    unsigned int current = 0;
+    unsigned int allowed = 0;
+    if (info->type == ZX_HANDLE_CHANNEL) {
+        int channel = channel_handle_slot(process, info->handle);
+        if (channel < 0) return 0;
+        *kind = 1;
+        *slot = (unsigned int)channel;
+        current = process->channel_rights[info->handle - 1];
+        allowed = ZX_RIGHT_CHANNEL;
+    } else if (info->type == ZX_HANDLE_PIPE) {
+        unsigned int pipe_slot = 0;
+        int write_end = 0;
+        if (!pipe_handle_decode(process, info->handle, &pipe_slot,
+                                &write_end))
+            return 0;
+        *kind = write_end ? 3u : 2u;
+        *slot = pipe_slot;
+        current = process->pipe_rights[info->handle - 1];
+        allowed = ZX_RIGHT_READ | ZX_RIGHT_WRITE | ZX_RIGHT_WAIT;
+    } else if (info->type == ZX_HANDLE_SHM) {
+        int shm = shm_handle_slot(process, info->handle);
+        if (shm < 0) return 0;
+        *kind = 4;
+        *slot = (unsigned int)shm;
+        current = process->shm_rights[info->handle - 1];
+        allowed = ZX_RIGHT_SHM;
+    } else {
+        return 0;
+    }
+    unsigned int requested = info->rights ? info->rights : current;
+    if ((requested & ~allowed) != 0 || (requested & ~current) != 0)
+        return 0;
+    *rights = requested;
+    return 1;
+}
+
+static int channel_send_handle(zx_process *process, int channel_handle,
+                               zx_u64 message, unsigned int length,
+                               zx_u64 info_pointer) {
+    if (!process || length == 0 || length > ZX_CHANNEL_MESSAGE_MAX)
+        return 0;
+    int target = channel_handle_slot(process, channel_handle);
+    if (target < 0) return 0;
+    if ((channel_handle_rights(process, channel_handle) & ZX_RIGHT_SEND) == 0)
+        return 0;
+    if (!process_user_range_mapped(message, length)) return 0;
+    if (!info_pointer ||
+        !process_user_range_mapped(info_pointer, sizeof(zx_handle_info)))
+        return 0;
+    zx_handle_info info = *(const zx_handle_info *)info_pointer;
+    unsigned int kind = 0;
+    unsigned int slot = 0;
+    unsigned int rights = 0;
+    if (!channel_transfer_source(process, &info, &kind, &slot, &rights))
+        return 0;
+    zx_channel *channel = &channels[target];
+    if (channel->count >= ZX_CHANNEL_MESSAGES) return 0;
+    if (kind == 1 &&
+        channel_reaches(slot, (unsigned int)target, 0))
+        return 0;
+    if (kind == 1) {
+        ++channels[slot].refcount;
+    } else if (kind == 2) {
+        ++pipes[slot].read_refs;
+    } else if (kind == 3) {
+        ++pipes[slot].write_refs;
+    } else {
+        ++shm_objects[slot].refcount;
+    }
+    unsigned int tail =
+        (channel->head + channel->count) % ZX_CHANNEL_MESSAGES;
+    const unsigned char *source = (const unsigned char *)message;
+    for (unsigned int i = 0; i < length; ++i)
+        channel->messages[tail][i] = source[i];
+    channel->lengths[tail] = length;
+    channel->handle_kinds[tail] = (unsigned char)kind;
+    channel->handle_slots[tail] = (unsigned char)slot;
+    channel->handle_rights[tail] = (unsigned char)rights;
+    ++channel->count;
+    channel_wake_waiters((unsigned int)target, 1);
+    audit_event(ZX_AUDIT_HANDLE_TRANSFER, process->pid,
+                ((zx_u64)info.type << 32) |
+                ((zx_u64)info.handle << 16) |
+                (zx_u64)rights);
+    return 1;
+}
+
+static int channel_receive_handle(zx_process *process, int channel_handle,
+                                  zx_u64 message, unsigned int capacity,
+                                  zx_u64 info_pointer) {
+    if (!process || capacity == 0 ||
+        !info_pointer ||
+        !process_user_range_writable(info_pointer, sizeof(zx_handle_info)))
+        return -1;
+    int target = channel_handle_slot(process, channel_handle);
+    if (target < 0) return -1;
+    if ((channel_handle_rights(process, channel_handle) &
+         ZX_RIGHT_RECEIVE) == 0)
+        return -1;
+    zx_channel *channel = &channels[target];
+    zx_handle_info out = {0, 0, 0};
+    if (channel->count == 0) {
+        *(zx_handle_info *)info_pointer = out;
+        return 0;
+    }
+    unsigned int head = channel->head;
+    unsigned int length = channel->lengths[head];
+    if (length > capacity) return -1;
+    if (!process_user_range_writable(message, length)) return -1;
+    unsigned char kind = channel->handle_kinds[head];
+    if (kind != 0) {
+        unsigned int slot = channel->handle_slots[head];
+        int local = -1;
+        if (kind == 1) {
+            for (unsigned int i = 0; i < ZX_CHANNEL_HANDLE_LIMIT; ++i)
+                if (!process->channel_handles[i]) {
+                    local = (int)i;
+                    break;
+                }
+            if (local < 0) return -1;
+            process->channel_handles[local] = (unsigned char)(slot + 1);
+            process->channel_rights[local] = channel->handle_rights[head];
+            out.type = ZX_HANDLE_CHANNEL;
+        } else if (kind == 2 || kind == 3) {
+            unsigned char value = (unsigned char)(
+                kind == 3 ? (0x80u | (slot + 1)) : (slot + 1));
+            int handle_number = pipe_alloc_handle(process, value);
+            if (handle_number < 0) return -1;
+            local = handle_number - 1;
+            process->pipe_rights[local] = channel->handle_rights[head];
+            out.type = ZX_HANDLE_PIPE;
+        } else {
+            for (unsigned int i = 0; i < ZX_SHM_HANDLE_LIMIT; ++i)
+                if (!process->shm_handles[i]) {
+                    local = (int)i;
+                    break;
+                }
+            if (local < 0) return -1;
+            process->shm_handles[local] = (unsigned char)(slot + 1);
+            process->shm_map_start[local] = 0;
+            process->shm_map_pages[local] = 0;
+            process->shm_rights[local] = channel->handle_rights[head];
+            out.type = ZX_HANDLE_SHM;
+        }
+        out.handle = local + 1;
+        out.rights = channel->handle_rights[head];
+    }
+    unsigned char *destination = (unsigned char *)message;
+    for (unsigned int i = 0; i < length; ++i)
+        destination[i] = channel->messages[head][i];
+    channel->handle_kinds[head] = 0;
+    channel->handle_slots[head] = 0;
+    channel->handle_rights[head] = 0;
+    channel->head = (head + 1) % ZX_CHANNEL_MESSAGES;
+    --channel->count;
+    *(zx_handle_info *)info_pointer = out;
     return (int)length;
 }
 
@@ -908,6 +1553,7 @@ static int channel_close(zx_process *process, int handle) {
     unsigned char value = process->channel_handles[handle - 1];
     if (!value || value > ZX_CHANNEL_LIMIT) return 0;
     process->channel_handles[handle - 1] = 0;
+    process->channel_rights[handle - 1] = 0;
     channel_release((unsigned int)(value - 1));
     return 1;
 }
@@ -958,10 +1604,30 @@ static int process_create(const char *path, unsigned int *slot_out,
     process->user_stack_top = 0;
     process->wait_channel = -1;
     process->wait_channel_mask = 0;
+    process->wait_pipe = -1;
+    process->wait_pipe_write = 0;
+    if (current_process >= 0 && current_process < ZX_PROCESS_LIMIT) {
+        process->capabilities = processes[current_process].child_capabilities;
+    } else {
+        process->capabilities = ZX_CAP_ALL;
+    }
+    process->child_capabilities = process->capabilities;
     for (unsigned int i = 0; i < ZX_HEAP_BITMAP_WORDS; ++i)
         process->heap_bitmap[i] = 0;
-    for (unsigned int i = 0; i < ZX_CHANNEL_HANDLE_LIMIT; ++i)
+    for (unsigned int i = 0; i < ZX_CHANNEL_HANDLE_LIMIT; ++i) {
         process->channel_handles[i] = 0;
+        process->channel_rights[i] = 0;
+    }
+    for (unsigned int i = 0; i < ZX_PIPE_HANDLE_LIMIT; ++i) {
+        process->pipe_handles[i] = 0;
+        process->pipe_rights[i] = 0;
+    }
+    for (unsigned int i = 0; i < ZX_SHM_HANDLE_LIMIT; ++i) {
+        process->shm_handles[i] = 0;
+        process->shm_map_start[i] = 0;
+        process->shm_map_pages[i] = 0;
+        process->shm_rights[i] = 0;
+    }
     process->arguments_length = 0;
     process->environment_length = 0;
     unsigned int path_length = 0;
@@ -1077,8 +1743,11 @@ static int process_create(const char *path, unsigned int *slot_out,
     process->pid = next_process_pid++;
     if (next_process_pid == 0) next_process_pid = 1;
     process_inherit_channels(process);
+    process_inherit_pipes(process);
+    process_inherit_shm(process);
     process->state = ZX_PROCESS_READY;
     copy_kernel_string(process->name, sizeof(process->name), path);
+    audit_event(ZX_AUDIT_PROCESS_SPAWN, process->pid, process->parent_pid);
     if (slot_out != 0) *slot_out = slot;
     return (int)slot;
 }
@@ -1336,6 +2005,8 @@ zx_u64 scheduler_tick(zx_u64 frame_pointer) {
             processes[i].state = ZX_PROCESS_READY;
             processes[i].wait_channel = -1;
             processes[i].wait_channel_mask = 0;
+            processes[i].wait_pipe = -1;
+            processes[i].wait_pipe_write = 0;
         }
 
     if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT) {
@@ -2302,8 +2973,78 @@ static void app_update_input_cursor(void) {
     app_refresh_input();
 }
 
+static unsigned int capability_required(zx_u64 number) {
+    switch (number) {
+    case ZX_SYS_READ_FILE:
+    case ZX_SYS_WRITE_FILE:
+    case ZX_SYS_LIST_DIR:
+    case ZX_SYS_GET_CWD:
+    case ZX_SYS_COPY_FILE:
+    case ZX_SYS_MOVE_FILE:
+    case ZX_SYS_MAKE_DIRECTORY:
+    case ZX_SYS_DELETE_PATH:
+    case ZX_SYS_FM_SAVE:
+    case ZX_SYS_FM_RESTORE:
+    case ZX_SYS_RENAME_PATH:
+    case ZX_SYS_DISK_SPACE:
+    case ZX_SYS_SSH_HOSTKEY:
+    case ZX_SYS_SSH_PASSWORD:
+    case ZX_SYS_SSH_AUTHORIZED_KEY:
+    case ZX_SYS_REPLACE_FILE:
+    case ZX_SYS_SET_FILE_METADATA:
+    case ZX_SYS_GFX_LOAD_SCREEN:
+    case ZX_SYS_FILE_OPEN:
+    case ZX_SYS_FILE_READ:
+    case ZX_SYS_FILE_WRITE:
+    case ZX_SYS_FILE_SEEK:
+    case ZX_SYS_FILE_CLOSE:
+    case ZX_SYS_COPY_FILE_OVERWRITE:
+    case ZX_SYS_MOVE_FILE_OVERWRITE:
+    case ZX_SYS_FILE_RESIZE:
+        return ZX_CAP_FS;
+    case ZX_SYS_BASIC_OPEN:
+    case ZX_SYS_SPECTRUM_OPEN:
+    case ZX_SYS_PLAYWAV_OPEN:
+        return ZX_CAP_ALL;
+    case ZX_SYS_NET_POLL:
+    case ZX_SYS_NET_LISTEN:
+    case ZX_SYS_NET_ACCEPT:
+    case ZX_SYS_NET_RECEIVE:
+    case ZX_SYS_NET_SEND:
+    case ZX_SYS_NET_CLOSE:
+    case ZX_SYS_NET_ACCEPT_CONNECTION:
+    case ZX_SYS_NET_RECEIVE_CONNECTION:
+    case ZX_SYS_NET_SEND_CONNECTION:
+    case ZX_SYS_NET_CLOSE_CONNECTION:
+    case ZX_SYS_NET_CONNECT:
+    case ZX_SYS_NET_UNLISTEN:
+    case ZX_SYS_NET_ACCEPT_CONNECTION_ON:
+    case ZX_SYS_NET_LISTEN_DYNAMIC:
+    case ZX_SYS_DNS_RESOLVE:
+    case ZX_SYS_NET_PING:
+    case ZX_SYS_NET_CONFIG:
+        return ZX_CAP_NET;
+    case ZX_SYS_SPAWN:
+    case ZX_SYS_SPAWN_PTY:
+    case ZX_SYS_SPAWN_ARGS:
+    case ZX_SYS_SPAWN_PTY_ARGS:
+    case ZX_SYS_KILL:
+    case ZX_SYS_SET_PRIORITY:
+        return ZX_CAP_PROC;
+    case ZX_SYS_AUDIT_READ:
+        return ZX_CAP_AUDIT;
+    default:
+        return 0;
+    }
+}
+
 zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
                         zx_u64 argument3, zx_u64 argument4) {
+    unsigned int capability = capability_required(number);
+    if (capability && current_process >= 0 &&
+        current_process < ZX_PROCESS_LIMIT &&
+        (processes[current_process].capabilities & capability) != capability)
+        return (zx_u64)-1;
     if (current_process >= 0 && current_process < ZX_PROCESS_LIMIT &&
         processes[current_process].terminal_handle) {
         if (number == ZX_SYS_CONSOLE_CLEAR) {
@@ -2636,6 +3377,8 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         zx_process *process = &processes[current_process];
         process->wait_channel = -1;
         process->wait_channel_mask = 0;
+        process->wait_pipe = -1;
+        process->wait_pipe_write = 0;
         process->wake_tick = timer_ticks() + argument1;
         process->state = ZX_PROCESS_SLEEPING;
         return 0;
@@ -2803,6 +3546,28 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
                                        (int)argument1, argument2,
                                        (unsigned int)argument3);
     }
+    if (number == ZX_SYS_CHANNEL_SEND_HANDLE) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || argument1 > ZX_CHANNEL_HANDLE_LIMIT ||
+            argument2 == 0 || argument3 == 0 ||
+            argument3 > ZX_CHANNEL_MESSAGE_MAX || argument4 == 0)
+            return (zx_u64)-1;
+        return channel_send_handle(&processes[current_process],
+                                   (int)argument1, argument2,
+                                   (unsigned int)argument3, argument4) ?
+            0 : (zx_u64)-1;
+    }
+    if (number == ZX_SYS_CHANNEL_RECEIVE_HANDLE) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || argument1 > ZX_CHANNEL_HANDLE_LIMIT ||
+            argument2 == 0 || argument3 == 0 ||
+            argument3 > 0x7fffffffULL || argument4 == 0)
+            return (zx_u64)-1;
+        return (zx_u64)channel_receive_handle(&processes[current_process],
+                                               (int)argument1, argument2,
+                                               (unsigned int)argument3,
+                                               argument4);
+    }
     if (number == ZX_SYS_CHANNEL_CLOSE) {
         if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
             argument1 == 0 || argument1 > ZX_CHANNEL_HANDLE_LIMIT)
@@ -2819,10 +3584,14 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         zx_process *process = &processes[current_process];
         int slot = channel_handle_slot(process, (int)argument1);
         if (slot < 0) return (zx_u64)-1;
+        if ((process->channel_rights[argument1 - 1] & ZX_RIGHT_WAIT) == 0)
+            return (zx_u64)-1;
         if (channels[slot].count > 0) return 1;
         if (argument2 == 0) return 0;
         process->wait_channel = slot;
         process->wait_channel_mask = 0;
+        process->wait_pipe = -1;
+        process->wait_pipe_write = 0;
         process->wake_tick = argument2 == ZX_CHANNEL_WAIT_FOREVER ?
             ~0ULL : timer_ticks() + argument2;
         process->state = ZX_PROCESS_SLEEPING;
@@ -2850,11 +3619,195 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         if (argument2 == 0) return 0;
         process->wait_channel = -1;
         process->wait_channel_mask = mask;
+        process->wait_pipe = -1;
+        process->wait_pipe_write = 0;
         process->wake_tick = argument2 == ZX_CHANNEL_WAIT_FOREVER ?
             ~0ULL : timer_ticks() + argument2;
         process->state = ZX_PROCESS_SLEEPING;
         syscall_schedule_pending = 1;
         return 0;
+    }
+    if (number == ZX_SYS_PIPE_CREATE) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 ||
+            !process_user_range_writable(argument1, 2 * sizeof(int)))
+            return (zx_u64)-1;
+        int read_handle = 0;
+        int write_handle = 0;
+        if (!pipe_create(&processes[current_process], &read_handle,
+                         &write_handle))
+            return (zx_u64)-1;
+        int *handles = (int *)argument1;
+        handles[0] = read_handle;
+        handles[1] = write_handle;
+        return 0;
+    }
+    if (number == ZX_SYS_PIPE_READ) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || argument1 > ZX_PIPE_HANDLE_LIMIT ||
+            argument2 == 0 || argument3 == 0 ||
+            argument3 > 0x7fffffffULL)
+            return (zx_u64)-1;
+        return (zx_u64)pipe_read(&processes[current_process],
+                                 (int)argument1, argument2,
+                                 (unsigned int)argument3);
+    }
+    if (number == ZX_SYS_PIPE_WRITE) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || argument1 > ZX_PIPE_HANDLE_LIMIT ||
+            argument2 == 0 || argument3 == 0 ||
+            argument3 > 0x7fffffffULL)
+            return (zx_u64)-1;
+        return (zx_u64)pipe_write(&processes[current_process],
+                                  (int)argument1, argument2,
+                                  (unsigned int)argument3);
+    }
+    if (number == ZX_SYS_PIPE_CLOSE) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || argument1 > ZX_PIPE_HANDLE_LIMIT)
+            return (zx_u64)-1;
+        return pipe_close(&processes[current_process], (int)argument1) ?
+            0 : (zx_u64)-1;
+    }
+    if (number == ZX_SYS_PIPE_WAIT) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || argument1 > ZX_PIPE_HANDLE_LIMIT ||
+            (argument2 > 360000ULL &&
+             argument2 != ZX_PIPE_WAIT_FOREVER))
+            return (zx_u64)-1;
+        zx_process *process = &processes[current_process];
+        unsigned int slot = 0;
+        int write_end = 0;
+        if (!pipe_handle_decode(process, (int)argument1, &slot, &write_end))
+            return (zx_u64)-1;
+        if ((process->pipe_rights[argument1 - 1] & ZX_RIGHT_WAIT) == 0)
+            return (zx_u64)-1;
+        zx_pipe *pipe = &pipes[slot];
+        if (write_end) {
+            if (pipe->read_refs == 0) return (zx_u64)-1;
+            if (pipe->count < ZX_PIPE_BUFFER_MAX) return 1;
+        } else {
+            if (pipe->count > 0 || pipe->write_refs == 0) return 1;
+        }
+        if (argument2 == 0) return 0;
+        process->wait_channel = -1;
+        process->wait_channel_mask = 0;
+        process->wait_pipe = (int)slot;
+        process->wait_pipe_write = (unsigned char)(write_end != 0);
+        process->wake_tick = argument2 == ZX_PIPE_WAIT_FOREVER ?
+            ~0ULL : timer_ticks() + argument2;
+        process->state = ZX_PROCESS_SLEEPING;
+        syscall_schedule_pending = 1;
+        return 0;
+    }
+    if (number == ZX_SYS_SHM_CREATE) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || argument1 > ZX_SHM_MAX_SIZE)
+            return (zx_u64)-1;
+        int handle = shm_create(&processes[current_process], argument1);
+        return handle > 0 ? (zx_u64)handle : (zx_u64)-1;
+    }
+    if (number == ZX_SYS_SHM_MAP) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || argument1 > ZX_SHM_HANDLE_LIMIT)
+            return 0;
+        return (zx_u64)shm_map(&processes[current_process], (int)argument1);
+    }
+    if (number == ZX_SYS_SHM_UNMAP) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || argument1 > ZX_SHM_HANDLE_LIMIT)
+            return (zx_u64)-1;
+        return shm_unmap(&processes[current_process], (int)argument1) ?
+            0 : (zx_u64)-1;
+    }
+    if (number == ZX_SYS_SHM_CLOSE) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || argument1 > ZX_SHM_HANDLE_LIMIT)
+            return (zx_u64)-1;
+        return shm_close(&processes[current_process], (int)argument1) ?
+            0 : (zx_u64)-1;
+    }
+    if (number == ZX_SYS_GET_CAPABILITIES) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT)
+            return (zx_u64)-1;
+        return processes[current_process].capabilities;
+    }
+    if (number == ZX_SYS_DROP_CAPABILITY) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            (argument1 & ~(zx_u64)ZX_CAP_ALL) != 0)
+            return (zx_u64)-1;
+        zx_process *process = &processes[current_process];
+        process->capabilities &= ~(unsigned int)argument1;
+        process->child_capabilities &= process->capabilities;
+        audit_event(ZX_AUDIT_CAPABILITY_DROP, process->pid, argument1);
+        return 0;
+    }
+    if (number == ZX_SYS_SET_CHILD_CAPABILITIES) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            (argument1 & ~(zx_u64)ZX_CAP_ALL) != 0)
+            return (zx_u64)-1;
+        zx_process *process = &processes[current_process];
+        unsigned int mask = (unsigned int)argument1;
+        if ((mask & ~process->capabilities) != 0) return (zx_u64)-1;
+        process->child_capabilities = mask;
+        audit_event(ZX_AUDIT_CHILD_CAPABILITIES, process->pid,
+                    (zx_u64)mask);
+        return 0;
+    }
+    if (number == ZX_SYS_HANDLE_RESTRICT) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument2 == 0 || argument2 > ZX_SHM_HANDLE_LIMIT ||
+            (argument3 & ~(zx_u64)0xff) != 0)
+            return (zx_u64)-1;
+        zx_process *process = &processes[current_process];
+        int handle = (int)argument2;
+        unsigned char *rights = 0;
+        unsigned int allowed = 0;
+        if (argument1 == ZX_HANDLE_CHANNEL) {
+            if (channel_handle_slot(process, handle) < 0)
+                return (zx_u64)-1;
+            rights = &process->channel_rights[handle - 1];
+            allowed = ZX_RIGHT_CHANNEL;
+        } else if (argument1 == ZX_HANDLE_PIPE) {
+            unsigned int slot = 0;
+            int write_end = 0;
+            if (!pipe_handle_decode(process, handle, &slot, &write_end))
+                return (zx_u64)-1;
+            rights = &process->pipe_rights[handle - 1];
+            allowed = ZX_RIGHT_READ | ZX_RIGHT_WRITE | ZX_RIGHT_WAIT;
+        } else if (argument1 == ZX_HANDLE_SHM) {
+            if (shm_handle_slot(process, handle) < 0)
+                return (zx_u64)-1;
+            rights = &process->shm_rights[handle - 1];
+            allowed = ZX_RIGHT_SHM;
+        } else {
+            return (zx_u64)-1;
+        }
+        if ((argument3 & ~(zx_u64)allowed) != 0 ||
+            (argument3 & ~(zx_u64)(*rights)) != 0)
+            return (zx_u64)-1;
+        *rights = (unsigned char)argument3;
+        audit_event(ZX_AUDIT_HANDLE_RESTRICT, process->pid,
+                    ((zx_u64)argument1 << 32) |
+                    ((zx_u64)handle << 16) |
+                    (zx_u64)argument3);
+        return 0;
+    }
+    if (number == ZX_SYS_AUDIT_READ) {
+        if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT ||
+            argument1 == 0 || argument2 == 0 ||
+            argument2 > ZX_AUDIT_CAPACITY ||
+            !process_user_range_writable(
+                argument1, argument2 * (zx_u64)sizeof(zx_audit_entry)))
+            return (zx_u64)-1;
+        unsigned int capacity = (unsigned int)argument2;
+        unsigned int count = audit_count < capacity ? audit_count : capacity;
+        zx_audit_entry *output = (zx_audit_entry *)argument1;
+        for (unsigned int i = 0; i < count; ++i)
+            output[i] = audit_ring[(audit_head + i) % ZX_AUDIT_CAPACITY];
+        audit_head = (audit_head + count) % ZX_AUDIT_CAPACITY;
+        audit_count -= count;
+        return count;
     }
     if (number == ZX_SYS_PTY_CREATE) {
         if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT)

@@ -18,6 +18,7 @@ KERNEL_FAT_OBJ := $(BUILD_DIR)/fat16.o
 KERNEL_UNICODE_OBJ := $(BUILD_DIR)/unicode-fold.o
 KERNEL_NET_OBJ := $(BUILD_DIR)/net.o
 KERNEL_ACPI_OBJ := $(BUILD_DIR)/acpi.o
+KERNEL_OBJECTS := $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_AC97_OBJ) $(KERNEL_ACPI_OBJ) $(KERNEL_FAT_OBJ) $(KERNEL_UNICODE_OBJ) $(BUILD_DIR)/vfs.o $(KERNEL_NET_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(KERNEL_OBJ)
 DISK_IMAGE := $(BUILD_DIR)/ZXFusion.img
 APP_HELLO := $(BUILD_DIR)/HELLO.ELF
 APP_BASIC := $(BUILD_DIR)/BASIC.ELF
@@ -35,6 +36,12 @@ APP_PRIOTEST := $(BUILD_DIR)/PRIOTEST.ELF
 APP_PTYTEST := $(BUILD_DIR)/PTYTEST.ELF
 APP_HEAPTEST := $(BUILD_DIR)/HEAPTEST.ELF
 APP_IPCTEST := $(BUILD_DIR)/IPCTEST.ELF
+APP_PIPETEST := $(BUILD_DIR)/PIPETEST.ELF
+APP_SHMTEST := $(BUILD_DIR)/SHMTEST.ELF
+APP_CAPTEST := $(BUILD_DIR)/CAPTEST.ELF
+APP_RTTEST := $(BUILD_DIR)/RTTEST.ELF
+APP_XFRTEST := $(BUILD_DIR)/XFRTEST.ELF
+APP_AUDTEST := $(BUILD_DIR)/AUDTEST.ELF
 APP_ASLRTEST := $(BUILD_DIR)/ASLRTEST.ELF
 APP_SSPTEST := $(BUILD_DIR)/SSPTEST.ELF
 OGG_TREMOR_SRCS := block.c codebook.c floor0.c floor1.c info.c mapping0.c \
@@ -67,7 +74,7 @@ USER_SSH_AESGCM_OBJ := $(BUILD_DIR)/ssh-aesgcm-user.o
 
 all: image
 
-image: crypto $(EFI_APP) $(KERNEL_BIN) $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_SSHD) $(APP_ZX48) $(APP_PLAYWAV) $(APP_ARGS) $(APP_SLOTS) $(APP_WAITTEST) $(APP_PRIOTEST) $(APP_PTYTEST) $(APP_HEAPTEST) $(APP_IPCTEST) $(APP_ASLRTEST) $(APP_SSPTEST)
+image: crypto $(EFI_APP) $(KERNEL_BIN) $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_SSHD) $(APP_ZX48) $(APP_PLAYWAV) $(APP_ARGS) $(APP_SLOTS) $(APP_WAITTEST) $(APP_PRIOTEST) $(APP_PTYTEST) $(APP_HEAPTEST) $(APP_IPCTEST) $(APP_PIPETEST) $(APP_SHMTEST) $(APP_CAPTEST) $(APP_RTTEST) $(APP_XFRTEST) $(APP_AUDTEST) $(APP_ASLRTEST) $(APP_SSPTEST)
 	python3 scripts/make-z80-demo.py
 	python3 scripts/make-zx48-plus3-demo.py
 	python3 scripts/make-zx48-16k-demo.py
@@ -422,6 +429,42 @@ $(BUILD_DIR)/ipctest-user.o: src/user/ipctest.c src/user/include/zxos.h src/abi/
 		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
+$(BUILD_DIR)/pipetest-user.o: src/user/pipetest.c src/user/include/zxos.h src/abi/syscall.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
+
+$(BUILD_DIR)/shmtst-user.o: src/user/shmtst.c src/user/include/zxos.h src/abi/syscall.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
+
+$(BUILD_DIR)/captest-user.o: src/user/captest.c src/user/include/zxos.h src/abi/syscall.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
+
+$(BUILD_DIR)/rttest-user.o: src/user/rttest.c src/user/include/zxos.h src/abi/syscall.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
+
+$(BUILD_DIR)/xfrtest-user.o: src/user/xfrtest.c src/user/include/zxos.h src/abi/syscall.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
+
+$(BUILD_DIR)/audittest-user.o: src/user/audittest.c src/user/include/zxos.h src/abi/syscall.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
+
 $(BUILD_DIR)/aslrtest-user.o: src/user/aslrtest.c src/user/include/zxos.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
@@ -604,6 +647,24 @@ $(APP_HEAPTEST): $(BUILD_DIR)/heaptest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL
 $(APP_IPCTEST): $(BUILD_DIR)/ipctest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
 	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/ipctest-user.o
 
+$(APP_PIPETEST): $(BUILD_DIR)/pipetest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/pipetest-user.o
+
+$(APP_SHMTEST): $(BUILD_DIR)/shmtst-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/shmtst-user.o
+
+$(APP_CAPTEST): $(BUILD_DIR)/captest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/captest-user.o
+
+$(APP_RTTEST): $(BUILD_DIR)/rttest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/rttest-user.o
+
+$(APP_XFRTEST): $(BUILD_DIR)/xfrtest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/xfrtest-user.o
+
+$(APP_AUDTEST): $(BUILD_DIR)/audittest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/audittest-user.o
+
 $(APP_ASLRTEST): $(BUILD_DIR)/aslrtest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
 	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/aslrtest-user.o
 
@@ -750,9 +811,8 @@ $(KERNEL_ACPI_OBJ): src/kernel/acpi.c src/kernel/acpi.h
 		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
 
-$(KERNEL_BIN): $(KERNEL_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_AC97_OBJ) $(KERNEL_ACPI_OBJ) $(KERNEL_FAT_OBJ) $(KERNEL_UNICODE_OBJ) $(BUILD_DIR)/vfs.o $(KERNEL_NET_OBJ) src/kernel/kernel.ld
-	$(LD_LLD) -T src/kernel/kernel.ld -nostdlib -o $(KERNEL_ELF) \
-		$(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_AC97_OBJ) $(KERNEL_ACPI_OBJ) $(KERNEL_FAT_OBJ) $(KERNEL_UNICODE_OBJ) $(BUILD_DIR)/vfs.o $(KERNEL_NET_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(KERNEL_OBJ)
+$(KERNEL_BIN): $(KERNEL_OBJECTS) src/kernel/kernel.ld
+	$(LD_LLD) -T src/kernel/kernel.ld -nostdlib -o $(KERNEL_ELF) $(KERNEL_OBJECTS)
 	$(LLVM_OBJCOPY) -O binary $(KERNEL_ELF) $@
 
 $(EFI_APP): $(BUILD_DIR)/uefi.obj
@@ -765,7 +825,7 @@ run: image
 
 clean:
 	rm -f $(ZX48_LOG_OBJ) $(BUILD_DIR)/vfs.o $(BUILD_DIR)/playwav-user.o $(OGG_OBJS) $(BUILD_DIR)/host-oggdecode
-	rm -f $(BUILD_DIR)/uefi.obj $(KERNEL_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(BUILD_DIR)/hello-user.o $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/draw-user.o $(BUILD_DIR)/mc-user.o $(BUILD_DIR)/MC.ELF $(BUILD_DIR)/zxfm-user.o $(BUILD_DIR)/stc-player-user.o $(BUILD_DIR)/ay-mixer-user.o $(BUILD_DIR)/protect-user.o $(BUILD_DIR)/process-demo-user.o $(BUILD_DIR)/args-user.o $(BUILD_DIR)/slots-user.o $(BUILD_DIR)/waittest-user.o $(BUILD_DIR)/priotest-user.o $(BUILD_DIR)/ptytest-user.o $(BUILD_DIR)/heaptest-user.o $(BUILD_DIR)/ipctest-user.o $(BUILD_DIR)/aslrtest-user.o $(BUILD_DIR)/ssptest-user.o $(BUILD_DIR)/sshd-user.o $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(ZX48_FDC_OBJ) $(BUILD_DIR)/beeper-mixer-user.o $(BUILD_DIR)/z80-core-user.o $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_ARGS) $(APP_SLOTS) $(APP_WAITTEST) $(APP_PRIOTEST) $(APP_PTYTEST) $(APP_HEAPTEST) $(APP_IPCTEST) $(APP_ASLRTEST) $(APP_SSPTEST) $(APP_SSHD) $(APP_ZX48) $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_ACPI_OBJ) $(KERNEL_FAT_OBJ) \
+	rm -f $(BUILD_DIR)/uefi.obj $(KERNEL_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(BUILD_DIR)/hello-user.o $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/draw-user.o $(BUILD_DIR)/mc-user.o $(BUILD_DIR)/MC.ELF $(BUILD_DIR)/zxfm-user.o $(BUILD_DIR)/stc-player-user.o $(BUILD_DIR)/ay-mixer-user.o $(BUILD_DIR)/protect-user.o $(BUILD_DIR)/process-demo-user.o $(BUILD_DIR)/args-user.o $(BUILD_DIR)/slots-user.o $(BUILD_DIR)/waittest-user.o $(BUILD_DIR)/priotest-user.o $(BUILD_DIR)/ptytest-user.o $(BUILD_DIR)/heaptest-user.o $(BUILD_DIR)/ipctest-user.o $(BUILD_DIR)/pipetest-user.o $(BUILD_DIR)/shmtst-user.o $(BUILD_DIR)/captest-user.o $(BUILD_DIR)/rttest-user.o $(BUILD_DIR)/xfrtest-user.o $(BUILD_DIR)/audittest-user.o $(BUILD_DIR)/aslrtest-user.o $(BUILD_DIR)/ssptest-user.o $(BUILD_DIR)/sshd-user.o $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(ZX48_FDC_OBJ) $(BUILD_DIR)/beeper-mixer-user.o $(BUILD_DIR)/z80-core-user.o $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_ARGS) $(APP_SLOTS) $(APP_WAITTEST) $(APP_PRIOTEST) $(APP_PTYTEST) $(APP_HEAPTEST) $(APP_IPCTEST) $(APP_PIPETEST) $(APP_SHMTEST) $(APP_CAPTEST) $(APP_RTTEST) $(APP_XFRTEST) $(APP_AUDTEST) $(APP_ASLRTEST) $(APP_SSPTEST) $(APP_SSHD) $(APP_ZX48) $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_ACPI_OBJ) $(KERNEL_FAT_OBJ) \
 		$(KERNEL_ELF) $(KERNEL_BIN) $(EFI_APP) $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(USER_SHA256_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_AESGCM_OBJ) $(USER_SSH_AESGCM_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) $(KERNEL_NET_OBJ)
 
 $(BUILD_DIR)/vfs.o: src/kernel/vfs.c src/kernel/vfs.h src/kernel/fat16.h src/abi/syscall.h

@@ -153,6 +153,64 @@
 #define ZX_CHANNEL_WAIT_FOREVER 0xffffffffffffffffULL
 #define ZX_SYS_CHANNEL_SELECT 115
 #define ZX_SYS_CHANNEL_WAIT_ANY 116
+#define ZX_SYS_PIPE_CREATE 117
+#define ZX_SYS_PIPE_READ 118
+#define ZX_SYS_PIPE_WRITE 119
+#define ZX_SYS_PIPE_CLOSE 120
+#define ZX_PIPE_BUFFER_MAX 4096
+#define ZX_SYS_PIPE_WAIT 121
+#define ZX_PIPE_WAIT_FOREVER 0xffffffffffffffffULL
+#define ZX_SYS_SHM_CREATE 122
+#define ZX_SYS_SHM_MAP 123
+#define ZX_SYS_SHM_UNMAP 124
+#define ZX_SYS_SHM_CLOSE 125
+#define ZX_SYS_GET_CAPABILITIES 126
+#define ZX_SYS_DROP_CAPABILITY 127
+#define ZX_SYS_SET_CHILD_CAPABILITIES 128
+#define ZX_SYS_HANDLE_RESTRICT 129
+#define ZX_SYS_CHANNEL_SEND_HANDLE 130
+#define ZX_SYS_CHANNEL_RECEIVE_HANDLE 131
+#define ZX_SYS_AUDIT_READ 132
+#define ZX_AUDIT_CAPACITY 64u
+#define ZX_AUDIT_PROCESS_SPAWN 1u
+#define ZX_AUDIT_PROCESS_EXIT 2u
+#define ZX_AUDIT_CAPABILITY_DROP 3u
+#define ZX_AUDIT_CHILD_CAPABILITIES 4u
+#define ZX_AUDIT_HANDLE_RESTRICT 5u
+#define ZX_AUDIT_HANDLE_TRANSFER 6u
+#define ZX_RIGHT_READ 0x01u
+#define ZX_RIGHT_WRITE 0x02u
+#define ZX_RIGHT_MAP 0x04u
+#define ZX_RIGHT_WAIT 0x08u
+#define ZX_RIGHT_SEND 0x10u
+#define ZX_RIGHT_RECEIVE 0x20u
+#define ZX_RIGHT_CHANNEL (ZX_RIGHT_SEND | ZX_RIGHT_RECEIVE | ZX_RIGHT_WAIT)
+#define ZX_RIGHT_PIPE_READ (ZX_RIGHT_READ | ZX_RIGHT_WAIT)
+#define ZX_RIGHT_PIPE_WRITE (ZX_RIGHT_WRITE | ZX_RIGHT_WAIT)
+#define ZX_RIGHT_SHM (ZX_RIGHT_MAP | ZX_RIGHT_WRITE)
+#define ZX_HANDLE_CHANNEL 1u
+#define ZX_HANDLE_PIPE 2u
+#define ZX_HANDLE_SHM 3u
+#ifndef __ASSEMBLER__
+typedef struct {
+    unsigned int type;
+    int handle;
+    unsigned int rights;
+} zx_handle_info;
+typedef struct {
+    unsigned long long sequence;
+    unsigned long long tick;
+    unsigned int pid;
+    unsigned int type;
+    unsigned long long value;
+} zx_audit_entry;
+#endif
+#define ZX_CAP_FS 0x1u
+#define ZX_CAP_NET 0x2u
+#define ZX_CAP_PROC 0x4u
+#define ZX_CAP_AUDIT 0x8u
+#define ZX_CAP_ALL (ZX_CAP_FS | ZX_CAP_NET | ZX_CAP_PROC | ZX_CAP_AUDIT)
+#define ZX_SHM_MAX_SIZE 262144
 #define ZX_PRIORITY_MAX 7u
 #define ZX_PROCESS_STATUS_EXITED 0u
 #define ZX_PROCESS_STATUS_KILLED 1u

@@ -144,6 +144,118 @@ zx_channel_wait_any:
     int $0x80
     ret
 
+.global zx_pipe_create
+.type zx_pipe_create, @function
+zx_pipe_create:
+    movq $ZX_SYS_PIPE_CREATE, %rax
+    int $0x80
+    ret
+
+.global zx_pipe_read
+.type zx_pipe_read, @function
+zx_pipe_read:
+    movq $ZX_SYS_PIPE_READ, %rax
+    int $0x80
+    ret
+
+.global zx_pipe_write
+.type zx_pipe_write, @function
+zx_pipe_write:
+    movq $ZX_SYS_PIPE_WRITE, %rax
+    int $0x80
+    ret
+
+.global zx_pipe_close
+.type zx_pipe_close, @function
+zx_pipe_close:
+    movq $ZX_SYS_PIPE_CLOSE, %rax
+    int $0x80
+    ret
+
+.global zx_pipe_wait
+.type zx_pipe_wait, @function
+zx_pipe_wait:
+    movq $ZX_SYS_PIPE_WAIT, %rax
+    int $0x80
+    ret
+
+.global zx_shm_create
+.type zx_shm_create, @function
+zx_shm_create:
+    movq $ZX_SYS_SHM_CREATE, %rax
+    int $0x80
+    ret
+
+.global zx_shm_map
+.type zx_shm_map, @function
+zx_shm_map:
+    movq $ZX_SYS_SHM_MAP, %rax
+    int $0x80
+    ret
+
+.global zx_shm_unmap
+.type zx_shm_unmap, @function
+zx_shm_unmap:
+    movq $ZX_SYS_SHM_UNMAP, %rax
+    int $0x80
+    ret
+
+.global zx_shm_close
+.type zx_shm_close, @function
+zx_shm_close:
+    movq $ZX_SYS_SHM_CLOSE, %rax
+    int $0x80
+    ret
+
+.global zx_capabilities
+.type zx_capabilities, @function
+zx_capabilities:
+    movq $ZX_SYS_GET_CAPABILITIES, %rax
+    int $0x80
+    ret
+
+.global zx_drop_capability
+.type zx_drop_capability, @function
+zx_drop_capability:
+    movq $ZX_SYS_DROP_CAPABILITY, %rax
+    int $0x80
+    ret
+
+.global zx_set_child_capabilities
+.type zx_set_child_capabilities, @function
+zx_set_child_capabilities:
+    movq $ZX_SYS_SET_CHILD_CAPABILITIES, %rax
+    int $0x80
+    ret
+
+.global zx_handle_restrict
+.type zx_handle_restrict, @function
+zx_handle_restrict:
+    movq $ZX_SYS_HANDLE_RESTRICT, %rax
+    int $0x80
+    ret
+
+.global zx_channel_send_handle
+.type zx_channel_send_handle, @function
+zx_channel_send_handle:
+    movq $ZX_SYS_CHANNEL_SEND_HANDLE, %rax
+    int $0x80
+    ret
+
+.global zx_channel_receive_handle
+.type zx_channel_receive_handle, @function
+zx_channel_receive_handle:
+    movq $ZX_SYS_CHANNEL_RECEIVE_HANDLE, %rax
+    int $0x80
+    ret
+
+.global zx_audit_read
+.type zx_audit_read, @function
+zx_audit_read:
+    movq $ZX_SYS_AUDIT_READ, %rax
+    int $0x80
+    ret
+
 .global zx_pty_create
 .type zx_pty_create, @function
 zx_pty_create:

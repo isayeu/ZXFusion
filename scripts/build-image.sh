@@ -23,6 +23,12 @@ APP_PRIOTEST="$BUILD_DIR/PRIOTEST.ELF"
 APP_PTYTEST="$BUILD_DIR/PTYTEST.ELF"
 APP_HEAPTEST="$BUILD_DIR/HEAPTEST.ELF"
 APP_IPCTEST="$BUILD_DIR/IPCTEST.ELF"
+APP_PIPETEST="$BUILD_DIR/PIPETEST.ELF"
+APP_SHMTEST="$BUILD_DIR/SHMTEST.ELF"
+APP_CAPTEST="$BUILD_DIR/CAPTEST.ELF"
+APP_RTTEST="$BUILD_DIR/RTTEST.ELF"
+APP_XFRTEST="$BUILD_DIR/XFRTEST.ELF"
+APP_AUDTEST="$BUILD_DIR/AUDTEST.ELF"
 APP_ASLRTEST="$BUILD_DIR/ASLRTEST.ELF"
 APP_SSPTEST="$BUILD_DIR/SSPTEST.ELF"
 HISTORY_FILE="$BUILD_DIR/SHELL.HST"
@@ -42,7 +48,7 @@ for tool in sfdisk mkfs.fat mmd mcopy flock; do
   fi
 done
 
-if [[ ! -f "$EFI_APP" || ! -f "$KERNEL_BIN" || ! -f "$APP_HELLO" || ! -f "$APP_BASIC" || ! -f "$APP_DRAW" || ! -f "$APP_ZXFM" || ! -f "$APP_PROTECT" || ! -f "$APP_PROCESS_DEMO" || ! -f "$APP_SSHD" || ! -f "$APP_ZX48" || ! -f "$APP_PLAYWAV" || ! -f "$APP_ARGS" || ! -f "$APP_SLOTS" || ! -f "$APP_WAITTEST" || ! -f "$APP_PRIOTEST" || ! -f "$APP_PTYTEST" || ! -f "$APP_HEAPTEST" || ! -f "$APP_IPCTEST" || ! -f "$APP_ASLRTEST" || ! -f "$APP_SSPTEST" || ! -f "$NETWORK_CONFIG_FILE" ]]; then
+if [[ ! -f "$EFI_APP" || ! -f "$KERNEL_BIN" || ! -f "$APP_HELLO" || ! -f "$APP_BASIC" || ! -f "$APP_DRAW" || ! -f "$APP_ZXFM" || ! -f "$APP_PROTECT" || ! -f "$APP_PROCESS_DEMO" || ! -f "$APP_SSHD" || ! -f "$APP_ZX48" || ! -f "$APP_PLAYWAV" || ! -f "$APP_ARGS" || ! -f "$APP_SLOTS" || ! -f "$APP_WAITTEST" || ! -f "$APP_PRIOTEST" || ! -f "$APP_PTYTEST" || ! -f "$APP_HEAPTEST" || ! -f "$APP_IPCTEST" || ! -f "$APP_PIPETEST" || ! -f "$APP_SHMTEST" || ! -f "$APP_CAPTEST" || ! -f "$APP_RTTEST" || ! -f "$APP_XFRTEST" || ! -f "$APP_AUDTEST" || ! -f "$APP_ASLRTEST" || ! -f "$APP_SSPTEST" || ! -f "$NETWORK_CONFIG_FILE" ]]; then
   echo "UEFI loader, kernel or native app images not found; run 'make image' first." >&2
   exit 1
 fi
@@ -251,6 +257,12 @@ mcopy -o -i "$IMAGE_PARTITION" "$APP_PRIOTEST" ::/USR/BIN/PRIOTEST.ELF
 mcopy -o -i "$IMAGE_PARTITION" "$APP_PTYTEST" ::/USR/BIN/PTYTEST.ELF
 mcopy -o -i "$IMAGE_PARTITION" "$APP_HEAPTEST" ::/USR/BIN/HEAPTEST.ELF
 mcopy -o -i "$IMAGE_PARTITION" "$APP_IPCTEST" ::/USR/BIN/IPCTEST.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_PIPETEST" ::/USR/BIN/PIPETEST.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_SHMTEST" ::/USR/BIN/SHMTEST.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_CAPTEST" ::/USR/BIN/CAPTEST.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_RTTEST" ::/USR/BIN/RTTEST.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_XFRTEST" ::/USR/BIN/XFRTEST.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_AUDTEST" ::/USR/BIN/AUDTEST.ELF
 mcopy -o -i "$IMAGE_PARTITION" "$APP_ASLRTEST" ::/USR/BIN/ASLRTEST.ELF
 mcopy -o -i "$IMAGE_PARTITION" "$APP_SSPTEST" ::/USR/BIN/SSPTEST.ELF
 if [[ -f "$SSHD_LOG_FILE" ]]; then

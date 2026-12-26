@@ -60,6 +60,31 @@ int zx_channel_wait(int handle, zx_size_t timeout_ticks);
 int zx_channel_select(unsigned int handle_mask);
 /* Block until any selected handle is ready; returns its bitmask, 0 on timeout. */
 int zx_channel_wait_any(unsigned int handle_mask, zx_size_t timeout_ticks);
+/* One-way byte stream: returns read/write handles in handles[0..1]. */
+int zx_pipe_create(int handles[2]);
+int zx_pipe_read(int handle, void *buffer, zx_size_t capacity);
+int zx_pipe_write(int handle, const void *buffer, zx_size_t length);
+int zx_pipe_close(int handle);
+/* Readiness wait for a read or write endpoint; returns 1, 0 timeout or -1. */
+int zx_pipe_wait(int handle, zx_size_t timeout_ticks);
+/* Shared mappings in the 10.75-11 MiB window; create returns a handle. */
+int zx_shm_create(zx_size_t size);
+void *zx_shm_map(int handle);
+int zx_shm_unmap(int handle);
+int zx_shm_close(int handle);
+/* Per-process capability mask and least-privilege delegation. */
+unsigned int zx_capabilities(void);
+int zx_drop_capability(unsigned int mask);
+int zx_set_child_capabilities(unsigned int mask);
+/* Reduce the rights on one local channel/pipe/shared-memory handle. */
+int zx_handle_restrict(unsigned int type, int handle, unsigned int rights);
+/* Send/receive a message with one attached capability handle. */
+int zx_channel_send_handle(int channel, const void *message, zx_size_t length,
+                           const zx_handle_info *info);
+int zx_channel_receive_handle(int channel, void *message, zx_size_t capacity,
+                              zx_handle_info *info);
+/* Drain up to capacity kernel audit entries; requires ZX_CAP_AUDIT. */
+int zx_audit_read(zx_audit_entry *entries, unsigned int capacity);
 /* Process-owned text terminal: create a PTY, attach a child and exchange bytes. */
 int zx_pty_create(void);
 int zx_spawn_pty(const char *path, unsigned int terminal);

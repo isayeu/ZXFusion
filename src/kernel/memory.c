@@ -16,6 +16,7 @@ typedef unsigned short zx_u16;
 #define PAGE_PRESENT 0x001ULL
 #define PAGE_WRITABLE 0x002ULL
 #define PAGE_LARGE 0x080ULL
+#define PAGE_SHARED 0x200ULL
 
 typedef unsigned char zx_u8;
 typedef struct {
@@ -290,7 +291,8 @@ void paging_address_space_destroy(zx_address_space *space) {
             if ((entry & (PAGE_PRESENT | 0x004ULL)) ==
                 (PAGE_PRESENT | 0x004ULL)) {
                 tables[table][i] = 0;
-                pmm_free_page((void *)(entry & 0x000ffffffffff000ULL));
+                if ((entry & PAGE_SHARED) == 0)
+                    pmm_free_page((void *)(entry & 0x000ffffffffff000ULL));
             }
         }
       }
@@ -331,6 +333,32 @@ int paging_map_user_page(zx_u64 virtual_address, zx_u64 physical_address,
     if (writable) flags |= PAGE_WRITABLE;
     if (paging_nx_enabled && !executable) flags |= NX_BIT;
 
+    table[page_index] = physical_address | flags;
+    zx_u64 cr3;
+    __asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3));
+    __asm__ __volatile__("mov %0, %%cr3" : : "r"(cr3) : "memory");
+    return 1;
+}
+
+int paging_map_shared_user_page(zx_u64 virtual_address,
+                                zx_u64 physical_address, int writable) {
+    if (virtual_address < ZX_USER_SHARED_BOTTOM ||
+        virtual_address >= ZX_USER_SHARED_TOP ||
+        (virtual_address & (PAGE_SIZE - 1)) != 0 ||
+        (physical_address & (PAGE_SIZE - 1)) != 0 ||
+        physical_address < MIN_ALLOC_ADDRESS ||
+        physical_address >= MAX_MAPPED_ADDRESS)
+        return 0;
+    unsigned int page_index;
+    zx_u64 *table = user_table_for(virtual_address, &page_index);
+    if (table == 0) return 0;
+    zx_u64 existing = table[page_index];
+    if ((existing & (PAGE_PRESENT | 0x004ULL)) ==
+        (PAGE_PRESENT | 0x004ULL))
+        return 0;
+    zx_u64 flags = PAGE_PRESENT | 0x004ULL | PAGE_SHARED;
+    if (writable) flags |= PAGE_WRITABLE;
+    if (paging_nx_enabled) flags |= NX_BIT;
     table[page_index] = physical_address | flags;
     zx_u64 cr3;
     __asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3));
