@@ -3,6 +3,12 @@
 
 #include "../boot/bootinfo.h"
 
+/* The 8-12 MiB user window reserves 11-12 MiB for the anonymous heap and a
+   randomized stack window; ELF images must stay below ZX_USER_HEAP_BOTTOM. */
+#define ZX_USER_HEAP_BOTTOM 0x00b00000ULL
+#define ZX_USER_HEAP_TOP    0x00bf0000ULL
+#define ZX_USER_HEAP_PAGES  240u
+
 typedef struct {
     zx_u64 *pml4;
     zx_u64 *pdpt;

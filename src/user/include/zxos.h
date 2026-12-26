@@ -46,7 +46,19 @@ int zx_kill(int pid);
  * child. */
 int zx_set_priority(int pid, int priority);
 int zx_get_priority(int pid);
-/* SSHD-managed text terminal: attach a child process and exchange bytes. */
+/* Page-granular anonymous heap in the reserved 11-12 MiB user region. */
+void *zx_alloc(zx_size_t size);
+int zx_free(void *pointer, zx_size_t size);
+/* Process-owned message channels; handles are inherited by children. */
+int zx_channel_create(void);
+int zx_channel_send(int handle, const void *message, zx_size_t length);
+int zx_channel_receive(int handle, void *message, zx_size_t capacity);
+int zx_channel_close(int handle);
+/* 0 polls, positive values block for that many ticks, FOREVER blocks until data. */
+int zx_channel_wait(int handle, zx_size_t timeout_ticks);
+/* Bits 0..7 map to local handles 1..8; returns the ready subset. */
+int zx_channel_select(unsigned int handle_mask);
+/* Process-owned text terminal: create a PTY, attach a child and exchange bytes. */
 int zx_pty_create(void);
 int zx_spawn_pty(const char *path, unsigned int terminal);
 int zx_spawn_pty_args(const char *path, unsigned int terminal,

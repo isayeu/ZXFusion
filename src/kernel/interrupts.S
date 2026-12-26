@@ -9,6 +9,7 @@
 .extern scheduler_has_live_processes
 .extern scheduler_idle_safe
 .extern smap_active
+.extern syscall_schedule_pending
 
 /* Keep the GPR frame layout stable for the scheduler. Its x87/SSE image lives
    immediately below the frame, aligned to 16 bytes, above all C call frames. */
@@ -255,6 +256,7 @@ syscall_stub:
     movq 104(%rsp), %r8
     movq %rsp, %r12
     SAVE_INTERRUPT_FPU
+    movb $0, syscall_schedule_pending(%rip)
     cmpb $0, smap_active(%rip)
     je 8f
     stac
@@ -265,6 +267,8 @@ syscall_stub:
     clac
 9:
     movq %rax, 112(%r12) /* Save the syscall result in the interrupted user frame. */
+    cmpb $0, syscall_schedule_pending(%rip)
+    jne syscall_schedule_switch
     cmpq $ZX_SYS_EXIT, %r15
     je syscall_schedule_exit
     cmpq $ZX_SYS_YIELD, %r15

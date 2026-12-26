@@ -32,6 +32,11 @@ APP_ARGS := $(BUILD_DIR)/ARGS.ELF
 APP_SLOTS := $(BUILD_DIR)/SLOTS.ELF
 APP_WAITTEST := $(BUILD_DIR)/WAITTEST.ELF
 APP_PRIOTEST := $(BUILD_DIR)/PRIOTEST.ELF
+APP_PTYTEST := $(BUILD_DIR)/PTYTEST.ELF
+APP_HEAPTEST := $(BUILD_DIR)/HEAPTEST.ELF
+APP_IPCTEST := $(BUILD_DIR)/IPCTEST.ELF
+APP_ASLRTEST := $(BUILD_DIR)/ASLRTEST.ELF
+APP_SSPTEST := $(BUILD_DIR)/SSPTEST.ELF
 OGG_TREMOR_SRCS := block.c codebook.c floor0.c floor1.c info.c mapping0.c \
 	mdct.c registry.c res012.c sharedbook.c synthesis.c window.c vorbisfile.c
 OGG_LIBOGG_SRCS := bitwise.c framing.c
@@ -62,7 +67,7 @@ USER_SSH_AESGCM_OBJ := $(BUILD_DIR)/ssh-aesgcm-user.o
 
 all: image
 
-image: crypto $(EFI_APP) $(KERNEL_BIN) $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_SSHD) $(APP_ZX48) $(APP_PLAYWAV) $(APP_ARGS) $(APP_SLOTS) $(APP_WAITTEST) $(APP_PRIOTEST)
+image: crypto $(EFI_APP) $(KERNEL_BIN) $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_SSHD) $(APP_ZX48) $(APP_PLAYWAV) $(APP_ARGS) $(APP_SLOTS) $(APP_WAITTEST) $(APP_PRIOTEST) $(APP_PTYTEST) $(APP_HEAPTEST) $(APP_IPCTEST) $(APP_ASLRTEST) $(APP_SSPTEST)
 	python3 scripts/make-z80-demo.py
 	python3 scripts/make-zx48-plus3-demo.py
 	python3 scripts/make-zx48-16k-demo.py
@@ -323,79 +328,109 @@ $(KERNEL_OBJ): src/kernel/kernel.c src/kernel/memory.h src/kernel/elf64.h src/ke
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
 		-Isrc/kernel \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
 
 $(BUILD_DIR)/memory.o: src/kernel/memory.c src/kernel/memory.h src/boot/bootinfo.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
 
 $(BUILD_DIR)/elf64.o: src/kernel/elf64.c src/kernel/elf64.h src/boot/bootinfo.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
 
 $(BUILD_DIR)/hello-user.o: src/user/hello.c src/user/include/zxos.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
 $(BUILD_DIR)/basic-user.o: src/user/basic.c src/user/include/zxos.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
 $(BUILD_DIR)/draw-user.o: src/user/draw.c src/user/include/zxos.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
 $(BUILD_DIR)/zxfm-user.o: src/user/zxfm.c src/user/include/zxos.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
 $(BUILD_DIR)/protect-user.o: src/user/protect.c src/user/include/zxos.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
 $(BUILD_DIR)/process-demo-user.o: src/user/process_demo.c src/user/include/zxos.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
 $(BUILD_DIR)/args-user.o: src/user/args.c src/user/include/zxos.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
 $(BUILD_DIR)/slots-user.o: src/user/slots.c src/user/include/zxos.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
 $(BUILD_DIR)/waittest-user.o: src/user/waittest.c src/user/include/zxos.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
 $(BUILD_DIR)/priotest-user.o: src/user/priotest.c src/user/include/zxos.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
+
+$(BUILD_DIR)/ptytest-user.o: src/user/ptytest.c src/user/include/zxos.h src/abi/syscall.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
+
+$(BUILD_DIR)/heaptest-user.o: src/user/heaptest.c src/user/include/zxos.h src/abi/syscall.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
+
+$(BUILD_DIR)/ipctest-user.o: src/user/ipctest.c src/user/include/zxos.h src/abi/syscall.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
+
+$(BUILD_DIR)/aslrtest-user.o: src/user/aslrtest.c src/user/include/zxos.h src/abi/syscall.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
+		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
+
+$(BUILD_DIR)/ssptest-user.o: src/user/ssptest.c src/user/include/zxos.h src/abi/syscall.h
+	@mkdir -p $(BUILD_DIR)
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
 $(USER_RUNTIME_OBJ): src/user/runtime.S
@@ -409,73 +444,73 @@ $(USER_SYSCALL_OBJ): src/user/syscall.S src/abi/syscall.h
 $(USER_SHA256_OBJ): src/user/crypto/sha256.c src/user/crypto/sha256.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/crypto -c $< -o $@
 
 $(USER_SHA512_OBJ): src/user/crypto/sha512.c src/user/crypto/sha512.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/crypto -c $< -o $@
 
 $(USER_ED25519_OBJ): src/user/crypto/ed25519.c src/user/crypto/ed25519.h src/user/crypto/sha512.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/crypto -c $< -o $@
 
 $(USER_CHACHAPOLY_OBJ): src/user/crypto/ssh_chachapoly.c src/user/crypto/ssh_chachapoly.h src/user/crypto/ssh_packet.h src/user/crypto/hmac_drbg.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/crypto -c $< -o $@
 
 $(USER_DRBG_OBJ): src/user/crypto/hmac_drbg.c src/user/crypto/hmac_drbg.h src/user/crypto/sha256.h src/user/include/zxos.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/crypto -Isrc/user/include -c $< -o $@
 
 $(USER_AES_OBJ): src/user/crypto/aes128.c src/user/crypto/aes128.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/crypto -c $< -o $@
 
 $(USER_AESGCM_OBJ): src/user/crypto/aes_gcm.c src/user/crypto/aes_gcm.h src/user/crypto/aes128.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/crypto -c $< -o $@
 
 $(USER_SSH_AESGCM_OBJ): src/user/crypto/ssh_aesgcm.c src/user/crypto/ssh_aesgcm.h src/user/crypto/aes_gcm.h src/user/crypto/ssh_packet.h src/user/crypto/hmac_drbg.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/crypto -c $< -o $@
 
 $(USER_SSH_PACKET_OBJ): src/user/crypto/ssh_packet.c src/user/crypto/ssh_packet.h src/user/crypto/aes128.h src/user/crypto/hmac_drbg.h src/user/crypto/sha256.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/crypto -c $< -o $@
 
 $(USER_SSH_TRANSPORT_OBJ): src/user/crypto/ssh_transport.c src/user/crypto/ssh_transport.h src/user/crypto/ssh_packet.h src/user/crypto/hmac_drbg.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/crypto -c $< -o $@
 
 $(USER_X25519_OBJ): src/user/crypto/x25519.c src/user/crypto/x25519.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/crypto -c $< -o $@
 
 $(USER_SSH_KEX_OBJ): src/user/crypto/ssh_kex.c src/user/crypto/ssh_kex.h src/user/crypto/x25519.h src/user/crypto/sha256.h src/user/crypto/hmac_drbg.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/crypto -Isrc/user/include -c $< -o $@
 
 $(APP_HELLO): $(BUILD_DIR)/hello-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
@@ -484,7 +519,7 @@ $(APP_HELLO): $(BUILD_DIR)/hello-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) 
 $(BUILD_DIR)/spectrum-input-user.o: src/user/spectrum_input.c src/user/include/zxos.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
 $(APP_BASIC): $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/spectrum-input-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
@@ -499,13 +534,13 @@ $(APP_ZXFM): $(BUILD_DIR)/zxfm-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(
 $(BUILD_DIR)/playwav-user.o: src/user/playwav.c src/user/include/zxos.h src/abi/syscall.h src/user/ogg/ogg_decode.h src/user/stc_player.h src/user/ay_mixer.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user -Isrc/user/include -c $< -o $@
 
 $(BUILD_DIR)/ogg-%-user.o: src/user/ogg/%.c src/user/ogg/libogg/include/ogg/ogg.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -w \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -DHAVE_ALLOCA_H \
 		-Isrc/user/ogg/compat -Isrc/user/ogg/libogg/include -Isrc/user/ogg \
 		-c $< -o $@
@@ -513,7 +548,7 @@ $(BUILD_DIR)/ogg-%-user.o: src/user/ogg/%.c src/user/ogg/libogg/include/ogg/ogg.
 $(BUILD_DIR)/ogg-libogg-%-user.o: src/user/ogg/libogg/src/%.c src/user/ogg/libogg/include/ogg/ogg.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -w \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -DHAVE_ALLOCA_H \
 		-Isrc/user/ogg/compat -Isrc/user/ogg/libogg/include -Isrc/user/ogg \
 		-c $< -o $@
@@ -521,13 +556,13 @@ $(BUILD_DIR)/ogg-libogg-%-user.o: src/user/ogg/libogg/src/%.c src/user/ogg/libog
 $(BUILD_DIR)/ogg-runtime-user.o: src/user/ogg/ogg_runtime.c src/user/ogg/compat/stdlib.h src/user/ogg/compat/string.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/ogg/compat -c $< -o $@
 
 $(BUILD_DIR)/ogg-decode-user.o: src/user/ogg/ogg_decode.c src/user/ogg/ogg_decode.h src/user/ogg/ivorbisfile.h src/user/ogg/ivorbiscodec.h src/user/ogg/libogg/include/ogg/ogg.h src/user/include/zxos.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/ogg/compat \
 		-Isrc/user/ogg/libogg/include -Isrc/user/ogg -Isrc/user/include \
 		-c $< -o $@
@@ -559,58 +594,73 @@ $(APP_WAITTEST): $(BUILD_DIR)/waittest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL
 $(APP_PRIOTEST): $(BUILD_DIR)/priotest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
 	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/priotest-user.o
 
+$(APP_PTYTEST): $(BUILD_DIR)/ptytest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/ptytest-user.o
+
+$(APP_HEAPTEST): $(BUILD_DIR)/heaptest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/heaptest-user.o
+
+$(APP_IPCTEST): $(BUILD_DIR)/ipctest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/ipctest-user.o
+
+$(APP_ASLRTEST): $(BUILD_DIR)/aslrtest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/aslrtest-user.o
+
+$(APP_SSPTEST): $(BUILD_DIR)/ssptest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
+	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/ssptest-user.o
+
 $(BUILD_DIR)/zx48-user.o: src/user/zx48.c src/user/zx48_tap_stream.h src/user/z80/z80.h src/user/zx48_timing.h src/user/zx48_tap.h src/user/zx48_pulse.h src/user/zx48_tzx.h src/user/zx48_z80.h src/user/zx48_log.h src/user/zx48_paging.h src/user/zx48_fdc.h src/user/upd765.h src/user/include/zxos.h src/abi/syscall.h src/user/beeper_mixer.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
 $(ZX48_FDC_OBJ): src/user/zx48_fdc.c src/user/zx48_fdc.h src/user/upd765.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
 $(ZX48_LOG_OBJ): src/user/zx48_log.c src/user/zx48_log.h src/user/include/zxos.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
 $(BUILD_DIR)/zx48-tap-user.o: src/user/zx48_tap.c src/user/zx48_tap.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
 
 $(BUILD_DIR)/zx48-tap-stream-user.o: src/user/zx48_tap_stream.c src/user/zx48_tap_stream.h src/user/zx48_tap.h src/user/include/zxos.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
 $(BUILD_DIR)/zx48-pulse-user.o: src/user/zx48_pulse.c src/user/zx48_pulse.h src/user/zx48_tap.h src/user/zx48_tzx.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
 
 $(BUILD_DIR)/zx48-tzx-user.o: src/user/zx48_tzx.c src/user/zx48_tzx.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
 
 $(BUILD_DIR)/zx48-z80-user.o: src/user/zx48_z80.c src/user/zx48_z80.h src/user/z80/z80.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
 
 $(BUILD_DIR)/z80-core-user.o: src/user/z80/z80.c src/user/z80/z80.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -std=c99 -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -DZX_FREESTANDING -c $< -o $@
 
 $(APP_ZX48): $(ZX48_LOG_OBJ) $(ZX48_FDC_OBJ) $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(BUILD_DIR)/ay-mixer-user.o $(BUILD_DIR)/beeper-mixer-user.o $(BUILD_DIR)/pcm-sink-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/z80-core-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
@@ -618,28 +668,28 @@ $(APP_ZX48): $(ZX48_LOG_OBJ) $(ZX48_FDC_OBJ) $(BUILD_DIR)/zx48-user.o $(BUILD_DI
 
 $(BUILD_DIR)/ay-mixer-user.o: src/user/ay_mixer.c src/user/ay_mixer.h
 	@mkdir -p $(BUILD_DIR)
-	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone -fno-pic -fno-pie -Isrc/user -c $< -o $@
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror -ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone -fno-pic -fno-pie -Isrc/user -c $< -o $@
 
 $(BUILD_DIR)/stc-player-user.o: src/user/stc_player.c src/user/stc_player.h
 	@mkdir -p $(BUILD_DIR)
-	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone -fno-pic -fno-pie -Isrc/user -c $< -o $@
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror -ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone -fno-pic -fno-pie -Isrc/user -c $< -o $@
 
 $(BUILD_DIR)/beeper-mixer-user.o: src/user/beeper_mixer.c src/user/beeper_mixer.h
 	@mkdir -p $(BUILD_DIR)
-	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone -fno-pic -fno-pie -Isrc/user -c $< -o $@
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror -ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone -fno-pic -fno-pie -Isrc/user -c $< -o $@
 
 $(BUILD_DIR)/pcm-sink-user.o: src/user/pcm_sink.c src/user/pcm_sink.h
 	@mkdir -p $(BUILD_DIR)
-	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone -fno-pic -fno-pie -Isrc/user -c $< -o $@
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror -ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone -fno-pic -fno-pie -Isrc/user -c $< -o $@
 
 $(BUILD_DIR)/ay-stream-user.o: src/user/ay_stream.c src/user/ay_stream.h src/user/pcm_sink.h
 	@mkdir -p $(BUILD_DIR)
-	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone -fno-pic -fno-pie -Isrc/user -c $< -o $@
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror -ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone -fno-pic -fno-pie -Isrc/user -c $< -o $@
 
 $(BUILD_DIR)/sshd-user.o: src/user/sshd.c src/user/include/zxos.h src/abi/syscall.h src/user/crypto/ssh_chachapoly.h src/user/crypto/ssh_aesgcm.h src/user/crypto/aes_gcm.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
 $(APP_SSHD): $(BUILD_DIR)/sshd-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(USER_SHA256_OBJ) $(USER_SHA512_OBJ) $(USER_ED25519_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_AESGCM_OBJ) $(USER_SSH_AESGCM_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) src/user/app.ld
@@ -656,25 +706,25 @@ $(KERNEL_ISR_OBJ): src/kernel/interrupts.S
 $(KERNEL_DEVICES_OBJ): src/kernel/devices.c src/kernel/interrupts.h src/kernel/ac97.h src/kernel/acpi.h src/boot/bootinfo.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
 
 $(KERNEL_AHCI_OBJ): src/kernel/ahci.c src/kernel/ahci.h src/boot/bootinfo.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
 
 $(KERNEL_AC97_OBJ): src/kernel/ac97.c src/kernel/ac97.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
 
 $(KERNEL_FAT_OBJ): src/kernel/fat16.c src/kernel/fat16.h src/kernel/ahci.h src/boot/bootinfo.h src/kernel/unicode_fold.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
 
 $(BUILD_DIR)/unicode-fold.c: scripts/gen-unicode-fold.py src/kernel/unicode_fold.h
@@ -684,19 +734,19 @@ $(BUILD_DIR)/unicode-fold.c: scripts/gen-unicode-fold.py src/kernel/unicode_fold
 $(KERNEL_UNICODE_OBJ): $(BUILD_DIR)/unicode-fold.c src/kernel/unicode_fold.h src/boot/bootinfo.h
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
 		-Isrc/kernel \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
 
 $(KERNEL_NET_OBJ): src/kernel/net.c src/kernel/net.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
 
 $(KERNEL_ACPI_OBJ): src/kernel/acpi.c src/kernel/acpi.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
 
 $(KERNEL_BIN): $(KERNEL_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_AC97_OBJ) $(KERNEL_ACPI_OBJ) $(KERNEL_FAT_OBJ) $(KERNEL_UNICODE_OBJ) $(BUILD_DIR)/vfs.o $(KERNEL_NET_OBJ) src/kernel/kernel.ld
@@ -714,19 +764,19 @@ run: image
 
 clean:
 	rm -f $(ZX48_LOG_OBJ) $(BUILD_DIR)/vfs.o $(BUILD_DIR)/playwav-user.o $(OGG_OBJS) $(BUILD_DIR)/host-oggdecode
-	rm -f $(BUILD_DIR)/uefi.obj $(KERNEL_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(BUILD_DIR)/hello-user.o $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/draw-user.o $(BUILD_DIR)/mc-user.o $(BUILD_DIR)/MC.ELF $(BUILD_DIR)/zxfm-user.o $(BUILD_DIR)/stc-player-user.o $(BUILD_DIR)/ay-mixer-user.o $(BUILD_DIR)/protect-user.o $(BUILD_DIR)/process-demo-user.o $(BUILD_DIR)/args-user.o $(BUILD_DIR)/slots-user.o $(BUILD_DIR)/waittest-user.o $(BUILD_DIR)/priotest-user.o $(BUILD_DIR)/sshd-user.o $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(ZX48_FDC_OBJ) $(BUILD_DIR)/beeper-mixer-user.o $(BUILD_DIR)/z80-core-user.o $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_ARGS) $(APP_SLOTS) $(APP_WAITTEST) $(APP_PRIOTEST) $(APP_SSHD) $(APP_ZX48) $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_ACPI_OBJ) $(KERNEL_FAT_OBJ) \
+	rm -f $(BUILD_DIR)/uefi.obj $(KERNEL_OBJ) $(BUILD_DIR)/memory.o $(BUILD_DIR)/elf64.o $(BUILD_DIR)/hello-user.o $(BUILD_DIR)/basic-user.o $(BUILD_DIR)/spectrum-input-user.o $(BUILD_DIR)/draw-user.o $(BUILD_DIR)/mc-user.o $(BUILD_DIR)/MC.ELF $(BUILD_DIR)/zxfm-user.o $(BUILD_DIR)/stc-player-user.o $(BUILD_DIR)/ay-mixer-user.o $(BUILD_DIR)/protect-user.o $(BUILD_DIR)/process-demo-user.o $(BUILD_DIR)/args-user.o $(BUILD_DIR)/slots-user.o $(BUILD_DIR)/waittest-user.o $(BUILD_DIR)/priotest-user.o $(BUILD_DIR)/ptytest-user.o $(BUILD_DIR)/heaptest-user.o $(BUILD_DIR)/ipctest-user.o $(BUILD_DIR)/aslrtest-user.o $(BUILD_DIR)/ssptest-user.o $(BUILD_DIR)/sshd-user.o $(BUILD_DIR)/zx48-user.o $(BUILD_DIR)/zx48-tap-user.o $(BUILD_DIR)/zx48-tap-stream-user.o $(BUILD_DIR)/zx48-tzx-user.o $(BUILD_DIR)/zx48-pulse-user.o $(BUILD_DIR)/zx48-z80-user.o $(ZX48_FDC_OBJ) $(BUILD_DIR)/beeper-mixer-user.o $(BUILD_DIR)/z80-core-user.o $(APP_HELLO) $(APP_BASIC) $(APP_DRAW) $(APP_ZXFM) $(APP_PROTECT) $(APP_PROCESS_DEMO) $(APP_ARGS) $(APP_SLOTS) $(APP_WAITTEST) $(APP_PRIOTEST) $(APP_PTYTEST) $(APP_HEAPTEST) $(APP_IPCTEST) $(APP_ASLRTEST) $(APP_SSPTEST) $(APP_SSHD) $(APP_ZX48) $(KERNEL_ENTRY_OBJ) $(KERNEL_ISR_OBJ) $(KERNEL_DEVICES_OBJ) $(KERNEL_AHCI_OBJ) $(KERNEL_ACPI_OBJ) $(KERNEL_FAT_OBJ) \
 		$(KERNEL_ELF) $(KERNEL_BIN) $(EFI_APP) $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(USER_SHA256_OBJ) $(USER_DRBG_OBJ) $(USER_AES_OBJ) $(USER_CHACHAPOLY_OBJ) $(USER_AESGCM_OBJ) $(USER_SSH_AESGCM_OBJ) $(USER_SSH_PACKET_OBJ) $(USER_SSH_TRANSPORT_OBJ) $(USER_X25519_OBJ) $(USER_SSH_KEX_OBJ) $(KERNEL_NET_OBJ)
 
 $(BUILD_DIR)/vfs.o: src/kernel/vfs.c src/kernel/vfs.h src/kernel/fat16.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -c $< -o $@
 
 $(BUILD_DIR)/file-io-user.o: src/user/file_io.c src/user/include/zxos.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
 	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror \
-		-ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+		-ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone \
 		-fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 
 .PHONY: test-vfs-storage
@@ -742,6 +792,6 @@ test-vfs-storage:
 file-io-app: $(BUILD_DIR)/FDTEST.ELF
 $(BUILD_DIR)/fdtest-user.o: tests/file-io-app.c src/user/include/zxos.h src/abi/syscall.h
 	@mkdir -p $(BUILD_DIR)
-	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone -fno-pic -fno-pie -Isrc/user/include -c $< -o $@
+	$(CLANG) --target=x86_64-unknown-none-elf -O2 -Wall -Wextra -Werror -ffreestanding -fstack-protector-strong -mstack-protector-guard=global -fno-builtin -mno-red-zone -fno-pic -fno-pie -Isrc/user/include -c $< -o $@
 $(BUILD_DIR)/FDTEST.ELF: $(BUILD_DIR)/fdtest-user.o $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o src/user/app.ld
 	$(LD_LLD) -T src/user/app.ld -nostdlib -o $@ $(USER_RUNTIME_OBJ) $(USER_SYSCALL_OBJ) $(BUILD_DIR)/file-io-user.o $(BUILD_DIR)/fdtest-user.o

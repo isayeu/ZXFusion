@@ -92,8 +92,9 @@ int elf64_load(const void *image, zx_u64 image_size, zx_u64 *entry,
     for (zx_u16 i = 0; i < header->program_count; ++i) {
         const elf64_program *program = &programs[i];
         if (program->type != 1 || program->memory_size == 0) continue;
-        if (program->virtual_address < 0x800000ULL || program->virtual_address >= 0xc00000ULL ||
-            program->memory_size > 0xc00000ULL - program->virtual_address)
+        if (program->virtual_address < 0x800000ULL ||
+            program->virtual_address >= ZX_USER_HEAP_BOTTOM ||
+            program->memory_size > ZX_USER_HEAP_BOTTOM - program->virtual_address)
             return 0;
         zx_u64 first = program->virtual_address & ~4095ULL;
         zx_u64 last = (program->virtual_address + program->memory_size + 4095ULL) & ~4095ULL;

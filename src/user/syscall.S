@@ -81,6 +81,62 @@ zx_get_priority:
     int $0x80
     ret
 
+.global zx_alloc
+.type zx_alloc, @function
+zx_alloc:
+    movq $ZX_SYS_ALLOC, %rax
+    int $0x80
+    ret
+
+.global zx_free
+.type zx_free, @function
+zx_free:
+    movq $ZX_SYS_FREE, %rax
+    int $0x80
+    ret
+
+.global zx_channel_create
+.type zx_channel_create, @function
+zx_channel_create:
+    movq $ZX_SYS_CHANNEL_CREATE, %rax
+    int $0x80
+    ret
+
+.global zx_channel_send
+.type zx_channel_send, @function
+zx_channel_send:
+    movq $ZX_SYS_CHANNEL_SEND, %rax
+    int $0x80
+    ret
+
+.global zx_channel_receive
+.type zx_channel_receive, @function
+zx_channel_receive:
+    movq $ZX_SYS_CHANNEL_RECEIVE, %rax
+    int $0x80
+    ret
+
+.global zx_channel_close
+.type zx_channel_close, @function
+zx_channel_close:
+    movq $ZX_SYS_CHANNEL_CLOSE, %rax
+    int $0x80
+    ret
+
+.global zx_channel_wait
+.type zx_channel_wait, @function
+zx_channel_wait:
+    movq $ZX_SYS_CHANNEL_WAIT, %rax
+    int $0x80
+    ret
+
+.global zx_channel_select
+.type zx_channel_select, @function
+zx_channel_select:
+    movq $ZX_SYS_CHANNEL_SELECT, %rax
+    int $0x80
+    ret
+
 .global zx_pty_create
 .type zx_pty_create, @function
 zx_pty_create:

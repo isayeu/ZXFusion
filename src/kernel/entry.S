@@ -13,6 +13,7 @@ kernel_entry:
     sub %rdi, %rcx
     xor %eax, %eax
     rep stosb
+    call stack_guard_init
     mov %rbx, %rdi
     call kernel_main
 1:

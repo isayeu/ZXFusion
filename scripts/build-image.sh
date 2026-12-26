@@ -20,6 +20,11 @@ APP_ARGS="$BUILD_DIR/ARGS.ELF"
 APP_SLOTS="$BUILD_DIR/SLOTS.ELF"
 APP_WAITTEST="$BUILD_DIR/WAITTEST.ELF"
 APP_PRIOTEST="$BUILD_DIR/PRIOTEST.ELF"
+APP_PTYTEST="$BUILD_DIR/PTYTEST.ELF"
+APP_HEAPTEST="$BUILD_DIR/HEAPTEST.ELF"
+APP_IPCTEST="$BUILD_DIR/IPCTEST.ELF"
+APP_ASLRTEST="$BUILD_DIR/ASLRTEST.ELF"
+APP_SSPTEST="$BUILD_DIR/SSPTEST.ELF"
 HISTORY_FILE="$BUILD_DIR/SHELL.HST"
 SSHD_LOG_FILE="$BUILD_DIR/SSHD.LOG"
 ZX48_LOG_FILE="$BUILD_DIR/ZX48.LOG"
@@ -37,7 +42,7 @@ for tool in sfdisk mkfs.fat mmd mcopy flock; do
   fi
 done
 
-if [[ ! -f "$EFI_APP" || ! -f "$KERNEL_BIN" || ! -f "$APP_HELLO" || ! -f "$APP_BASIC" || ! -f "$APP_DRAW" || ! -f "$APP_ZXFM" || ! -f "$APP_PROTECT" || ! -f "$APP_PROCESS_DEMO" || ! -f "$APP_SSHD" || ! -f "$APP_ZX48" || ! -f "$APP_PLAYWAV" || ! -f "$APP_ARGS" || ! -f "$APP_SLOTS" || ! -f "$APP_WAITTEST" || ! -f "$APP_PRIOTEST" || ! -f "$NETWORK_CONFIG_FILE" ]]; then
+if [[ ! -f "$EFI_APP" || ! -f "$KERNEL_BIN" || ! -f "$APP_HELLO" || ! -f "$APP_BASIC" || ! -f "$APP_DRAW" || ! -f "$APP_ZXFM" || ! -f "$APP_PROTECT" || ! -f "$APP_PROCESS_DEMO" || ! -f "$APP_SSHD" || ! -f "$APP_ZX48" || ! -f "$APP_PLAYWAV" || ! -f "$APP_ARGS" || ! -f "$APP_SLOTS" || ! -f "$APP_WAITTEST" || ! -f "$APP_PRIOTEST" || ! -f "$APP_PTYTEST" || ! -f "$APP_HEAPTEST" || ! -f "$APP_IPCTEST" || ! -f "$APP_ASLRTEST" || ! -f "$APP_SSPTEST" || ! -f "$NETWORK_CONFIG_FILE" ]]; then
   echo "UEFI loader, kernel or native app images not found; run 'make image' first." >&2
   exit 1
 fi
@@ -243,6 +248,11 @@ mcopy -o -i "$IMAGE_PARTITION" "$APP_ARGS" ::/USR/BIN/ARGS.ELF
 mcopy -o -i "$IMAGE_PARTITION" "$APP_SLOTS" ::/USR/BIN/SLOTS.ELF
 mcopy -o -i "$IMAGE_PARTITION" "$APP_WAITTEST" ::/USR/BIN/WAITTEST.ELF
 mcopy -o -i "$IMAGE_PARTITION" "$APP_PRIOTEST" ::/USR/BIN/PRIOTEST.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_PTYTEST" ::/USR/BIN/PTYTEST.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_HEAPTEST" ::/USR/BIN/HEAPTEST.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_IPCTEST" ::/USR/BIN/IPCTEST.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_ASLRTEST" ::/USR/BIN/ASLRTEST.ELF
+mcopy -o -i "$IMAGE_PARTITION" "$APP_SSPTEST" ::/USR/BIN/SSPTEST.ELF
 if [[ -f "$SSHD_LOG_FILE" ]]; then
   mcopy -o -i "$IMAGE_PARTITION" "$SSHD_LOG_FILE" ::/VAR/LOG/SSHD.LOG
 fi
