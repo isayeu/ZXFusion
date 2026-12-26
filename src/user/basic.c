@@ -4318,7 +4318,7 @@ void zx_main(void) {
     char line[64];
     zx_write(banner, sizeof(banner) - 1);
     char startup_path[64];
-    if (zx_basic_take_path(startup_path, sizeof(startup_path)) > 0) {
+    if (zx_get_argv_string(1, startup_path, sizeof(startup_path)) > 0) {
         int error = load_program(startup_path);
         if (error == BASIC_OK) {
             static const char loaded[] = "PROGRAM LOADED - TYPE LIST OR RUN";

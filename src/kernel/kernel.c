@@ -91,11 +91,8 @@ static zx_u32 history_generation;
 static int history_file_ready;
 static char current_directory[64] = "/";
 static char pending_basic_path[64];
-static char basic_startup_path[64];
 static char pending_spectrum_path[64];
-static char spectrum_startup_path[64];
 static char pending_playwav_path[64];
-static char playwav_startup_path[64];
 static unsigned char file_manager_state[2048];
 static unsigned int file_manager_state_size;
 static int file_manager_state_valid;
@@ -366,6 +363,17 @@ static void console_clear(void);
 static void console_refresh_input(void);
 static void app_refresh_input(void);
 static void app_update_input_cursor(void);
+static unsigned int path_arguments(char *buffer, const char *path) {
+    unsigned int i = 0;
+    while (path[i] && i + 2 < ZX_PROCESS_ARGS_MAX) {
+        buffer[i] = path[i];
+        ++i;
+    }
+    buffer[i] = '\0';
+    buffer[i + 1] = '\0';
+    return i + 2;
+}
+
 static void run_application(const char *name, const char *arguments,
                             unsigned int arguments_length);
 static int keyboard_translate_scancode(unsigned char scan);
@@ -3649,17 +3657,6 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         if (file_manager_state_valid) return_to_file_manager = 1;
         return 0;
     }
-    if (number == ZX_SYS_BASIC_TAKE_PATH) {
-        if (argument1 == 0 || argument2 == 0 || argument2 > 64 ||
-            !process_user_range_writable(argument1, argument2)) return (zx_u64)-1;
-        unsigned int length = 0;
-        while (basic_startup_path[length]) ++length;
-        if (length + 1 > argument2) return (zx_u64)-1;
-        for (unsigned int i = 0; i <= length; ++i)
-            ((char *)argument1)[i] = basic_startup_path[i];
-        basic_startup_path[0] = '\0';
-        return length;
-    }
     if (number == ZX_SYS_SPECTRUM_OPEN) {
         char path[64], resolved_path[64];
         if (argument1 == 0) return (zx_u64)-1;
@@ -3694,17 +3691,6 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         if (file_manager_state_valid) return_to_file_manager = 1;
         return 0;
     }
-    if (number == ZX_SYS_SPECTRUM_TAKE_PATH) {
-        if (argument1 == 0 || argument2 == 0 || argument2 > 64 ||
-            !process_user_range_writable(argument1, argument2)) return (zx_u64)-1;
-        unsigned int length = 0;
-        while (spectrum_startup_path[length]) ++length;
-        if (length + 1 > argument2) return (zx_u64)-1;
-        for (unsigned int i = 0; i <= length; ++i)
-            ((char *)argument1)[i] = spectrum_startup_path[i];
-        spectrum_startup_path[0] = '\0';
-        return length;
-    }
     if (number == ZX_SYS_PLAYWAV_OPEN) {
         char path[64], resolved_path[64];
         if (argument1 == 0) return (zx_u64)-1;
@@ -3735,17 +3721,6 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
             pending_playwav_path[i] = resolved_path[i];
         if (file_manager_state_valid) return_to_file_manager = 1;
         return 0;
-    }
-    if (number == ZX_SYS_PLAYWAV_TAKE_PATH) {
-        if (argument1 == 0 || argument2 == 0 || argument2 > 64 ||
-            !process_user_range_writable(argument1, argument2)) return (zx_u64)-1;
-        unsigned int length = 0;
-        while (playwav_startup_path[length]) ++length;
-        if (length + 1 > argument2) return (zx_u64)-1;
-        for (unsigned int i = 0; i <= length; ++i)
-            ((char *)argument1)[i] = playwav_startup_path[i];
-        playwav_startup_path[0] = '\0';
-        return length;
     }
     if (number == ZX_SYS_FM_SAVE) {
         if (argument1 == 0 || argument2 == 0 || argument2 > sizeof(file_manager_state) ||
@@ -3997,14 +3972,16 @@ static void run_application(const char *name, const char *arguments,
         ++name_length;
     }
     next_application[name_length] = '\0';
-    int use_arguments = 1;
+    const char *launch_arguments = arguments;
+    unsigned int launch_arguments_length = arguments_length;
+    char pending_arguments[ZX_PROCESS_ARGS_MAX];
     for (;;) {
         unsigned int root_slot;
         int created = process_create(next_application, &root_slot, 0, 1, 1,
-                                     use_arguments ? arguments : 0,
-                                     use_arguments ? arguments_length : 0,
+                                     launch_arguments, launch_arguments_length,
                                      0, 0);
-        use_arguments = 0;
+        launch_arguments = 0;
+        launch_arguments_length = 0;
         if (created < 0) {
             console_error("USER APPLICATION LOAD FAILED");
             return;
@@ -4022,7 +3999,7 @@ static void run_application(const char *name, const char *arguments,
         app_fault_vector = 0;
         app_active = 1;
         debug_write("ZX Fusion: entering user application from shell\r\n");
-        user_enter(root_frame->rip, ZX_USER_STACK_TOP, (zx_u64)root_frame);
+        user_enter(root_frame->rip, root_frame->user_rsp, (zx_u64)root_frame);
         app_active = 0;
         if (zx_gfx_active) {
             zx_gfx_active = 0;
@@ -4045,46 +4022,37 @@ static void run_application(const char *name, const char *arguments,
         }
         if (pending_basic_path[0] != '\0') {
             unsigned int i = 0;
-            while (pending_basic_path[i] && i + 1 < sizeof(basic_startup_path)) {
-                basic_startup_path[i] = pending_basic_path[i];
-                ++i;
-            }
-            basic_startup_path[i] = '\0';
+            launch_arguments_length =
+                path_arguments(pending_arguments, pending_basic_path);
+            launch_arguments = pending_arguments;
             pending_basic_path[0] = '\0';
             const char *basic_path = "/USR/BIN/BASIC.ELF";
             for (i = 0; basic_path[i]; ++i) next_application[i] = basic_path[i];
             next_application[i] = '\0';
             continue;
         }
-        basic_startup_path[0] = '\0';
         if (pending_spectrum_path[0] != '\0') {
             unsigned int i = 0;
-            while (pending_spectrum_path[i] && i + 1 < sizeof(spectrum_startup_path)) {
-                spectrum_startup_path[i] = pending_spectrum_path[i];
-                ++i;
-            }
-            spectrum_startup_path[i] = '\0';
+            launch_arguments_length =
+                path_arguments(pending_arguments, pending_spectrum_path);
+            launch_arguments = pending_arguments;
             pending_spectrum_path[0] = '\0';
             const char *spectrum_path = "/USR/BIN/ZX48.ELF";
             for (i = 0; spectrum_path[i]; ++i) next_application[i] = spectrum_path[i];
             next_application[i] = '\0';
             continue;
         }
-        spectrum_startup_path[0] = '\0';
         if (pending_playwav_path[0] != '\0') {
             unsigned int i = 0;
-            while (pending_playwav_path[i] && i + 1 < sizeof(playwav_startup_path)) {
-                playwav_startup_path[i] = pending_playwav_path[i];
-                ++i;
-            }
-            playwav_startup_path[i] = '\0';
+            launch_arguments_length =
+                path_arguments(pending_arguments, pending_playwav_path);
+            launch_arguments = pending_arguments;
             pending_playwav_path[0] = '\0';
             const char *playwav_path = "/USR/BIN/PLAYWAV.ELF";
             for (i = 0; playwav_path[i]; ++i) next_application[i] = playwav_path[i];
             next_application[i] = '\0';
             continue;
         }
-        playwav_startup_path[0] = '\0';
         if (return_to_file_manager) {
             return_to_file_manager = 0;
             file_manager_restore_pending = 1;
@@ -5017,20 +4985,17 @@ static void run_command(void) {
         if (parsed < 0 || parsed > 1) {
             console_error("USAGE: PLAYWAV [PATH]");
         } else if (parsed == 0) {
-            playwav_startup_path[0] = '\0';
             run_application("/USR/BIN/PLAYWAV.ELF", 0, 0);
         } else {
             char candidate[64];
             if (!normalize_path(first, candidate)) {
                 console_error("INVALID FILE PATH");
             } else {
-                unsigned int i = 0;
-                while (candidate[i] && i + 1 < sizeof(playwav_startup_path)) {
-                    playwav_startup_path[i] = candidate[i];
-                    ++i;
-                }
-                playwav_startup_path[i] = '\0';
-                run_application("/USR/BIN/PLAYWAV.ELF", 0, 0);
+                char playwav_arguments[ZX_PROCESS_ARGS_MAX];
+                unsigned int length =
+                    path_arguments(playwav_arguments, candidate);
+                run_application("/USR/BIN/PLAYWAV.ELF",
+                                playwav_arguments, length);
             }
         }
     } else if (shell_command_prefix("shutdown") ||

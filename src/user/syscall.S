@@ -438,13 +438,6 @@ zx_basic_open:
     int $0x80
     ret
 
-.global zx_basic_take_path
-.type zx_basic_take_path, @function
-zx_basic_take_path:
-    movq $ZX_SYS_BASIC_TAKE_PATH, %rax
-    int $0x80
-    ret
-
 .global zx_spectrum_open
 .type zx_spectrum_open, @function
 zx_spectrum_open:
@@ -452,24 +445,10 @@ zx_spectrum_open:
     int $0x80
     ret
 
-.global zx_spectrum_take_path
-.type zx_spectrum_take_path, @function
-zx_spectrum_take_path:
-    movq $ZX_SYS_SPECTRUM_TAKE_PATH, %rax
-    int $0x80
-    ret
-
 .global zx_playwav_open
 .type zx_playwav_open, @function
 zx_playwav_open:
     movq $ZX_SYS_PLAYWAV_OPEN, %rax
-    int $0x80
-    ret
-
-.global zx_playwav_take_path
-.type zx_playwav_take_path, @function
-zx_playwav_take_path:
-    movq $ZX_SYS_PLAYWAV_TAKE_PATH, %rax
     int $0x80
     ret
 

@@ -444,7 +444,7 @@ static void playwav_play_ogg(int fd) {
 
 void zx_main(void) {
     char path[PLAYWAV_PATH_MAX];
-    int path_length = zx_playwav_take_path(path, sizeof(path));
+    int path_length = zx_get_argv_string(1, path, sizeof(path));
     if (path_length < 0) {
         message("PLAYWAV: cannot receive file path\n");
         zx_exit();

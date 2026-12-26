@@ -48,12 +48,14 @@ static int16_t captured[16384];
 static unsigned int captured_count;
 static jmp_buf exited;
 
-int zx_playwav_take_path(char *buffer, zx_size_t capacity) {
+int zx_get_argv_string(unsigned int index, char *buffer, zx_size_t capacity) {
+    if (index != 1 || !provided_path[0]) return 0;
     unsigned int length = 0;
     while (provided_path[length] && length + 1 < capacity) {
         buffer[length] = provided_path[length];
         ++length;
     }
+    if (length + 1 > capacity) return -1;
     buffer[length] = '\0';
     return (int)length;
 }

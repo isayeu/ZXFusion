@@ -1340,7 +1340,7 @@ static void display_scr(zx48_machine *m, const char *path) {
 
 static void run_machine(void) {
     char path[64];
-    int length = zx_spectrum_take_path(path, sizeof(path));
+    int length = zx_get_argv_string(1, path, sizeof(path));
     say("ZX48: SPECTRUM RUNTIME (SNA, Z80, SCR, ROM)\n");
     machine.full_frame = 0;
     machine.f4_held = 0;

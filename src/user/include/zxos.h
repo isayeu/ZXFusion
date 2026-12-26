@@ -73,6 +73,9 @@ int zx_get_pid(void);
 /* Return the double-NUL-terminated argv (including argv[0]) or environment
  * vector for this process. Returns the byte count, or -1 on a short buffer. */
 int zx_get_argv(char *buffer, zx_size_t capacity);
+/* Copy one argv entry (including argv[0]); returns its length, 0 when absent,
+ * or -1 for an invalid/short buffer. */
+int zx_get_argv_string(unsigned int index, char *buffer, zx_size_t capacity);
 int zx_get_env(char *buffer, zx_size_t capacity);
 
 /* Process up to four queued network frames; call from cooperative app loops. */
@@ -140,18 +143,12 @@ int zx_set_file_metadata(const char *path, unsigned int flags,
 int zx_getcwd(char *buffer, zx_size_t capacity);
 /* Return free and total allocatable FAT16 data space for a volume path. */
 int zx_get_disk_space(const char *path, zx_disk_space *space);
-/* Ask the system to open a BASIC source after this application exits. */
+/* Ask the system to launch BASIC with this source as argv[1] after exit. */
 int zx_basic_open(const char *path);
-/* Consume the path requested by the shell when BASIC starts. */
-int zx_basic_take_path(char *buffer, zx_size_t capacity);
-/* Open a Spectrum snapshot, screen, or ROM in ZX48 after exit. */
+/* Launch ZX48 with this file as argv[1] after exit. */
 int zx_spectrum_open(const char *path);
-/* Consume the Spectrum file path when ZX48 starts; zero for manual launch. */
-int zx_spectrum_take_path(char *buffer, zx_size_t capacity);
-/* Ask the system to play a WAV/OGG/STC file in PLAYWAV after this application exits. */
+/* Ask the system to launch PLAYWAV with this audio file as argv[1] after exit. */
 int zx_playwav_open(const char *path);
-/* Consume the audio path when PLAYWAV starts; zero selects the default file. */
-int zx_playwav_take_path(char *buffer, zx_size_t capacity);
 /* Preserve file-manager navigation across an opened BASIC or Spectrum file. */
 int zx_file_manager_save(const void *state, zx_size_t length);
 int zx_file_manager_restore(void *state, zx_size_t capacity);
