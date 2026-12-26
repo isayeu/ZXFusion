@@ -59,7 +59,7 @@ def type_text(command, text: str) -> None:
         command("send-key", {"keys": [
             {"type": "qcode", "data": QCODES.get(char, char.lower())}],
             "hold-time": 60})
-        time.sleep(0.15)
+        time.sleep(0.25)
 
 
 def safe_rmtree(path: pathlib.Path) -> None:
