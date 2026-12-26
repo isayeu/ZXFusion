@@ -16,6 +16,7 @@ import shutil
 import socket
 import subprocess
 import time
+from collections import Counter
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 OUT = ROOT / "build" / "console-vm-test"
@@ -83,7 +84,7 @@ def send_combo(command, keys: list[str]) -> None:
 def type_text(command, text: str) -> None:
     for char in text:
         send_key(command, QCODES.get(char, char.lower()), 50)
-        time.sleep(0.14)
+        time.sleep(0.25)
 
 
 def safe_rmtree(path: pathlib.Path) -> None:
@@ -141,9 +142,33 @@ def content(path: pathlib.Path) -> bytes:
                     for y in range(top, bottom))
 
 
+def ink_count(path: pathlib.Path) -> int:
+    width, height, pixels = load_ppm(path)
+    top = 92
+    bottom = min(height - 100, 700)
+    counts = Counter()
+    for y in range(top, bottom):
+        row = pixels[y * width * 3:(y + 1) * width * 3]
+        for offset in range(0, len(row), 3):
+            counts[row[offset:offset + 3]] += 1
+    if not counts:
+        return 0
+    background = counts.most_common(1)[0][0]
+    return sum(counts.values()) - counts[background]
+
+
 def capture(command, path: pathlib.Path) -> None:
     time.sleep(0.35)
     command("screendump", {"filename": str(path)})
+
+
+def wait_for_debug(path: pathlib.Path, marker: str, timeout: float = 20.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if path.exists() and marker in path.read_text(errors="replace"):
+            return
+        time.sleep(0.1)
+    raise TimeoutError(f"timed out waiting for debug marker {marker!r}")
 
 
 def run_case() -> dict:
@@ -186,10 +211,11 @@ def run_case() -> dict:
         while time.time() < deadline:
             if vm.poll() is not None:
                 raise RuntimeError(f"VM exited before boot; inspect {qemu_log}")
-            if debug_log.exists() and \
-                    "persistent HOME mounted as FAT16" in debug_log.read_text(
-                        errors="replace"):
-                break
+            if debug_log.exists():
+                boot_text = debug_log.read_text(errors="replace")
+                if ("persistent HOME mounted as FAT16" in boot_text and
+                        "SSH ED25519 PUBLIC KEY AUTH ENABLED" in boot_text):
+                    break
             time.sleep(0.1)
         else:
             raise TimeoutError("timed out waiting for boot")
@@ -204,6 +230,7 @@ def run_case() -> dict:
         type_text(command, "cd /home/a\n")
         time.sleep(0.4)
         type_text(command, "cat mark.txt\n")
+        time.sleep(1.2)
         capture(command, OUT / "one.ppm")
 
         send_combo(command, ["ctrl", "alt", "f2"])
@@ -212,6 +239,7 @@ def run_case() -> dict:
         type_text(command, "cd /home/b\n")
         time.sleep(0.4)
         type_text(command, "cat mark.txt\n")
+        time.sleep(1.2)
         capture(command, OUT / "two.ppm")
 
         send_combo(command, ["ctrl", "alt", "f1"])
@@ -222,11 +250,40 @@ def run_case() -> dict:
         send_combo(command, ["ctrl", "alt", "f1"])
         type_text(command, "console 2\n")
         time.sleep(0.5)
+        send_combo(command, ["ctrl", "alt", "f1"])
+        type_text(command, "cp mark.txt proof.txt\n")
+        time.sleep(0.5)
+        send_combo(command, ["ctrl", "alt", "f2"])
+        send_key(command, "up", 60)
+        time.sleep(0.1)
+        send_key(command, "ret", 60)
+        time.sleep(0.5)
         type_text(command, "cp mark.txt out.txt\n")
         time.sleep(0.5)
         send_combo(command, ["ctrl", "alt", "f1"])
         type_text(command, "cp mark.txt out.txt\n")
         time.sleep(0.5)
+        type_text(command, "help\n")
+        time.sleep(0.5)
+        type_text(command, "help\n")
+        time.sleep(0.6)
+        capture(command, OUT / "scroll-live.ppm")
+        send_key(command, "pgup", 80)
+        capture(command, OUT / "scroll-up.ppm")
+        send_key(command, "pgdn", 80)
+        capture(command, OUT / "scroll-back.ppm")
+        capture(command, OUT / "pre-app.ppm")
+        type_text(command, "zxfm\n")
+        wait_for_debug(debug_log, "entering user application from shell")
+        time.sleep(0.6)
+        send_key(command, "esc", 60)
+        wait_for_debug(debug_log, "user application pages released")
+        time.sleep(0.4)
+        capture(command, OUT / "app-live.ppm")
+        send_key(command, "pgup", 80)
+        capture(command, OUT / "app-scroll.ppm")
+        send_key(command, "pgdn", 80)
+        capture(command, OUT / "app-back.ppm")
     finally:
         try:
             if sock is not None and command is not None:
@@ -249,6 +306,9 @@ def run_case() -> dict:
     log = debug_log.read_text(errors="replace")
     if "virtual console storage unavailable" in log:
         raise AssertionError("virtual console storage was not allocated")
+    if "cannot read shell history file" in log or \
+            "shell history write failed" in log:
+        raise AssertionError("per-console history files were not writable")
     if log.count("active console 1") < 3 or log.count("active console 2") < 3:
         raise AssertionError("not all console switches were recorded")
 
@@ -260,6 +320,18 @@ def run_case() -> dict:
         raise AssertionError("console markers were not distinct")
     if one != one_back or two != two_back:
         raise AssertionError("console screen was not preserved across switching")
+    live = content(OUT / "scroll-live.ppm")
+    scrolled = content(OUT / "scroll-up.ppm")
+    restored = content(OUT / "scroll-back.ppm")
+    if live == scrolled or live != restored:
+        raise AssertionError("console scrollback did not preserve the live screen")
+    app_live = content(OUT / "app-live.ppm")
+    app_scroll = content(OUT / "app-scroll.ppm")
+    app_back = content(OUT / "app-back.ppm")
+    if app_live == app_scroll or app_live != app_back:
+        raise AssertionError("shell scrollback was lost across an application")
+    if ink_count(OUT / "app-live.ppm") * 2 < ink_count(OUT / "pre-app.ppm"):
+        raise AssertionError("shell screen was not restored after an application")
 
     working = OUT / "extract"
     working.mkdir()
@@ -267,9 +339,15 @@ def run_case() -> dict:
     b_out = extract(home, "/B/OUT.TXT", working)
     if a_out != b"MARKER A\n" or b_out != b"MARKER B\n":
         raise AssertionError("consoles did not keep independent directories")
+    a_proof = extract(home, "/A/PROOF.TXT", working)
+    b_proof = extract(home, "/B/PROOF.TXT", working)
+    if a_proof != b"MARKER A\n" or b_proof is not None:
+        raise AssertionError("command history leaked between consoles")
     return {"case": "console", "command_switch": True,
             "keyboard_switch": True, "screen_preserved": True,
-            "cwd_isolated": True}
+            "cwd_isolated": True, "history_isolated": True,
+            "scrollback": True, "scrollback_app": True,
+            "screen_restored": True}
 
 
 def main() -> int:

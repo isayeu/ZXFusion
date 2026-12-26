@@ -32,6 +32,8 @@ APP_AUDTEST="$BUILD_DIR/AUDTEST.ELF"
 APP_ASLRTEST="$BUILD_DIR/ASLRTEST.ELF"
 APP_SSPTEST="$BUILD_DIR/SSPTEST.ELF"
 HISTORY_FILE="$BUILD_DIR/SHELL.HST"
+HISTORY_FILE_2="$BUILD_DIR/SHELL2.HST"
+HISTORY_FILE_3="$BUILD_DIR/SHELL3.HST"
 SSHD_LOG_FILE="$BUILD_DIR/SSHD.LOG"
 ZX48_LOG_FILE="$BUILD_DIR/ZX48.LOG"
 NETWORK_CONFIG_FILE="$ROOT_DIR/etc/NETWORK.CFG"
@@ -52,7 +54,6 @@ if [[ ! -f "$EFI_APP" || ! -f "$KERNEL_BIN" || ! -f "$APP_HELLO" || ! -f "$APP_B
   echo "UEFI loader, kernel or native app images not found; run 'make image' first." >&2
   exit 1
 fi
-
 mkdir -p "$BUILD_DIR" "$(dirname -- "$IMAGE")"
 # Shared staging files require one image builder at a time.
 exec 8>"$BUILD_DIR/image-build.lock"
@@ -83,6 +84,8 @@ preserve_file() {
 }
 if [[ -f "$IMAGE" ]]; then
   preserve_file "$HISTORY_FILE" /VAR/LOG/SHELL.HST /SHELL.HST || true
+  preserve_file "$HISTORY_FILE_2" /VAR/LOG/SHELL2.HST || true
+  preserve_file "$HISTORY_FILE_3" /VAR/LOG/SHELL3.HST || true
   preserve_file "$SSHD_LOG_FILE" /VAR/LOG/SSHD.LOG || true
   preserve_file "$ZX48_LOG_FILE" /VAR/LOG/ZX48.LOG || true
   preserve_file "$BUILD_DIR/PROGRAM.BAS" /HOME/PROGRAM.BAS /APPS/PROGRAM.BAS || true
@@ -181,9 +184,11 @@ elif [[ ! -f "$BUILD_DIR/SSHD.PASSWORD" || "$(stat -c '%s' "$BUILD_DIR/SSHD.PASS
   printf 'zx' > "$BUILD_DIR/SSHD.PASSWORD"
   truncate -s 64 "$BUILD_DIR/SSHD.PASSWORD"
 fi
-if [[ ! -f "$HISTORY_FILE" || "$(stat -c '%s' "$HISTORY_FILE")" -ne 4096 ]]; then
-  truncate -s 4096 "$HISTORY_FILE"
-fi
+for history_file in "$HISTORY_FILE" "$HISTORY_FILE_2" "$HISTORY_FILE_3"; do
+  if [[ ! -f "$history_file" || "$(stat -c '%s' "$history_file")" -ne 4096 ]]; then
+    truncate -s 4096 "$history_file"
+  fi
+done
 if [[ ! -f "$BUILD_DIR/PROGRAM.BAS" || "$(stat -c '%s' "$BUILD_DIR/PROGRAM.BAS")" -gt 32768 ||
       "$(od -An -N1 -tu1 "$BUILD_DIR/PROGRAM.BAS" | tr -d '[:space:]')" == "0" ]]; then
   cp "$ROOT_DIR/vdisk/DEMO.BAS" "$BUILD_DIR/PROGRAM.BAS"
@@ -285,6 +290,8 @@ mcopy -o -i "$IMAGE_PARTITION" "$ROOT_DIR/tests/fixtures/zxfm/COPY2.TXT" ::/VAR/
 mcopy -o -i "$IMAGE_PARTITION" "$ROOT_DIR/tests/fixtures/zxfm/KEEP.TXT" ::/VAR/LIB/ZXFM/DELTEST/FULL/KEEP.TXT
 mcopy -o -i "$IMAGE_PARTITION" "$NETWORK_CONFIG_FILE" ::/ETC/NETWORK.CFG
 mcopy -o -i "$IMAGE_PARTITION" "$HISTORY_FILE" ::/VAR/LOG/SHELL.HST
+mcopy -o -i "$IMAGE_PARTITION" "$HISTORY_FILE_2" ::/VAR/LOG/SHELL2.HST
+mcopy -o -i "$IMAGE_PARTITION" "$HISTORY_FILE_3" ::/VAR/LOG/SHELL3.HST
 mcopy -o -i "$IMAGE_PARTITION" "$BUILD_DIR/PROGRAM.BAS" ::/HOME/PROGRAM.BAS
 mcopy -o -i "$IMAGE_PARTITION" "$BUILD_DIR/GOLFCRS.DAT" ::/HOME/GOLFCRS.DAT
 mcopy -o -i "$IMAGE_PARTITION" "$BUILD_DIR/BASICDAT.DAT" ::/HOME/BASICDAT.DAT

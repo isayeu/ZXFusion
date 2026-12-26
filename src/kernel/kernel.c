@@ -100,8 +100,49 @@ static void debug_write_ipv4(const unsigned char address[4]) {
 static volatile zx_u32 *console_pixels;
 static zx_u32 console_width, console_height, console_stride;
 enum { ZX_CONSOLE_LIMIT = 3 };
+#define ZX_CONSOLE_LINE_HISTORY 128u
+typedef struct {
+    char left[16];
+    char right[96];
+    unsigned int right_x;
+    zx_u32 left_color;
+    zx_u32 right_color;
+} zx_console_line;
+typedef struct {
+    int gfx_active;
+    unsigned char bitmap[6144];
+    unsigned char udg[21 * 8];
+    zx_u64 gfx_flash_phase;
+    unsigned int ink, paper, text_x, text_y;
+    unsigned int text_bright, text_inverse;
+    unsigned int border;
+    unsigned char border_lines[312];
+    unsigned char border_right[192];
+    unsigned char border_left_detail[192 * ZX_BORDER_DETAIL_SAMPLES];
+    unsigned char border_right_detail[192 * ZX_BORDER_DETAIL_SAMPLES];
+    unsigned char border_scan[ZX_BORDER_FULL_LINES * ZX_BORDER_SCAN_STRIDE];
+    unsigned char border_wrap[ZX_BORDER_DETAIL_SAMPLES];
+    unsigned int border_first_line;
+    unsigned int border_total_lines;
+    unsigned int border_line_len;
+    int border_raster_active;
+    int border_detail_active;
+    int border_full_active;
+    unsigned int gfx_scale_override;
+    unsigned int cursor_x, cursor_y, cursor_color;
+    int cursor_visible;
+    zx_u64 cursor_blink_phase;
+    zx_u32 line_x, line_y, line_length;
+    int line_active;
+    int input_editing;
+    zx_u32 input_start_x, input_len, input_pos;
+    zx_u32 input_gfx_x, input_gfx_y;
+    char input_buffer[96];
+    zx_u64 input_blink_phase;
+} zx_graphics;
 typedef struct {
     zx_u32 *screen;
+    zx_graphics *graphics;
     zx_u32 row;
     zx_u32 prompt_row;
     char line[96];
@@ -110,6 +151,25 @@ typedef struct {
     char draft[96];
     unsigned int draft_offset;
     char cwd[64];
+    char commands[SHELL_HISTORY_SIZE][96];
+    unsigned int command_count;
+    unsigned int command_next;
+    zx_u32 command_generation;
+    unsigned char command_ready;
+    zx_console_line lines[ZX_CONSOLE_LINE_HISTORY];
+    unsigned int line_count;
+    unsigned int line_next;
+    unsigned int scroll_offset;
+    unsigned char scroll_active;
+    unsigned char attributes[768];
+    unsigned short (*cell_pixels)[18];
+    unsigned char cell_valid[32 * 24];
+    unsigned char cell_ink[32 * 24];
+    unsigned char cell_paper[32 * 24];
+    unsigned char cell_native[32 * 24];
+    zx_u64 flash_phase;
+    unsigned char app_fullscreen;
+    zx_u32 foreground_pid;
     unsigned char initialized;
 } zx_console;
 static zx_console consoles[ZX_CONSOLE_LIMIT];
@@ -122,14 +182,64 @@ static zx_console *active_console = &consoles[0];
 #define history_draft (active_console->draft)
 #define history_offset (active_console->draft_offset)
 #define current_directory (active_console->cwd)
+#define command_history (active_console->commands)
+#define history_count (active_console->command_count)
+#define history_next (active_console->command_next)
+#define history_generation (active_console->command_generation)
+#define history_file_ready (active_console->command_ready)
+#define zx_attributes (active_console->attributes)
+#define console_cell_pixels (active_console->cell_pixels)
+#define console_cell_valid (active_console->cell_valid)
+#define console_cell_ink (active_console->cell_ink)
+#define console_cell_paper (active_console->cell_paper)
+#define console_cell_native_colors (active_console->cell_native)
+#define console_flash_phase (active_console->flash_phase)
+#define app_console_fullscreen (active_console->app_fullscreen)
+#define zx_gfx_active (active_console->graphics->gfx_active)
+#define zx_bitmap (active_console->graphics->bitmap)
+#define zx_udg (active_console->graphics->udg)
+#define zx_gfx_flash_phase (active_console->graphics->gfx_flash_phase)
+#define zx_ink (active_console->graphics->ink)
+#define zx_paper (active_console->graphics->paper)
+#define zx_text_x (active_console->graphics->text_x)
+#define zx_text_y (active_console->graphics->text_y)
+#define zx_text_bright (active_console->graphics->text_bright)
+#define zx_text_inverse (active_console->graphics->text_inverse)
+#define zx_border (active_console->graphics->border)
+#define zx_border_lines (active_console->graphics->border_lines)
+#define zx_border_right (active_console->graphics->border_right)
+#define zx_border_left_detail (active_console->graphics->border_left_detail)
+#define zx_border_right_detail (active_console->graphics->border_right_detail)
+#define zx_border_scan (active_console->graphics->border_scan)
+#define zx_border_wrap (active_console->graphics->border_wrap)
+#define zx_border_first_line (active_console->graphics->border_first_line)
+#define zx_border_total_lines (active_console->graphics->border_total_lines)
+#define zx_border_line_len (active_console->graphics->border_line_len)
+#define zx_border_raster_active (active_console->graphics->border_raster_active)
+#define zx_border_detail_active (active_console->graphics->border_detail_active)
+#define zx_border_full_active (active_console->graphics->border_full_active)
+#define zx_gfx_scale_override (active_console->graphics->gfx_scale_override)
+#define zx_cursor_x (active_console->graphics->cursor_x)
+#define zx_cursor_y (active_console->graphics->cursor_y)
+#define zx_cursor_color (active_console->graphics->cursor_color)
+#define zx_cursor_visible (active_console->graphics->cursor_visible)
+#define zx_cursor_blink_phase (active_console->graphics->cursor_blink_phase)
+#define app_line_x (active_console->graphics->line_x)
+#define app_line_y (active_console->graphics->line_y)
+#define app_line_length (active_console->graphics->line_length)
+#define app_line_active (active_console->graphics->line_active)
+#define app_input_editing (active_console->graphics->input_editing)
+#define app_input_start_x (active_console->graphics->input_start_x)
+#define app_input_length (active_console->graphics->input_len)
+#define app_input_cursor (active_console->graphics->input_pos)
+#define zx_input_gfx_x (active_console->graphics->input_gfx_x)
+#define zx_input_gfx_y (active_console->graphics->input_gfx_y)
+#define app_input_buffer (active_console->graphics->input_buffer)
+#define app_input_blink_phase (active_console->graphics->input_blink_phase)
 static unsigned char shell_file_buffer[32768];
 static zx_u64 shell_cursor_blink_phase = ~0ULL;
-static char command_history[SHELL_HISTORY_SIZE][96];
-static unsigned int history_count, history_next;
 static unsigned char keyboard_held_character[256];
 static unsigned char keyboard_held[256];
-static zx_u32 history_generation;
-static int history_file_ready;
 static char pending_basic_path[64];
 static char pending_spectrum_path[64];
 static char pending_playwav_path[64];
@@ -145,44 +255,7 @@ static unsigned char app_image[512 * 1024] __attribute__((aligned(4096)));
 static int disk_ready;
 static int console_ready;
 static int sshd_autostart_pending;
-static int zx_gfx_active;
 static int cpu_rdrand_available;
-static unsigned char zx_bitmap[6144];
-static unsigned char zx_attributes[768];
-static unsigned char zx_udg[21 * 8];
-/* Preserve the monochrome glyph even when INK == PAPER. Attribute POKEs
- * must reveal/hide it without replacing the character or losing OVER pixels. */
-static unsigned short console_cell_pixels[32 * 24][18];
-static unsigned char console_cell_valid[32 * 24];
-/* Native console cells can have independent ink/paper brightness; Spectrum
- * attribute RAM has just one BRIGHT bit shared by both colors. */
-static unsigned char console_cell_ink[32 * 24];
-static unsigned char console_cell_paper[32 * 24];
-static unsigned char console_cell_native_colors[32 * 24];
-static zx_u64 console_flash_phase = ~0ULL;
-static zx_u64 zx_gfx_flash_phase = ~0ULL;
-static unsigned int zx_ink = 7, zx_paper, zx_text_x, zx_text_y;
-static unsigned int zx_text_bright, zx_text_inverse;
-static unsigned int zx_border;
-static unsigned char zx_border_lines[312];
-static unsigned char zx_border_right[192];
-static unsigned char zx_border_left_detail[192 * ZX_BORDER_DETAIL_SAMPLES];
-static unsigned char zx_border_right_detail[192 * ZX_BORDER_DETAIL_SAMPLES];
-static unsigned char zx_border_scan[ZX_BORDER_FULL_LINES * ZX_BORDER_SCAN_STRIDE];
-static unsigned char zx_border_wrap[ZX_BORDER_DETAIL_SAMPLES];
-static unsigned int zx_border_first_line;
-static unsigned int zx_border_total_lines;
-static unsigned int zx_border_line_len;
-static int zx_border_raster_active;
-static int zx_border_detail_active;
-static int zx_border_full_active;
-static unsigned int zx_gfx_scale_override;
-static unsigned int zx_cursor_x, zx_cursor_y, zx_cursor_color = 15;
-static int zx_cursor_visible;
-static zx_u64 zx_cursor_blink_phase = ~0ULL;
-static zx_u32 app_line_x, app_line_y, app_line_length;
-static int app_line_active;
-static int app_console_fullscreen;
 static volatile int app_active;
 static volatile int app_faulted;
 static volatile zx_u64 app_fault_vector;
@@ -251,6 +324,7 @@ typedef struct {
     zx_u32 parent_pid;
     unsigned int priority;
     zx_u32 terminal_handle;
+    zx_console *console;
     unsigned char state;
     unsigned char faulted;
     unsigned char foreground;
@@ -427,16 +501,14 @@ static int cpu_random_u64(zx_u64 *value) {
                          : "=&r"(*value), "=m"(available) : : "cc");
     return available != 0;
 }
-static int app_input_editing;
 /* Preserve Ctrl+C when a polling syscall consumes its scan code before BASIC
  * reaches ZX_SYS_CHECK_BREAK (for example, while executing PAUSE/INKEY$). */
 static volatile int keyboard_break_pending;
-static zx_u32 app_input_start_x, app_input_length, app_input_cursor;
-static zx_u32 zx_input_gfx_x, zx_input_gfx_y;
-static char app_input_buffer[96];
-static zx_u64 app_input_blink_phase = ~0ULL;
 static void console_error(const char *message);
 static void console_clear(void);
+static void console_clear_screen(void);
+static void console_save_screen(zx_console *console);
+static void console_restore_screen(zx_console *console);
 static void console_refresh_input(void);
 static void app_refresh_input(void);
 static void app_update_input_cursor(void);
@@ -1589,6 +1661,7 @@ static int process_create(const char *path, unsigned int *slot_out,
     process->lazy_range_count = 0;
     process->wake_tick = 0;
     process->terminal_handle = terminal_handle;
+    process->console = active_console;
     process->foreground = foreground != 0;
     process->foreground_root = foreground_root != 0;
     process->parent_pid = current_process >= 0 &&
@@ -2878,6 +2951,33 @@ static void zx_graphics_flash_update(void) {
             zx_render_cell(cell % 32, cell / 32);
 }
 
+static void console_copy_line(char *destination, unsigned int capacity,
+                              const char *source) {
+    if (capacity == 0) return;
+    unsigned int i = 0;
+    while (i + 1 < capacity && source[i]) {
+        destination[i] = source[i];
+        ++i;
+    }
+    destination[i] = '\0';
+}
+
+static void console_history_record(const char *left, const char *right,
+                                   unsigned int right_x, zx_u32 left_color,
+                                   zx_u32 right_color) {
+    zx_console *console = active_console;
+    zx_console_line *line = &console->lines[console->line_next];
+    console_copy_line(line->left, sizeof(line->left), left);
+    console_copy_line(line->right, sizeof(line->right), right);
+    line->right_x = right_x;
+    line->left_color = left_color;
+    line->right_color = right_color;
+    console->line_next =
+        (console->line_next + 1) % ZX_CONSOLE_LINE_HISTORY;
+    if (console->line_count < ZX_CONSOLE_LINE_HISTORY)
+        ++console->line_count;
+}
+
 static void console_scroll(void) {
     for (unsigned int cell = 0; cell < 32 * 23; ++cell) {
         console_cell_valid[cell] = console_cell_valid[cell + 32];
@@ -2910,6 +3010,8 @@ static void console_line(const char *message, const char *status, zx_u32 status_
     draw_text(console_pixels, console_stride, 32, console_y, status, 2, status_color);
     draw_text(console_pixels, console_stride, 32 + 6 * 2 * 6, console_y,
               message, 2, 0x00c5d3df);
+    console_history_record(status, message, 32 + 6 * 2 * 6, status_color,
+                           0x00c5d3df);
     console_y += 18;
 }
 
@@ -4233,7 +4335,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
             fill_rect(console_pixels, console_stride, 0, 0, console_width,
                       console_height, zx_palette[zx_border]);
             zx_graphics_clear();
-        } else console_clear();
+        } else console_clear_screen();
         return 0;
     }
     if (number == ZX_SYS_GFX_SET_UDG) {
@@ -4563,7 +4665,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
             console_cell_native_colors[i] = 0;
         }
         console_flash_phase = ~0ULL;
-        console_clear();
+        console_clear_screen();
         return 0;
     }
     if (number == ZX_SYS_CONSOLE_SCROLL) {
@@ -4998,6 +5100,10 @@ static void run_application(const char *name, const char *arguments,
             return;
         }
     }
+    zx_console *shell_console = active_console;
+    zx_u32 shell_row = shell_console->row;
+    int had_fullscreen = 0;
+    console_save_screen(shell_console);
     char next_application[64];
     unsigned int name_length = 0;
     while (name[name_length] && name_length + 1 < sizeof(next_application)) {
@@ -5031,15 +5137,20 @@ static void run_application(const char *name, const char *arguments,
         app_faulted = 0;
         app_fault_vector = 0;
         app_active = 1;
+        processes[root_slot].console->foreground_pid =
+            processes[root_slot].pid;
         debug_write("ZX Fusion: entering user application from shell\r\n");
         user_enter(root_frame->rip, root_frame->user_rsp, (zx_u64)root_frame);
+        processes[root_slot].console->foreground_pid = 0;
         app_active = 0;
         if (zx_gfx_active) {
+            had_fullscreen = 1;
             zx_gfx_active = 0;
-            console_clear();
+            console_clear_screen();
         } else if (app_console_fullscreen) {
+            had_fullscreen = 1;
             app_console_fullscreen = 0;
-            console_clear();
+            console_clear_screen();
         }
         paging_address_space_deactivate();
         for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i)
@@ -5098,6 +5209,10 @@ static void run_application(const char *name, const char *arguments,
             next_application[i] = '\0';
             continue;
         }
+        if (had_fullscreen && !app_faulted) {
+            console_restore_screen(shell_console);
+            shell_console->row = shell_row;
+        }
         return;
     }
 }
@@ -5115,8 +5230,6 @@ static void console_init(const zx_boot_info *boot) {
     console_width = boot->width;
     console_height = boot->height;
     console_stride = boot->pixels_per_scanline;
-    for (unsigned int cell = 0; cell < 32 * 24; ++cell)
-        zx_attributes[cell] = 56;
     for (zx_u32 y = 0; y < console_height; ++y)
         for (zx_u32 x = 0; x < console_width; ++x)
             console_pixels[y * console_stride + x] = 0x00080d18;
@@ -5126,6 +5239,8 @@ static void console_init(const zx_boot_info *boot) {
     active_console = &consoles[0];
     for (unsigned int i = 0; i < ZX_CONSOLE_LIMIT; ++i) {
         consoles[i].screen = 0;
+        consoles[i].cell_pixels = 0;
+        consoles[i].graphics = 0;
         consoles[i].row = CONSOLE_CONTENT_TOP;
         consoles[i].prompt_row = console_height - 48;
         consoles[i].line[0] = '\0';
@@ -5135,6 +5250,19 @@ static void console_init(const zx_boot_info *boot) {
         consoles[i].draft_offset = 0;
         consoles[i].cwd[0] = '/';
         consoles[i].cwd[1] = '\0';
+        consoles[i].command_count = 0;
+        consoles[i].command_next = 0;
+        consoles[i].command_generation = 0;
+        consoles[i].command_ready = 0;
+        consoles[i].line_count = 0;
+        consoles[i].line_next = 0;
+        consoles[i].scroll_offset = 0;
+        consoles[i].scroll_active = 0;
+        for (unsigned int cell = 0; cell < 32 * 24; ++cell)
+            consoles[i].attributes[cell] = 56;
+        consoles[i].flash_phase = ~0ULL;
+        consoles[i].app_fullscreen = 0;
+        consoles[i].foreground_pid = 0;
         consoles[i].initialized = 0;
     }
     console_y = CONSOLE_CONTENT_TOP;
@@ -5234,12 +5362,21 @@ static int history_slot_valid(const unsigned char *slot) {
     return 1;
 }
 
-static int history_load(void) {
+static const char *console_history_path(unsigned int index) {
+    static const char *const paths[ZX_CONSOLE_LIMIT] = {
+        "/VAR/LOG/SHELL.HST",
+        "/VAR/LOG/SHELL2.HST",
+        "/VAR/LOG/SHELL3.HST",
+    };
+    return index < ZX_CONSOLE_LIMIT ? paths[index] : paths[0];
+}
+
+static int history_load_console(zx_console *console, const char *path) {
     unsigned char file[HISTORY_FILE_SIZE];
     zx_u32 size = 0;
-    if (!vfs_read_fixed_file("/VAR/LOG/SHELL.HST", file, sizeof(file), &size) ||
+    if (!vfs_read_fixed_file(path, file, sizeof(file), &size) ||
         size != HISTORY_FILE_SIZE) return 0;
-    history_file_ready = 1;
+    console->command_ready = 1;
     const unsigned char *slot0 = file;
     const unsigned char *slot1 = file + HISTORY_SLOT_SIZE;
     int valid0 = history_slot_valid(slot0);
@@ -5247,22 +5384,33 @@ static int history_load(void) {
     if (!valid0 && !valid1) return 1;
     const unsigned char *slot = !valid0 ? slot1 : !valid1 ? slot0 :
         (history_get_u32(slot1 + 4) > history_get_u32(slot0 + 4) ? slot1 : slot0);
-    history_generation = history_get_u32(slot + 4);
-    history_count = history_get_u32(slot + 8);
-    history_next = history_get_u32(slot + 12);
+    console->command_generation = history_get_u32(slot + 4);
+    console->command_count = history_get_u32(slot + 8);
+    console->command_next = history_get_u32(slot + 12);
     for (unsigned int entry = 0; entry < SHELL_HISTORY_SIZE; ++entry)
         for (unsigned int i = 0; i < 96; ++i)
-            command_history[entry][i] = (char)slot[16 + entry * 96 + i];
-    history_offset = 0;
-    history_draft[0] = '\0';
+            console->commands[entry][i] = (char)slot[16 + entry * 96 + i];
+    console->draft_offset = 0;
+    console->draft[0] = '\0';
     return 1;
+}
+
+static int history_load(void) {
+    int active_ok = 0;
+    for (unsigned int i = 0; i < ZX_CONSOLE_LIMIT; ++i) {
+        int ok = history_load_console(&consoles[i], console_history_path(i));
+        if (&consoles[i] == active_console) active_ok = ok;
+    }
+    return active_ok;
 }
 
 static void history_persist(void) {
     if (!history_file_ready) return;
     unsigned char file[HISTORY_FILE_SIZE];
     zx_u32 size = 0;
-    if (!vfs_read_fixed_file("/VAR/LOG/SHELL.HST", file, sizeof(file), &size) ||
+    const char *path = console_history_path(
+        (unsigned int)(active_console - consoles));
+    if (!vfs_read_fixed_file(path, file, sizeof(file), &size) ||
         size != HISTORY_FILE_SIZE) {
         debug_write("ZX Fusion: cannot read shell history file\r\n");
         history_file_ready = 0;
@@ -5279,7 +5427,7 @@ static void history_persist(void) {
         for (unsigned int i = 0; i < 96; ++i)
             slot[16 + entry * 96 + i] = (unsigned char)command_history[entry][i];
     history_put_u32(slot + HISTORY_SLOT_CHECKSUM, history_checksum(slot));
-    if (!vfs_write_fixed_file("/VAR/LOG/SHELL.HST", file, sizeof(file))) {
+    if (!vfs_write_fixed_file(path, file, sizeof(file))) {
         debug_write("ZX Fusion: shell history write failed\r\n");
         console_error("SHELL HISTORY SAVE FAILED");
         return;
@@ -5328,7 +5476,7 @@ static void history_move(int direction) {
     console_refresh_input();
 }
 
-static void console_clear(void) {
+static void console_clear_screen(void) {
     if (!console_ready) return;
     for (zx_u32 y = 0; y < console_height; ++y)
         for (zx_u32 x = 0; x < console_width; ++x)
@@ -5336,7 +5484,21 @@ static void console_clear(void) {
     draw_text(console_pixels, console_stride, 32, 24, "ZX FUSION", 3, 0x00ffffff);
     draw_text(console_pixels, console_stride, 32, 53, "ZX OS / X86-64", 1, 0x0000d8ff);
     fill_rect(console_pixels, console_stride, 32, 72, console_width - 64, 2, 0x0000d8ff);
+    for (unsigned int cell = 0; cell < 32 * 24; ++cell) {
+        console_cell_valid[cell] = 0;
+        zx_attributes[cell] = 56;
+        console_cell_native_colors[cell] = 0;
+    }
+    active_console->scroll_offset = 0;
+    active_console->scroll_active = 0;
     console_y = CONSOLE_CONTENT_TOP;
+}
+
+static void console_clear(void) {
+    if (!console_ready) return;
+    console_clear_screen();
+    active_console->line_count = 0;
+    active_console->line_next = 0;
 }
 
 static void console_save_screen(zx_console *console) {
@@ -5361,10 +5523,93 @@ static void console_restore_screen(zx_console *console) {
     }
 }
 
+static void console_scrollback_exit(void) {
+    if (!console_ready || !active_console->scroll_active) return;
+    console_restore_screen(active_console);
+    active_console->scroll_offset = 0;
+    active_console->scroll_active = 0;
+}
+
+static unsigned int console_history_rows(void) {
+    zx_u32 bottom = prompt_y - 8;
+    if (bottom <= CONSOLE_CONTENT_TOP) return 0;
+    unsigned int rows = (bottom - CONSOLE_CONTENT_TOP) / 18;
+    if (rows > ZX_CONSOLE_LINE_HISTORY) rows = ZX_CONSOLE_LINE_HISTORY;
+    return rows;
+}
+
+static void console_history_render(void) {
+    if (!console_ready) return;
+    unsigned int rows = console_history_rows();
+    if (rows == 0) return;
+    fill_rect(console_pixels, console_stride, 0, CONSOLE_CONTENT_TOP,
+              console_width, rows * 18, 0x00080d18);
+    unsigned int count = active_console->line_count;
+    unsigned int offset = active_console->scroll_offset;
+    if (offset > count) offset = count;
+    unsigned int end = count - offset;
+    unsigned int start = end > rows ? end - rows : 0;
+    unsigned int oldest = (active_console->line_next +
+                           ZX_CONSOLE_LINE_HISTORY - count) %
+                          ZX_CONSOLE_LINE_HISTORY;
+    for (unsigned int row = 0; row < rows && start + row < end; ++row) {
+        const zx_console_line *line =
+            &active_console->lines[(oldest + start + row) %
+                                   ZX_CONSOLE_LINE_HISTORY];
+        zx_u32 y = CONSOLE_CONTENT_TOP + row * 18;
+        draw_text(console_pixels, console_stride, 32, y, line->left, 2,
+                  line->left_color);
+        draw_text(console_pixels, console_stride, line->right_x, y,
+                  line->right, 2, line->right_color);
+    }
+}
+
+static void console_scrollback_enter(void) {
+    if (!console_ready || active_console->scroll_active) return;
+    unsigned int rows = console_history_rows();
+    if (active_console->line_count <= rows || !active_console->screen) return;
+    console_save_screen(active_console);
+    active_console->scroll_active = 1;
+    active_console->scroll_offset = 0;
+}
+
+static int console_scrollback_key(int ch) {
+    if (ch == ZX_KEY_PAGEUP) {
+        if (!active_console->scroll_active) console_scrollback_enter();
+        if (!active_console->scroll_active) return 1;
+        unsigned int rows = console_history_rows();
+        if (rows == 0) rows = 1;
+        active_console->scroll_offset += rows;
+        unsigned int max_offset = active_console->line_count > rows ?
+            active_console->line_count - rows : 0;
+        if (active_console->scroll_offset > max_offset)
+            active_console->scroll_offset = max_offset;
+        console_history_render();
+        return 1;
+    }
+    if (ch == ZX_KEY_PAGEDOWN) {
+        if (!active_console->scroll_active) return 1;
+        unsigned int rows = console_history_rows();
+        if (rows == 0) rows = 1;
+        if (active_console->scroll_offset > rows)
+            active_console->scroll_offset -= rows;
+        else
+            active_console->scroll_offset = 0;
+        if (active_console->scroll_offset == 0)
+            console_scrollback_exit();
+        else
+            console_history_render();
+        return 1;
+    }
+    if (active_console->scroll_active) console_scrollback_exit();
+    return 0;
+}
+
 static int console_activate(unsigned int index) {
     if (!console_ready || index >= ZX_CONSOLE_LIMIT) return -1;
+    if (active_console->scroll_active) console_scrollback_exit();
     if (active_console == &consoles[index]) return 0;
-    if (app_active || zx_gfx_active) return -1;
+    if (active_console->foreground_pid != 0 || zx_gfx_active) return -1;
     if (!active_console->screen || !consoles[index].screen) return -1;
     console_save_screen(active_console);
     active_console = &consoles[index];
@@ -5402,6 +5647,37 @@ static void console_setup_consoles(void) {
         for (unsigned int i = 0; i < ZX_CONSOLE_LIMIT; ++i)
             consoles[i].screen = 0;
         debug_write("ZX Fusion: virtual console storage unavailable\r\n");
+    }
+    unsigned int cell_pages = (unsigned int)(
+        (32u * 24u * 18u * sizeof(unsigned short) + 4095u) / 4096u);
+    unsigned char *cell_storage =
+        (unsigned char *)pmm_alloc_pages(cell_pages * ZX_CONSOLE_LIMIT);
+    if (!cell_storage) {
+        debug_write("ZX Fusion: virtual console cell storage unavailable\r\n");
+    } else {
+        for (unsigned int i = 0; i < ZX_CONSOLE_LIMIT; ++i)
+            consoles[i].cell_pixels =
+                (unsigned short (*)[18])(cell_storage +
+                    (zx_u64)i * cell_pages * 4096ULL);
+    }
+    unsigned int graphics_pages = (unsigned int)(
+        (sizeof(zx_graphics) + 4095u) / 4096u);
+    unsigned char *graphics_storage =
+        (unsigned char *)pmm_alloc_pages(graphics_pages * ZX_CONSOLE_LIMIT);
+    if (!graphics_storage) {
+        debug_write("ZX Fusion: virtual console graphics storage unavailable\r\n");
+    } else {
+        for (unsigned int i = 0; i < ZX_CONSOLE_LIMIT; ++i) {
+            zx_graphics *graphics =
+                (zx_graphics *)(graphics_storage +
+                    (zx_u64)i * graphics_pages * 4096ULL);
+            consoles[i].graphics = graphics;
+            graphics->ink = 7;
+            graphics->cursor_color = 15;
+            graphics->gfx_flash_phase = ~0ULL;
+            graphics->cursor_blink_phase = ~0ULL;
+            graphics->input_blink_phase = ~0ULL;
+        }
     }
 }
 
@@ -5812,6 +6088,7 @@ static void run_command(void) {
         console_text("RUN /USR/BIN/DRAW.ELF  GRAPHICS PAINT APP");
         console_text("CLEAR CLEAR THE SCREEN");
         console_text("CONSOLE N SWITCH TEXT CONSOLE 1-3");
+        console_text("PGUP/PGDN SCROLL CONSOLE HISTORY");
         console_text("MEM   SHOW PHYSICAL MEMORY");
         console_text("UPTIME SHOW TIME SINCE BOOT");
         console_text("HOSTNAME SHOW SYSTEM NAME FROM /ETC/HOSTNAME");
@@ -6230,6 +6507,8 @@ static void console_record_command(void) {
     draw_text(console_pixels, console_stride, 32, console_y, "ZX> ", 2, 0x0000d8ff);
     draw_text(console_pixels, console_stride, 32 + 4 * 12, console_y,
               input_line, 2, 0x00c5d3df);
+    console_history_record("ZX> ", input_line, 32 + 4 * 12, 0x0000d8ff,
+                           0x00c5d3df);
     console_y += 18;
 }
 
@@ -6637,6 +6916,7 @@ static void keyboard_handle(unsigned char scan) {
     }
     int ch = keyboard_translate_scancode(scan);
     if (ch == '\0') return;
+    if (console_scrollback_key(ch)) return;
     if (ch == '\b') {
         if (input_cursor != 0) {
             for (unsigned int i = input_cursor - 1; i < input_length; ++i)
