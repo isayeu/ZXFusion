@@ -27,4 +27,4 @@ SECTIONS
     }
     /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
 }
-ASSERT(_bss_end <= 0x7e0000, "kernel BSS overlaps fixed stacks")
+ASSERT(_bss_end <= 0x9e0000, "kernel BSS overlaps fixed stacks")

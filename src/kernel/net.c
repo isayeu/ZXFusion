@@ -427,12 +427,29 @@ typedef struct {
 static net_route net_routes[NET_ROUTE_LIMIT];
 static u32 net_route_count;
 
+/* Keep this tiny boot/network helper scalar.  The kernel deliberately keeps
+ * SSE/AVX disabled in its ABI; recent clang/GCC vectorized the four-byte loop
+ * into XMM instructions, which raised a #GP while a foreground ZX48 app was
+ * starting on hosts that leave CR4.OSFXSR clear. */
 static u32 net_mask_prefix(const u8 mask[4]) {
-    u32 bits = 0;
-    for (u32 i = 0; i < 4; ++i)
-        for (u32 bit = 0; bit < 8; ++bit)
-            if (mask[i] & (u8)(1u << (7u - bit))) ++bits;
-    return bits;
+    /* Spell the four octets out so the freestanding kernel compiler cannot
+     * turn this helper into an XMM reduction while SSE/AVX is disabled. */
+    return ((mask[0] >> 7) & 1u) + ((mask[0] >> 6) & 1u) +
+           ((mask[0] >> 5) & 1u) + ((mask[0] >> 4) & 1u) +
+           ((mask[0] >> 3) & 1u) + ((mask[0] >> 2) & 1u) +
+           ((mask[0] >> 1) & 1u) + (mask[0] & 1u) +
+           ((mask[1] >> 7) & 1u) + ((mask[1] >> 6) & 1u) +
+           ((mask[1] >> 5) & 1u) + ((mask[1] >> 4) & 1u) +
+           ((mask[1] >> 3) & 1u) + ((mask[1] >> 2) & 1u) +
+           ((mask[1] >> 1) & 1u) + (mask[1] & 1u) +
+           ((mask[2] >> 7) & 1u) + ((mask[2] >> 6) & 1u) +
+           ((mask[2] >> 5) & 1u) + ((mask[2] >> 4) & 1u) +
+           ((mask[2] >> 3) & 1u) + ((mask[2] >> 2) & 1u) +
+           ((mask[2] >> 1) & 1u) + (mask[2] & 1u) +
+           ((mask[3] >> 7) & 1u) + ((mask[3] >> 6) & 1u) +
+           ((mask[3] >> 5) & 1u) + ((mask[3] >> 4) & 1u) +
+           ((mask[3] >> 3) & 1u) + ((mask[3] >> 2) & 1u) +
+           ((mask[3] >> 1) & 1u) + (mask[3] & 1u);
 }
 
 static void net_routes_update(void) {

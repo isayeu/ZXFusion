@@ -320,9 +320,19 @@ scheduler_wait_idle:
     jmp user_return_from_ring3
 
 restore_interrupt_frame:
+    /* SAVE_INTERRUPT_FPU aligns a temporary copy of the frame down before
+       storing the FPU image.  The scheduler frame itself may be unaligned;
+       keep its exact address for the GPR pops and iretq. */
+    /* IRQs are still enabled after the common stub has entered.  Do not allow
+       another interrupt to observe the half-restored GPR frame or replace
+       %rsp between the pops and iretq; iretq restores the user's IF bit. */
+    cli
+    movq %rsp, %r11
     movq %rsp, %rax
     andq $-16, %rax
+    /* Initial process frames carry a valid reset FPU image. */
     fxrstor64 -512(%rax)
+    movq %r11, %rsp
     popq %r15
     popq %r14
     popq %r13

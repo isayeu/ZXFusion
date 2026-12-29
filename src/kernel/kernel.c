@@ -142,6 +142,19 @@ typedef struct {
     char input_buffer[96];
     zx_u64 input_blink_phase;
 } zx_graphics;
+#define ZX_CONSOLE_CELL_COUNT (32u * 24u)
+typedef struct {
+    unsigned char valid[ZX_CONSOLE_CELL_COUNT];
+    unsigned char attributes[ZX_CONSOLE_CELL_COUNT];
+    unsigned char ink[ZX_CONSOLE_CELL_COUNT];
+    unsigned char paper[ZX_CONSOLE_CELL_COUNT];
+    unsigned char native_colors[ZX_CONSOLE_CELL_COUNT];
+    unsigned short pixels[ZX_CONSOLE_CELL_COUNT][18];
+} zx_console_cell_snapshot;
+typedef struct zx_console_cell_history_node {
+    struct zx_console_cell_history_node *next;
+    zx_console_cell_snapshot snapshot;
+} zx_console_cell_history_node;
 typedef struct {
     zx_u32 *screen;
     zx_u32 *user_screen;
@@ -149,6 +162,14 @@ typedef struct {
     zx_u32 row;
     zx_u32 prompt_row;
     zx_tty tty;
+    zx_console_cell_history_node *cell_history_head;
+    zx_console_cell_history_node *cell_history_tail;
+    unsigned int cell_history_count;
+    char output_line[96];
+    unsigned int output_length;
+    unsigned char output_ansi_state;
+    unsigned int output_ansi_param;
+    unsigned char output_ansi_have_param;
     char draft[96];
     unsigned int draft_offset;
     char cwd[64];
@@ -263,7 +284,11 @@ static int cpu_rdrand_available;
 static volatile int app_active;
 static volatile int app_faulted;
 static volatile zx_u64 app_fault_vector;
-enum { ZX_PROCESS_LIMIT = 8, ZX_PROCESS_STACK_SIZE = 16384 };
+/* A foreground launch performs ELF mapping, VFS and console setup on the
+ * shell's kernel stack.  Keep the saved interrupt frame at the bottom of a
+ * generously sized stack so that this deep path cannot overwrite it before
+ * the scheduler returns through iretq. */
+enum { ZX_PROCESS_LIMIT = 8, ZX_PROCESS_STACK_SIZE = 32768 };
 #define ZX_PROCESS_ARGS_MAX 256
 #define ZX_PROCESS_ENV_MAX 256
 /* Double-NUL-terminated argv/env vectors: each string is NUL-terminated and
@@ -365,10 +390,20 @@ typedef struct {
 } zx_process;
 
 enum { ZX_PTY_LIMIT = 4 };
+/* One full 6912-byte ZX screen is 13824 bytes in ASCII-hex plus framing.
+ * 16 KiB per PTY covers that frame and keeps the kernel BSS within the fixed
+ * low-memory layout. */
+enum { ZX_PTY_GRAPHICS_BUFFER_MAX = 16384 };
 typedef struct {
     zx_u32 handle, owner_pid, child_pid;
     unsigned int child_slot;
     zx_tty tty;
+    /* Graphics protocol data is kept separate from the interactive TTY ring.
+     * A full ZX screen expands to more than 14 KiB as ASCII-hex, so it must
+     * not be rejected just because the 4 KiB line-oriented ring is busy. */
+    unsigned char graphics_output[ZX_PTY_GRAPHICS_BUFFER_MAX];
+    unsigned int graphics_output_head;
+    unsigned int graphics_output_count;
     unsigned char active;
 } zx_pty;
 static zx_process processes[ZX_PROCESS_LIMIT];
@@ -423,11 +458,28 @@ static int current_process_is_sshd(void) {
     return 1;
 }
 
+/* FPUTEST is an opt-in diagnostic binary. Mirror only its fixed result line
+ * to the debug log so headless VM regressions can verify the exact outcome
+ * without exposing arbitrary application output. */
+static int current_process_is_fputest(void) {
+    static const char name[] = "/MNT/VDISK/FPUTEST.ELF";
+    if (current_process < 0 || current_process >= ZX_PROCESS_LIMIT) return 0;
+    for (unsigned int i = 0; i < sizeof(name); ++i) {
+        char left = processes[current_process].name[i];
+        char right = name[i];
+        if (left >= 'a' && left <= 'z') left -= 'a' - 'A';
+        if (right >= 'a' && right <= 'z') right -= 'a' - 'A';
+        if (left != right) return 0;
+    }
+    return 1;
+}
+
 /* A native emulator may replace only its bounded diagnostic file outside
  * /HOME. This does not grant applications general access to /VAR/LOG. */
 static int current_process_can_write_zx48_log(const char *path, zx_u64 size) {
     static const char name[] = "/USR/BIN/ZX48.ELF";
     static const char log[] = "/VAR/LOG/ZX48.LOG";
+    static const char math[] = "/VAR/LOG/ZX48.MATH";
     if (size > 8192u || current_process < 0 || current_process >= ZX_PROCESS_LIMIT)
         return 0;
     /* FAT app lookup is case-insensitive and permits omitting .ELF. Match
@@ -438,12 +490,14 @@ static int current_process_can_write_zx48_log(const char *path, zx_u64 size) {
         if (i == sizeof(name) - 5 && ch == 0) break;
         if (ch != name[i]) return 0;
     }
+    int log_match = 1, math_match = 1;
     for (unsigned int i = 0; i < sizeof(log); ++i) {
         char ch = path[i];
         if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
-        if (ch != log[i]) return 0;
+        if (ch != log[i]) log_match = 0;
+        if (ch != math[i]) math_match = 0;
     }
-    return 1;
+    return log_match || math_match;
 }
 
 static int cpu_disable_osxsave(void) {
@@ -596,7 +650,7 @@ static void arch_init(void) {
     gdt[2] = 0x00cf92000000ffffULL; /* kernel data */
     gdt[3] = 0x00cff2000000ffffULL; /* user data */
     gdt[4] = 0x00affa000000ffffULL; /* user code */
-    tss.rsp0 = 0x7e0000ULL;
+    tss.rsp0 = 0x9e0000ULL;
     tss.io_map_base = sizeof(tss);
     zx_u64 base = (zx_u64)&tss;
     zx_u64 limit = sizeof(tss) - 1;
@@ -1822,10 +1876,8 @@ static int process_create(const char *path, unsigned int *slot_out,
         }
     }
     image_entropy ^= (zx_u64)image_aslr_counter++;
-    unsigned int image_slots =
-        (unsigned int)(image_aslr_max / 4096ULL) + 1u;
-    zx_u64 image_bias =
-        (image_entropy % image_slots) * 4096ULL;
+    unsigned int image_slots = (unsigned int)(image_aslr_max / 4096ULL) + 1u;
+    zx_u64 image_bias = (image_entropy % image_slots) * 4096ULL;
     int image_ready = stack_ready &&
         elf64_load(app_image, image_size, image_bias, &entry,
                    process->lazy_ranges, ELF64_LAZY_RANGE_LIMIT,
@@ -1948,6 +2000,91 @@ static int terminal_write_output(zx_pty *terminal, const unsigned char *data,
     return terminal && zx_tty_output_write(&terminal->tty, data, length);
 }
 
+static int terminal_graphics_queue(zx_pty *terminal,
+                                   const unsigned char *data,
+                                   unsigned int length) {
+    if (!terminal || terminal->tty.input_closed ||
+        length > ZX_PTY_GRAPHICS_BUFFER_MAX - terminal->graphics_output_count)
+        return 0;
+    unsigned int tail = (terminal->graphics_output_head +
+                         terminal->graphics_output_count) %
+                        ZX_PTY_GRAPHICS_BUFFER_MAX;
+    for (unsigned int i = 0; i < length; ++i)
+        terminal->graphics_output[(tail + i) % ZX_PTY_GRAPHICS_BUFFER_MAX] =
+            data[i];
+    terminal->graphics_output_count += length;
+    return 1;
+}
+
+static int terminal_graphics_get(zx_pty *terminal) {
+    if (!terminal || !terminal->graphics_output_count) return -1;
+    unsigned char byte = terminal->graphics_output[
+        terminal->graphics_output_head];
+    terminal->graphics_output_head = (terminal->graphics_output_head + 1) %
+                                     ZX_PTY_GRAPHICS_BUFFER_MAX;
+    --terminal->graphics_output_count;
+    return byte;
+}
+
+static int terminal_graphics_cursor(zx_pty *terminal, unsigned int column,
+                                    unsigned int row) {
+    char sequence[24];
+    unsigned int length = 0;
+    sequence[length++] = 0x1b;
+    sequence[length++] = '[';
+    unsigned int value = row + 1;
+    char digits[6];
+    unsigned int count = 0;
+    do { digits[count++] = (char)('0' + value % 10); value /= 10; } while (value);
+    while (count) sequence[length++] = digits[--count];
+    sequence[length++] = ';';
+    value = column + 1;
+    count = 0;
+    do { digits[count++] = (char)('0' + value % 10); value /= 10; } while (value);
+    while (count) sequence[length++] = digits[--count];
+    sequence[length++] = 'H';
+    return terminal_write_output(terminal, (const unsigned char *)sequence, length);
+}
+
+static int terminal_graphics_plot(zx_pty *terminal, unsigned int x,
+                                  unsigned int y) {
+    /* A ZX pixel is represented by one terminal cell. This deliberately
+     * favors portability over a terminal-specific sixel/kitty extension. */
+    if (!terminal_graphics_cursor(terminal, x / 8u, y / 8u)) return 0;
+    return terminal_write_output(terminal, (const unsigned char *)"#", 1);
+}
+
+/* ZXG1 is a DCS stream understood by a future graphical SSH client. Payloads
+ * are ASCII-hex so control bytes cannot terminate or corrupt an SSH PTY. */
+static int terminal_graphics_emit(zx_pty *terminal, const char *operation,
+                                  unsigned int offset,
+                                  const unsigned char *data,
+                                  unsigned int length) {
+    char frame[720];
+    unsigned int used = 0;
+    frame[used++] = 0x1b; frame[used++] = 'P';
+    frame[used++] = 'Z'; frame[used++] = 'X'; frame[used++] = 'G';
+    frame[used++] = '1'; frame[used++] = ';';
+    while (*operation && used + 1 < sizeof(frame)) frame[used++] = *operation++;
+    frame[used++] = ';';
+    char digits[12];
+    unsigned int count = 0, value = offset;
+    do { digits[count++] = (char)('0' + value % 10); value /= 10; } while (value);
+    while (count) frame[used++] = digits[--count];
+    frame[used++] = ';';
+    count = 0; value = length;
+    do { digits[count++] = (char)('0' + value % 10); value /= 10; } while (value);
+    while (count) frame[used++] = digits[--count];
+    frame[used++] = ':';
+    static const char hex[] = "0123456789ABCDEF";
+    for (unsigned int i = 0; i < length && used + 3 < sizeof(frame); ++i) {
+        frame[used++] = hex[data[i] >> 4];
+        frame[used++] = hex[data[i] & 15u];
+    }
+    frame[used++] = 0x1b; frame[used++] = '\\';
+    return terminal_graphics_queue(terminal, (const unsigned char *)frame, used);
+}
+
 static int terminal_put_char(zx_pty *terminal, int ch) {
     return terminal && zx_tty_line_key(&terminal->tty, ch);
 }
@@ -1973,7 +2110,7 @@ static zx_u64 scheduler_select(int old_index) {
         current_process = -1;
         app_active = 0;
         paging_address_space_deactivate();
-        tss.rsp0 = 0x7e0000ULL;
+        tss.rsp0 = 0x9e0000ULL;
         for (unsigned int i = 0; i < ZX_PROCESS_LIMIT; ++i)
             if (processes[i].state == ZX_PROCESS_ZOMBIE) process_reap(i);
         if (scheduler_idle_frame) {
@@ -2058,7 +2195,7 @@ zx_u64 scheduler_tick(zx_u64 frame_pointer) {
         current_process = -1;
         app_active = 0;
         paging_address_space_deactivate();
-        tss.rsp0 = 0x7e0000ULL;
+        tss.rsp0 = 0x9e0000ULL;
         return idle;
     }
     int next = scheduler_pick_next(old);
@@ -2070,7 +2207,7 @@ zx_u64 scheduler_tick(zx_u64 frame_pointer) {
             current_process = -1;
             app_active = 0;
             paging_address_space_deactivate();
-            tss.rsp0 = 0x7e0000ULL;
+            tss.rsp0 = 0x9e0000ULL;
             return idle;
         }
         if (process->state == ZX_PROCESS_READY) process->state = ZX_PROCESS_RUNNING;
@@ -2121,7 +2258,7 @@ static zx_u64 return_to_shell_from_foreground(void) {
     current_process = -1;
     app_active = 0;
     paging_address_space_deactivate();
-    tss.rsp0 = 0x7e0000ULL;
+    tss.rsp0 = 0x9e0000ULL;
     return 1;
 }
 
@@ -2281,10 +2418,12 @@ int exception_dispatch(zx_u64 vector, zx_u64 error, zx_u64 rip, zx_u64 cr2,
     debug_hex(error);
     debug_write(" rip=0x");
     debug_hex(rip);
-    if (vector == 14) {
-        debug_write(" cr2=0x");
-        debug_hex(cr2);
-    }
+    debug_write(" cr2=0x");
+    debug_hex(cr2);
+    debug_write(" cs=0x");
+    debug_hex(code_segment);
+    debug_write(" proc=");
+    debug_hex(current_process < 0 ? 0xFFFFFFFFu : (unsigned int)current_process);
     debug_write("\r\n");
     /* A fault raised at CPL3 belongs to the foreground app. The ISR stub
        returns through user_return_from_ring3, discarding the user frame. */
@@ -2350,7 +2489,11 @@ static const unsigned char *glyph(char ch) {
     static const unsigned char at[7] = {14,17,23,21,23,16,14};
     static const unsigned char backslash[7] = {16,8,8,4,2,2,1};
     static const unsigned char caret[7] = {4,10,17,0,0,0,0};
-    static const unsigned char backtick[7] = {8,4,2,0,0,0,0};
+    /* Spectrum uses character 0x60 for the pound sign rather than an ASCII
+       backtick.  Keep the same byte value so tokenized BASIC text renders
+       with the original ROM character set. */
+    static const unsigned char pound[7] = {14,5,5,30,4,4,31};
+    static const unsigned char copyright[7] = {14,17,21,21,21,17,14};
     static const unsigned char left_brace[7] = {2,4,4,8,4,4,2};
     static const unsigned char pipe[7] = {4,4,4,4,4,4,4};
     static const unsigned char right_brace[7] = {8,4,4,2,4,4,8};
@@ -2383,7 +2526,8 @@ static const unsigned char *glyph(char ch) {
     if (ch == '@') return at;
     if (ch == '\\') return backslash;
     if (ch == '^') return caret;
-    if (ch == '`') return backtick;
+    if (ch == '`') return pound;
+    if ((unsigned char)ch == 0x7f) return copyright;
     if (ch == '{') return left_brace;
     if (ch == '|') return pipe;
     if (ch == '}') return right_brace;
@@ -2944,6 +3088,30 @@ static void console_history_record(const char *left, const char *right,
 }
 
 static void console_scroll(void) {
+    zx_console *console = active_console;
+    unsigned int snapshot_pages = (unsigned int)(
+        (sizeof(zx_console_cell_history_node) + 4095u) / 4096u);
+    zx_console_cell_history_node *node =
+        (zx_console_cell_history_node *)pmm_alloc_pages(snapshot_pages);
+    if (node) {
+        node->next = 0;
+        zx_console_cell_snapshot *snapshot = &node->snapshot;
+        for (unsigned int cell = 0; cell < ZX_CONSOLE_CELL_COUNT; ++cell) {
+            snapshot->valid[cell] = console_cell_valid[cell];
+            snapshot->attributes[cell] = zx_attributes[cell];
+            snapshot->ink[cell] = console_cell_ink[cell];
+            snapshot->paper[cell] = console_cell_paper[cell];
+            snapshot->native_colors[cell] = console_cell_native_colors[cell];
+            for (unsigned int y = 0; y < 18; ++y)
+                snapshot->pixels[cell][y] = console_cell_pixels[cell][y];
+        }
+        if (console->cell_history_tail)
+            console->cell_history_tail->next = node;
+        else
+            console->cell_history_head = node;
+        console->cell_history_tail = node;
+        ++console->cell_history_count;
+    }
     for (unsigned int cell = 0; cell < 32 * 23; ++cell) {
         console_cell_valid[cell] = console_cell_valid[cell + 32];
         zx_attributes[cell] = zx_attributes[cell + 32];
@@ -2969,6 +3137,29 @@ static void console_scroll(void) {
     console_y = content_bottom - line_height;
 }
 
+static void console_render_cell_snapshot(void) {
+    zx_console *console = active_console;
+    if (!console_ready || !console->cell_history_tail || zx_gfx_active) return;
+    const zx_console_cell_snapshot *snapshot =
+        &console->cell_history_tail->snapshot;
+    for (unsigned int cell = 0; cell < ZX_CONSOLE_CELL_COUNT; ++cell) {
+        unsigned int x0 = 32 + (cell % 32) * 12;
+        unsigned int y0 = CONSOLE_CONTENT_TOP + (cell / 32) * 18;
+        if (x0 + 12 > console_width || y0 + 18 > prompt_y - 8) continue;
+        unsigned int attribute = snapshot->attributes[cell];
+        unsigned int bright = (attribute & 0x40u) ? 8u : 0;
+        unsigned int ink = snapshot->native_colors[cell] ?
+            snapshot->ink[cell] : (attribute & 7u) | bright;
+        unsigned int paper = snapshot->native_colors[cell] ?
+            snapshot->paper[cell] : ((attribute >> 3) & 7u) | bright;
+        if (!snapshot->valid[cell]) paper = 0;
+        for (unsigned int y = 0; y < 18; ++y)
+            for (unsigned int x = 0; x < 12; ++x)
+                console_pixels[(y0 + y) * console_stride + x0 + x] =
+                    zx_palette[(snapshot->pixels[cell][y] & (1u << x)) ? ink : paper];
+    }
+}
+
 static void console_line(const char *message, const char *status, zx_u32 status_color) {
     if (!console_ready) return;
     if (console_y + 18 > prompt_y - 8) console_scroll();
@@ -2984,8 +3175,94 @@ static void console_ok(const char *message) {
     console_line(message, "[ OK ]", 0x0000e890);
 }
 
+/* Render bytes from the local console TTY output ring.  Keeping this path
+ * separate from console_line() makes local output obey the same queued TTY
+ * ownership rules as PTYs, while retaining the Spectrum-style line history. */
+static void console_tty_flush(void) {
+    zx_console *console = active_console;
+    int byte;
+    while ((byte = zx_tty_output_get(&console->tty)) >= 0) {
+        /* Keep ANSI state per console so fragmented output cannot leak
+         * between virtual consoles. */
+        if (console->output_ansi_state == 1) {
+            if (byte == '[') {
+                console->output_ansi_state = 2;
+                console->output_ansi_param = 0;
+                console->output_ansi_have_param = 0;
+            } else {
+                console->output_ansi_state = 0;
+            }
+            continue;
+        }
+        if (console->output_ansi_state == 2) {
+            if (byte >= '0' && byte <= '9') {
+                if (console->output_ansi_param < 1000)
+                    console->output_ansi_param =
+                        console->output_ansi_param * 10 + (unsigned int)(byte - '0');
+                console->output_ansi_have_param = 1;
+                continue;
+            }
+            if (byte == ';') continue;
+            if (byte >= 0x40 && byte <= 0x7e) {
+                unsigned int param = console->output_ansi_have_param ?
+                    console->output_ansi_param : 0;
+                if (byte == 'J' && (param == 0 || param == 2)) {
+                    console->output_length = 0;
+                    console_clear_screen();
+                } else if (byte == 'K') {
+                    console->output_length = 0;
+                }
+                console->output_ansi_state = 0;
+                console->output_ansi_param = 0;
+                console->output_ansi_have_param = 0;
+                continue;
+            }
+            console->output_ansi_state = 0;
+            continue;
+        }
+        if (byte == 0x1b) {
+            console->output_ansi_state = 1;
+            continue;
+        }
+        if (byte == '\r') continue;
+        if (byte == '\n') {
+            console->output_line[console->output_length] = '\0';
+            console_line(console->output_line, "      ", 0x0000e890);
+            console->output_length = 0;
+            continue;
+        }
+        if (byte == '\b') {
+            if (console->output_length) --console->output_length;
+            continue;
+        }
+        if (byte < 32 || byte > 126) continue;
+        if (console->output_length + 1 >= sizeof(console->output_line)) {
+            console->output_line[console->output_length] = '\0';
+            console_line(console->output_line, "      ", 0x0000e890);
+            console->output_length = 0;
+        }
+        console->output_line[console->output_length++] = (char)byte;
+    }
+    if (console->output_length) {
+        console->output_line[console->output_length] = '\0';
+        console_line(console->output_line, "      ", 0x0000e890);
+        console->output_length = 0;
+    }
+}
+
 static void console_text(const char *message) {
-    console_line(message, "      ", 0x0000e890);
+    if (!console_ready || !message) return;
+    unsigned int length = 0;
+    while (message[length]) ++length;
+    if (!zx_tty_output_write(&active_console->tty,
+                             (const unsigned char *)message, length)) {
+        /* Preserve the old bounded line behaviour if a caller ever fills the
+         * ring: flush it and retry once before dropping the message. */
+        console_tty_flush();
+        (void)zx_tty_output_write(&active_console->tty,
+                                  (const unsigned char *)message, length);
+    }
+    console_tty_flush();
 }
 
 static unsigned int app_input_capacity(void) {
@@ -3115,11 +3392,117 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         return (zx_u64)-1;
     if (current_process >= 0 && current_process < ZX_PROCESS_LIMIT &&
         processes[current_process].terminal_handle) {
+        zx_pty *graphics_terminal =
+            terminal_find(processes[current_process].terminal_handle);
         if (number == ZX_SYS_CONSOLE_CLEAR) {
             static const unsigned char clear_sequence[] = "\033[2J\033[H";
-            zx_pty *terminal = terminal_find(processes[current_process].terminal_handle);
-            return terminal_write_output(terminal, clear_sequence,
+            return terminal_write_output(graphics_terminal, clear_sequence,
                                          sizeof(clear_sequence) - 1) ? 0 : (zx_u64)-1;
+        }
+        if (number == ZX_SYS_GFX_MODE) {
+            if (argument1 > 1) return (zx_u64)-1;
+            static const unsigned char clear_sequence[] = "\033[2J\033[H";
+            if (!terminal_graphics_emit(graphics_terminal, "MD",
+                                        (unsigned int)argument1, 0, 0))
+                return (zx_u64)-1;
+            return terminal_write_output(graphics_terminal, clear_sequence,
+                                         sizeof(clear_sequence) - 1) ? 0 : (zx_u64)-1;
+        }
+        if (number == ZX_SYS_GFX_CLEAR) {
+            static const unsigned char clear_sequence[] = "\033[2J\033[H";
+            if (!terminal_graphics_emit(graphics_terminal, "FR", 0, 0, 0))
+                return (zx_u64)-1;
+            return terminal_write_output(graphics_terminal, clear_sequence,
+                                         sizeof(clear_sequence) - 1) ? 0 : (zx_u64)-1;
+        }
+        if (number == ZX_SYS_GFX_TEXT_AT) {
+            unsigned int length = (unsigned int)(argument4 & 0xffu);
+            if (length == 0 || length > 100 || argument3 == 0 ||
+                argument1 >= 32 || argument2 >= 24 ||
+                !process_user_range_mapped(argument3, length))
+                return (zx_u64)-1;
+            if (!terminal_graphics_cursor(graphics_terminal,
+                                          (unsigned int)argument1,
+                                          (unsigned int)argument2))
+                return (zx_u64)-1;
+            return terminal_write_output(graphics_terminal,
+                                         (const unsigned char *)argument3,
+                                         length) ? 0 : (zx_u64)-1;
+        }
+        if (number == ZX_SYS_GFX_SET_UDG) {
+            if (argument1 >= 21 || argument2 == 0 ||
+                !process_user_range_mapped(argument2, 8)) return (zx_u64)-1;
+            return terminal_graphics_emit(graphics_terminal, "UDG",
+                                          (unsigned int)argument1,
+                                          (const unsigned char *)argument2, 8) ?
+                0 : (zx_u64)-1;
+        }
+        if (number == ZX_SYS_GFX_WRITE_BYTE) {
+            if (argument1 < 16384 || argument1 >= 16384 + sizeof(zx_bitmap) ||
+                argument2 > 255) return (zx_u64)-1;
+            unsigned char value = (unsigned char)argument2;
+            return terminal_graphics_emit(graphics_terminal, "WB",
+                                          (unsigned int)(argument1 - 16384),
+                                          &value, 1) ? 0 : (zx_u64)-1;
+        }
+        if (number == ZX_SYS_GFX_WRITE_ATTRIBUTE) {
+            if (argument1 < 22528 ||
+                argument1 >= 22528 + sizeof(zx_attributes) || argument2 > 255)
+                return (zx_u64)-1;
+            unsigned char value = (unsigned char)argument2;
+            return terminal_graphics_emit(graphics_terminal, "WA",
+                                          (unsigned int)(argument1 - 22528),
+                                          &value, 1) ? 0 : (zx_u64)-1;
+        }
+        if (number == ZX_SYS_GFX_LOAD_SCREEN) {
+            if (argument1 == 0 || !process_user_range_mapped(argument1, 6912))
+                return (zx_u64)-1;
+            const unsigned char *screen = (const unsigned char *)argument1;
+            for (unsigned int offset = 0; offset < 6912; offset += 256) {
+                unsigned int length = 6912 - offset;
+                if (length > 256) length = 256;
+                if (!terminal_graphics_emit(graphics_terminal, "FB", offset,
+                                            screen + offset, length))
+                    return (zx_u64)-1;
+            }
+            return 0;
+        }
+        if (number == ZX_SYS_GFX_PLOT) {
+            if ((long long)argument1 < 0 || (long long)argument2 < 0 ||
+                argument1 >= 256 || argument2 >= 192) return (zx_u64)-1;
+            unsigned char point[4] = {
+                (unsigned char)argument1, (unsigned char)(argument1 >> 8),
+                (unsigned char)argument2, (unsigned char)(argument2 >> 8)};
+            return terminal_graphics_emit(graphics_terminal, "PX", 0,
+                                          point, sizeof(point)) ? 0 : (zx_u64)-1;
+        }
+        if (number == ZX_SYS_GFX_COLORS) {
+            if (argument1 > 15 || argument2 > 15) return (zx_u64)-1;
+            unsigned char colors[2] = {(unsigned char)argument1,
+                                       (unsigned char)argument2};
+            return terminal_graphics_emit(graphics_terminal, "CL", 0,
+                                          colors, sizeof(colors)) ? 0 : (zx_u64)-1;
+        }
+        if (number == ZX_SYS_GFX_BORDER) {
+            if (argument1 > 7) return (zx_u64)-1;
+            unsigned char border = (unsigned char)argument1;
+            return terminal_graphics_emit(graphics_terminal, "BD", 0,
+                                          &border, 1) ? 0 : (zx_u64)-1;
+        }
+        if (number == ZX_SYS_GFX_STYLE) {
+            if (argument1 > 1 || argument2 > 1) return (zx_u64)-1;
+            unsigned char style[2] = {(unsigned char)argument1,
+                                      (unsigned char)argument2};
+            return terminal_graphics_emit(graphics_terminal, "ST", 0,
+                                          style, sizeof(style)) ? 0 : (zx_u64)-1;
+        }
+        if (number == ZX_SYS_GFX_PLOT) {
+            if ((long long)argument1 < 0 || (long long)argument2 < 0 ||
+                argument1 >= 256 || argument2 >= 192)
+                return (zx_u64)-1;
+            return terminal_graphics_plot(graphics_terminal,
+                                          (unsigned int)argument1,
+                                          (unsigned int)argument2) ? 0 : (zx_u64)-1;
         }
         if (number == ZX_SYS_GFX_MODE || number == ZX_SYS_GFX_SET_UDG ||
             number == ZX_SYS_GFX_STYLE || number == ZX_SYS_GFX_TEXT_AT ||
@@ -4000,6 +4383,7 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         unsigned char *output = (unsigned char *)argument2;
         while (read < argument3) {
             int byte = zx_tty_output_get(&terminal->tty);
+            if (byte < 0) byte = terminal_graphics_get(terminal);
             if (byte < 0) break;
             output[read++] = (unsigned char)byte;
         }
@@ -4058,6 +4442,15 @@ zx_u64 syscall_dispatch(zx_u64 number, zx_u64 argument1, zx_u64 argument2,
         if (sshd_name_match) {
             sshd_log_append(message, (unsigned int)argument2);
             return 0;
+        }
+        if (current_process_is_fputest() && argument2 >= 11 &&
+            message[0] == 'F' && message[1] == 'P' && message[2] == 'U' &&
+            message[3] == ' ' && message[4] == 'C' && message[5] == 'O' &&
+            message[6] == 'N' && message[7] == 'T' && message[8] == 'E' &&
+            message[9] == 'X' && message[10] == 'T') {
+            debug_write("ZX Fusion FPUTEST: ");
+            debug_write(message);
+            debug_write("\r\n");
         }
         if (zx_gfx_active) {
             for (zx_u64 i = 0; i < argument2; ++i) zx_graphics_character(message[i]);
@@ -5228,6 +5621,9 @@ static void console_init(const zx_boot_info *boot) {
         consoles[i].screen = 0;
         consoles[i].user_screen = 0;
         consoles[i].cell_pixels = 0;
+        consoles[i].cell_history_head = 0;
+        consoles[i].cell_history_tail = 0;
+        consoles[i].cell_history_count = 0;
         consoles[i].graphics = 0;
         consoles[i].row = CONSOLE_CONTENT_TOP;
         consoles[i].prompt_row = console_height - 48;
@@ -5581,11 +5977,15 @@ static void console_scrollback_enter(void) {
     console_save_screen(active_console);
     active_console->scroll_active = 1;
     active_console->scroll_offset = 0;
+    console_render_cell_snapshot();
 }
 
 static int console_scrollback_key(int ch) {
     if (ch == ZX_KEY_PAGEUP) {
-        if (!active_console->scroll_active) console_scrollback_enter();
+        if (!active_console->scroll_active) {
+            console_scrollback_enter();
+            if (active_console->scroll_active) return 1;
+        }
         if (!active_console->scroll_active) return 1;
         unsigned int rows = console_history_rows();
         if (rows == 0) rows = 1;
@@ -6276,6 +6676,13 @@ static void shell_run_ip(void) {
 }
 
 static void run_command(void) {
+    /* Completion appends a separator after a unique command/file.  Normalize
+     * that editor-only whitespace before dispatch so `pw<Tab><Enter>` follows
+     * the same command path as typing `pwd` directly. */
+    while (input_length && (input_line[input_length - 1] == ' ' ||
+                            input_line[input_length - 1] == '\t')) {
+        input_line[--input_length] = '\0';
+    }
     if (input_length == 0) return;
     if (input_length == 4 && input_line[0] == 'h' && input_line[1] == 'e' &&
         input_line[2] == 'l' && input_line[3] == 'p') {
@@ -7482,16 +7889,15 @@ void kernel_main(zx_boot_info *boot) {
             zx_console *shell_console = active_console;
             unsigned char scan;
             while (keyboard_pop_scancode(&scan)) {
-                if ((scan & 0x7f) == 0x0f) {
-                    if ((scan & 0x80) == 0)
-                        (void)zx_tty_input_put(&active_console->tty,
-                                               CONSOLE_KEY_COMPLETE);
-                } else {
-                    int key = keyboard_translate_scancode(scan);
-                    if (key != '\0')
-                        (void)zx_tty_input_put(&active_console->tty,
-                                               (unsigned short)key);
-                }
+                /* Translate first so QMP/PS2 implementations that expose Tab
+                 * as a normal printable control byte follow the same path as
+                 * the raw 0x0f scan code.  Releases translate to NUL and are
+                 * naturally ignored. */
+                int key = keyboard_translate_scancode(scan);
+                if (key == '\t') key = CONSOLE_KEY_COMPLETE;
+                if (key != '\0')
+                    (void)zx_tty_input_put(&active_console->tty,
+                                           (unsigned short)key);
                 console_tty_poll();
                 if (active_console != shell_console ||
                     shell_console->foreground_pid != 0)

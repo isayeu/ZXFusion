@@ -146,7 +146,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE_PREFIX *st) {
     typedef EFI_STATUS(EFIAPI *OPEN_VOLUME)(void *, void **);
     if (EFI_ERROR(((OPEN_VOLUME)((void **)fs)[1])(fs, &root))) goto fail;
     typedef EFI_STATUS(EFIAPI *OPEN_FILE)(void *, void **, const CHAR16 *, UINT64, UINT64);
-    UINTN variant = (UINTN)(random_u32() % 32u);
+    /* KERNEL31 would overlap the fixed scheduler stack; the image builder
+       ships variants 0..30. */
+    UINTN variant = (UINTN)(random_u32() % 31u);
     UINT64 kernel_base = 0x200000ULL + (UINT64)variant * 0x10000ULL;
     CHAR16 kernel_name[24];
     kernel_file_name(variant, kernel_name);

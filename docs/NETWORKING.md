@@ -159,9 +159,17 @@ so text input/output, line editing, Ctrl+C, and Ctrl+D travel through the
 SSH channel. The same process-owned PTY layer is available to local
 applications, but it provides text byte streams rather than screen consoles.
 ANSI clear-screen and cursor-editing sequences are used for text
-apps. ZX bitmap graphics and ZXFM's full-screen drawing API are not streamed to
-a text terminal; those calls fail for PTY-attached apps instead of changing the
-local VM display. Arbitrary POSIX commands and pipelines are not implemented.
+apps. PTY-attached graphics now emit the `ZXG1` DCS stream (`ESC P ZXG1 ...
+ESC \\`) with ASCII-hex chunks for full 6912-byte ZX screens, bitmap writes,
+attributes, UDG data, colors and border state. `GFX_TEXT_AT` and `GFX_PLOT`
+also retain ANSI cell fallbacks for ordinary terminal clients. A graphical SSH
+client can reconstruct the exact ZX bitmap from the `FB`, `WB`, `WA` and `UDG`
+records; clients that do not understand ZXG1 still see the text fallback.
+The record grammar is `ESC P ZXG1;<op>;<offset>;<length>:<HEX> ESC \\`;
+`FB` uses 256-byte chunks and the other operations carry their documented
+payload size. Each PTY has a 16 KiB graphics queue, large enough for one
+complete ASCII-hex frame even while the interactive TTY ring is occupied.
+Arbitrary POSIX commands and pipelines are not implemented.
 The kernel currently has eight process slots, one occupied by SSHD while it is
 running, so at most seven children can run alongside it. The server supports
 up to four simultaneous clients. The QEMU

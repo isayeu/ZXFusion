@@ -116,7 +116,10 @@ The Z80 core has an internal Q-latch that stores the previous F value after a
 flag-writing instruction, NMOS SCF/CCF X/Y handling, C±1 block-input
 arithmetic, repeated block-instruction extra-cycle flags, and MEMPTR/WZ
 behavior. This state is internal to the CPU and is not written to SNA or Z80
-snapshot formats. All six host `z80test-runner` suites now pass, including the
+snapshot formats. Pending INT/NMI requests and the post-EI interrupt delay are
+also CPU execution state, not fields in either snapshot format; restoring a
+snapshot therefore cannot resume that interrupt boundary exactly. All six host
+`z80test-runner` suites now pass, including the
 strict flags, full, CCF, and MEMPTR suites. Explicit PULSE/TZX waveform loading
 is available for custom EAR loaders. The next compatibility work is VM coverage
 of a license-cleared machine-code/game corpus with golden screen/audio frames,

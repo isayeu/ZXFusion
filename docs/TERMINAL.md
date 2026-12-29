@@ -44,6 +44,11 @@ after a POSIX compatibility layer exists.
 - A reusable `zx_tty` core owns input/output rings, line editing, echo and
   ownership flags. SSHD PTY objects embed it; each local console owns a
   `zx_tty` for queued input, and its input line shares the same editor.
+- The kernel shell line editor supports insertion, Backspace/Delete, Home/End,
+  arrows, history and Tab completion for commands and VFS paths. Unique
+  completions append a separator; shell dispatch trims that separator before
+  matching the command. The VM regression is
+  `scripts/test-console-line-editor-vm.py`.
 - Processes have independent address spaces, argv, environment, eight slots and
   a preemptive scheduler.
 - The 10.75-11 MiB part of the user window is a 256 KiB shared-mapping window;
@@ -112,9 +117,13 @@ after a POSIX compatibility layer exists.
 ## Gaps
 
 - The local `zx_console` uses the per-console TTY input queue and shared
-  editor, but still renders output directly rather than through a queued or
-  ANSI TTY path; shell scrollback is line-based rather than a full screen-cell
-  history.
+  editor. Text output now enters and drains the same queued TTY output ring;
+  common ANSI CSI sequences are consumed per console (`ESC[2J`, `ESC[K` and
+  SGR/other control sequences). Full screen-cell scrollback remains separate
+  from line history. Before every scroll, the complete 32x24 cell state is
+  appended to a per-console PMM-backed history chain; the first PageUp renders
+  the newest snapshot and PageDown restores the live screen. The chain grows
+  until physical memory is exhausted.
 - The kernel shell execution loop is shared between consoles; each console has
   its own command history and history file.
 - Console, keyboard and graphics APIs are global rather than scoped to the
@@ -180,8 +189,7 @@ application port.
 
 1. Reusable TTY/console object and per-process console ownership: the first
    slice is implemented (`zx_tty`; SSHD PTY and all local consoles embed it,
-   and local console input uses the per-console queue). Remaining: route local
-   console output through the queued TTY path.
+   and local console input and text output use the per-console queues).
 2. Local PTY ownership is available; PTYs and local consoles now share
    `zx_tty`. Use it as the TTY basis for multiplexer panes.
 3. Text virtual consoles with keyboard switching are implemented; add the
