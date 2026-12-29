@@ -42,6 +42,9 @@ typedef struct {
     unsigned char tape_failed;
     zx_spectrum_input input;
     unsigned char input_mode;
+    unsigned char rom_file_session;
+    unsigned char exit_requested;
+    unsigned char f2_held;
     unsigned char f8_held;
     unsigned char f7_held;
     unsigned char f10_held;
@@ -924,6 +927,194 @@ static int load_tap(zx48_machine *m, int size) {
     return ZX48_TAP_OK;
 }
 
+static unsigned int zx48_text_length(const char *text) {
+    unsigned int length = 0;
+    while (text[length]) ++length;
+    return length;
+}
+
+static int zx48_keyword_code(const char *text, unsigned int remaining,
+                             unsigned char *code, unsigned int *length) {
+    static const char *const names[91] = {
+        [0x00]="RND", [0x01]="INKEY$", [0x02]="PI", [0x03]="FN",
+        [0x04]="POINT", [0x05]="SCREEN$", [0x06]="ATTR", [0x07]="AT",
+        [0x08]="TAB", [0x09]="VAL$", [0x0a]="CODE", [0x0b]="VAL",
+        [0x0c]="LEN", [0x0d]="SIN", [0x0e]="COS", [0x0f]="TAN",
+        [0x10]="ASN", [0x11]="ACS", [0x12]="ATN", [0x13]="LN",
+        [0x14]="EXP", [0x15]="INT", [0x16]="SQR", [0x17]="SGN",
+        [0x18]="ABS", [0x19]="PEEK", [0x1a]="IN", [0x1b]="USR",
+        [0x1c]="STR$", [0x1d]="CHR$", [0x1e]="NOT", [0x1f]="BIN",
+        [0x20]="OR", [0x21]="AND", [0x22]="<=", [0x23]=">=",
+        [0x24]="<>", [0x25]="LINE", [0x26]="THEN", [0x27]="TO",
+        [0x28]="STEP", [0x29]="DEF FN", [0x2a]="CAT", [0x2b]="FORMAT",
+        [0x2c]="MOVE", [0x2d]="ERASE", [0x2e]="OPEN #", [0x2f]="CLOSE #",
+        [0x30]="MERGE", [0x31]="VERIFY", [0x32]="BEEP", [0x33]="CIRCLE",
+        [0x34]="INK", [0x35]="PAPER", [0x36]="FLASH", [0x37]="BRIGHT",
+        [0x38]="INVERSE", [0x39]="OVER", [0x3a]="OUT", [0x3b]="LPRINT",
+        [0x3c]="LLIST", [0x3d]="STOP", [0x3e]="READ", [0x3f]="DATA",
+        [0x40]="RESTORE", [0x41]="NEW", [0x42]="BORDER", [0x43]="CONTINUE",
+        [0x44]="DIM", [0x45]="REM", [0x46]="FOR", [0x47]="GO TO",
+        [0x48]="GO SUB", [0x49]="INPUT", [0x4a]="LOAD", [0x4b]="LIST",
+        [0x4c]="LET", [0x4d]="PAUSE", [0x4e]="NEXT", [0x4f]="POKE",
+        [0x50]="PRINT", [0x51]="PLOT", [0x52]="RUN", [0x53]="SAVE",
+        [0x54]="RANDOMIZE", [0x55]="IF", [0x56]="CLS", [0x57]="DRAW",
+        [0x58]="CLEAR", [0x59]="RETURN", [0x5a]="COPY"
+    };
+    unsigned int best = 0;
+    unsigned char best_code = 0;
+    for (unsigned int i = 0; i < 91; ++i) {
+        if (!names[i]) continue;
+        unsigned int n = zx48_text_length(names[i]);
+        if (n <= best || n > remaining) continue;
+        unsigned int j = 0;
+        while (j < n) {
+            char a = text[j], b = names[i][j];
+            if (a >= 'a' && a <= 'z') a -= 'a' - 'A';
+            if (a != b) break;
+            ++j;
+        }
+        if (j == n) { best = n; best_code = (unsigned char)(0xa5 + i); }
+    }
+    if (!best) return 0;
+    *code = best_code; *length = best;
+    return 1;
+}
+
+static unsigned int zx48_append_integer(unsigned char *out, unsigned int offset,
+                                        long long value) {
+    unsigned long long magnitude = value < 0 ? (unsigned long long)(-value) :
+                                   (unsigned long long)value;
+    if (value < 0) out[offset++] = '-';
+    char digits[24]; unsigned int count = 0;
+    do { digits[count++] = (char)('0' + magnitude % 10); magnitude /= 10; }
+    while (magnitude);
+    for (unsigned int i = count; i > 0; --i) out[offset++] = (unsigned char)digits[i - 1];
+    out[offset++] = 0x0e;
+    if (value >= -32768 && value <= 32767) {
+        int v = (int)value; out[offset++] = 0; out[offset++] = (unsigned char)v;
+        out[offset++] = (unsigned char)(v >> 8); out[offset++] = 0; out[offset++] = 0;
+    } else {
+        out[offset++] = 0; out[offset++] = 0; out[offset++] = 0; out[offset++] = 0; out[offset++] = 0;
+    }
+    return offset;
+}
+
+static int zx48_tokenize_basic(const unsigned char *source, unsigned int size,
+                               unsigned char *output, unsigned int capacity,
+                               unsigned int *payload_size) {
+    unsigned int in = 0, out = 0;
+    while (in < size) {
+        while (in < size && (source[in] == '\r' || source[in] == '\n')) ++in;
+        if (in == size) break;
+        unsigned int number = 0, digits = 0;
+        while (in < size && source[in] >= '0' && source[in] <= '9') {
+            number = number * 10u + source[in++] - '0'; ++digits;
+        }
+        if (!digits || number > 9999 || in >= size) return -1;
+        unsigned int start = out; out += 4; if (out >= capacity) return -1;
+        int quoted = 0, remark = 0;
+        while (in < size && source[in] != '\r' && source[in] != '\n') {
+            if (source[in] == '"') { if (out >= capacity) return -1; output[out++] = source[in++]; quoted = !quoted; continue; }
+            if (!quoted && !remark) {
+                unsigned char code; unsigned int length;
+                if (zx48_keyword_code((const char *)source + in, size - in, &code, &length)) {
+                    if (out >= capacity) return -1;
+                    output[out++] = code;
+                    in += length;
+                    if (code == 0xea) remark = 1;
+                    continue;
+                }
+                if (source[in] >= '0' && source[in] <= '9') {
+                    long long value = 0;
+                    while (in < size && source[in] >= '0' && source[in] <= '9') {
+                        value = value * 10 + source[in++] - '0';
+                        if (value > 32767) value = 32767;
+                    }
+                    out = zx48_append_integer(output, out, value); if (out >= capacity) return -1; continue;
+                }
+            }
+            if (out >= capacity) return -1;
+            unsigned char ch = source[in++];
+            if (ch >= 'a' && ch <= 'z' && !quoted && !remark) ch -= 'a' - 'A';
+            output[out++] = ch;
+        }
+        if (in < size) while (in < size && (source[in] == '\r' || source[in] == '\n')) ++in;
+        if (out >= capacity) return -1;
+        output[out++] = 0x0d;
+        output[start] = (unsigned char)(number >> 8); output[start + 1] = (unsigned char)number;
+        unsigned int length = out - start - 4;
+        output[start + 2] = (unsigned char)length; output[start + 3] = (unsigned char)(length >> 8);
+    }
+    if (!out) return -1;
+    *payload_size = out;
+    return 0;
+}
+
+/* Turn a raw or textual Spectrum BASIC listing into the two standard TAP
+ * blocks expected by the ROM loader. */
+static int prepare_bas_tape(zx48_machine *m, const char *path) {
+    int size = zx_read_file(path, (char *)m->file, sizeof(m->file));
+    if (size <= 0) return -1;
+    int looks_like_basic_tap = size >= 21 && (unsigned char)m->file[0] == 19 &&
+                               (unsigned char)m->file[2] == 0 &&
+                               (unsigned char)m->file[3] == 0;
+    if (looks_like_basic_tap &&
+        zx48_tap_validate(m->file, (unsigned int)size) == ZX48_TAP_OK) {
+        if ((unsigned int)size > sizeof(m->snapshot)) return -1;
+        for (unsigned int i = 0; i < (unsigned int)size; ++i)
+            m->snapshot[i] = m->file[i];
+        return size;
+    }
+    unsigned int first = 0;
+    while (first < (unsigned int)size &&
+           (m->file[first] == ' ' || m->file[first] == '\t' ||
+            m->file[first] == '\r' || m->file[first] == '\n')) ++first;
+    if (first >= (unsigned int)size) return -1;
+    unsigned int raw_size = (unsigned int)size;
+    if (m->file[first] >= '0') {
+        unsigned int tokenized = 0;
+        if (zx48_tokenize_basic((unsigned char *)m->file + first,
+                                (unsigned int)size - first, m->snapshot + 64,
+                                sizeof(m->snapshot) - 64, &tokenized) < 0) return -2;
+        for (unsigned int i = 0; i < tokenized; ++i) m->file[i] = m->snapshot[64 + i];
+        raw_size = tokenized;
+    }
+    /* Some exporters append Spectrum's two-byte end marker after the last
+     * tokenized line. It is not part of the BASIC data block; leaving it in
+     * makes ROM BASIC execute a phantom line 0 and report `0:1`. */
+    while (raw_size >= 2 && m->file[raw_size - 1] == 0 &&
+           m->file[raw_size - 2] == 0) raw_size -= 2;
+    /* A BASIC header (19 bytes) plus data block (payload + 2 bytes) is
+     * comfortably below the snapshot scratch buffer for normal listings. */
+    unsigned int payload = raw_size;
+    unsigned int total = 2 + 19 + 2 + payload + 2;
+    if (total > sizeof(m->snapshot) || payload > 65533u) return -1;
+    unsigned char *out = m->snapshot;
+    unsigned char header[19] = {0, 0, 'R', 'O', 'M', ' ', 'B', 'A', 'S', ' ',
+                                ' ', ' ', ' ', ' ', ' ', 0, 0, 0, 0};
+    header[12] = (unsigned char)payload;
+    header[13] = (unsigned char)(payload >> 8);
+    header[14] = 0;
+    header[15] = 0;
+    header[16] = 0;
+    header[17] = 0;
+    header[18] = 0;
+    for (unsigned int i = 0; i < 18; ++i) header[18] ^= header[i];
+    out[0] = 19; out[1] = 0;
+    for (unsigned int i = 0; i < 19; ++i) out[2 + i] = header[i];
+    unsigned int offset = 21;
+    unsigned int data_length = payload + 2;
+    out[offset] = (unsigned char)data_length;
+    out[offset + 1] = (unsigned char)(data_length >> 8);
+    out[offset + 2] = 0xff;
+    for (unsigned int i = 0; i < payload; ++i)
+        out[offset + 3 + i] = m->file[i];
+    unsigned char parity = 0xff;
+    for (unsigned int i = 0; i < payload; ++i) parity ^= m->file[i];
+    out[offset + 3 + payload] = parity;
+    return (int)(offset + 3 + payload + 1);
+}
+
 static void store_rom48(zx48_machine *m) {
     for (unsigned int i = 0; i < 16384; ++i) m->memory[i] = m->file[i];
     m->rom_present = 1;
@@ -1056,6 +1247,33 @@ static int command_is(const char *path, const char *command) {
     return command[i] == 0 && path[i] == 0;
 }
 
+static void resolve_rom_file_fallback(char path[64]) {
+    int has_slash = 0;
+    unsigned int length = 0;
+    while (path[length]) {
+        if (path[length] == '/') has_slash = 1;
+        ++length;
+    }
+    if (has_slash || length == 0 || length >= 64 - 10) return;
+    int fd = zx_file_open(path, ZX_O_READ);
+    if (fd >= 0) {
+        zx_file_close(fd);
+        return;
+    }
+    static const char prefix[] = "/MNT/VDISK/";
+    char candidate[64];
+    unsigned int used = 0;
+    while (prefix[used]) {
+        candidate[used] = prefix[used];
+        ++used;
+    }
+    for (unsigned int i = 0; i <= length; ++i) candidate[used + i] = path[i];
+    fd = zx_file_open(candidate, ZX_O_READ);
+    if (fd < 0) return;
+    zx_file_close(fd);
+    for (unsigned int i = 0; i <= used + length; ++i) path[i] = candidate[i];
+}
+
 static int plus2_rom_path(const char *path) {
     const char *name = path;
     for (const char *p = path; *p; ++p)
@@ -1078,7 +1296,12 @@ static void autoload_tape(zx48_machine *m) {
     if (!m->tape_autoload || m->cpu.pc != 0x12b1u) return;
     m->tape_autoload = 0;
     unsigned int line = word_at(m->memory, 0x5c59u);
-    static const unsigned char command[] = {0xef, '"', '"', 0x0d, 0x80};
+    /* LOAD "" followed by the ROM RUN token.  Keeping RUN in the same
+     * editor line makes direct TAP sessions deterministic and avoids relying
+     * on host keyboard layout after the loader returns to BASIC. */
+    static const unsigned char command[] = {
+        0xef, '"', '"', ':', 0xf7, 0x0d, 0x80
+    };
     if (line < 0x5ccbu || line + sizeof(command) + 32u >= m->cpu.sp ||
         m->memory[0x12b1] != 0xcd || m->memory[0x12b2] != 0x2c ||
         m->memory[0x12b3] != 0x0f || m->memory[line] != 0x0d) {
@@ -1225,6 +1448,12 @@ static int poll_controls(zx48_machine *m) {
     if (result > 0) return 1;
     if (result < 0) return 0;
     if (keys[0] & 0x02u) return 1; /* Escape */
+    unsigned char f2 = (keys[0x3cu / 8u] >> (0x3cu % 8u)) & 1u;
+    if (f2 && !m->f2_held && m->rom_file_session) {
+        m->exit_requested = 1;
+        return 1;
+    }
+    m->f2_held = f2;
     unsigned char f7 = (keys[0x41u / 8u] >> (0x41u % 8u)) & 1u;
     if (f7 && !m->f7_held) {
         m->paused ^= 1u;
@@ -1341,6 +1570,18 @@ static void display_scr(zx48_machine *m, const char *path) {
 static void run_machine(void) {
     char path[64];
     int length = zx_get_argv_string(1, path, sizeof(path));
+    int rom_file_command = 0;
+    if (length > 0 && command_is(path, "ROM")) {
+        int next_length = zx_get_argv_string(2, path, sizeof(path));
+        if (next_length > 0) {
+            length = next_length;
+            rom_file_command = 1;
+            resolve_rom_file_fallback(path);
+        }
+    }
+    machine.rom_file_session = (unsigned char)rom_file_command;
+    machine.exit_requested = 0;
+    machine.f2_held = 0;
     say("ZX48: SPECTRUM RUNTIME (SNA, Z80, SCR, ROM)\n");
     machine.full_frame = 0;
     machine.f4_held = 0;
@@ -1377,6 +1618,7 @@ static void run_machine(void) {
     /* Explicit TAP files belong to the Spectrum ROM loader. The empty-path
      * built-in CODE demo retains its direct entry-point launch. */
     int direct_tape = length > 0 && has_extension(path, "TAP");
+    int bas_tape = length > 0 && has_extension(path, "BAS");
     int tzx_mode = command_is(path, "TZX");
     int pulse_mode = command_is(path, "PULSE") || tzx_mode;
     int tape128 = command_is(path, "TAPE128");
@@ -1384,7 +1626,7 @@ static void run_machine(void) {
     int tape_plus3 = command_is(path, "TAPEPLUS3");
     int mount_tape = command_is(path, "TAPE") || tape128 || tape_plus2 ||
                      tape_plus3 ||
-                     pulse_mode || direct_tape;
+                     pulse_mode || direct_tape || (rom_file_command && bas_tape);
     int boot16 = command_is(path, "ROM16");
     int boot128 = command_is(path, "ROM128") || tape128;
     int boot_plus2 = command_is(path, "ROMPLUS2") || tape_plus2;
@@ -1449,7 +1691,23 @@ static void run_machine(void) {
         machine.input_mode = direct_tape ? ZX_INPUT_CURSOR : ZX_INPUT_ROM_CURSOR;
         init_cpu(&machine);
         if (mount_tape) {
-            if (!direct_tape) {
+            int memory_tape = 0;
+            if (rom_file_command && bas_tape) {
+                int bas_size = prepare_bas_tape(&machine, path);
+                if (bas_size == -2) {
+                    say("TEXT BAS CANNOT BE LOADED BY ROM; USE TOKENIZED BAS OR TAP\n");
+                    return;
+                }
+                if (bas_size < 0 || zx48_tap_stream_open_memory(&machine.tape_stream,
+                        machine.snapshot, (unsigned int)bas_size, machine.file,
+                        sizeof(machine.file)) < 0) {
+                    say("BAS FILE INVALID OR UNREADABLE\n");
+                    return;
+                }
+                machine.tape_size = (unsigned int)bas_size;
+                memory_tape = 1;
+            }
+            if (!direct_tape && !memory_tape) {
                 say(tzx_mode ? "TZX PATH> " : "TAP PATH> ");
                 if (zx_readline(path, sizeof(path)) <= 0) return;
             }
@@ -1463,7 +1721,7 @@ static void run_machine(void) {
                     return;
                 }
                 machine.tape_size = (unsigned int)tape_size;
-            } else {
+            } else if (!memory_tape) {
                 if (zx48_tap_stream_open(&machine.tape_stream, path, machine.file,
                                          sizeof(machine.file)) < 0) {
                     say("TAP OPEN FAILED: INVALID, UNREADABLE OR CANCELLED\n");
@@ -1473,7 +1731,7 @@ static void run_machine(void) {
             }
             machine.pulse_mode = (unsigned char)pulse_mode;
             machine.pulse_format = tzx_mode ? ZX48_PULSE_TZX : ZX48_PULSE_TAP;
-            if (direct_tape) {
+            if (direct_tape || memory_tape) {
                 zx48_tap_block first;
                 if (zx48_tap_stream_next(&machine.tape_stream, &first) != 1 ||
                     zx48_tap_stream_rewind(&machine.tape_stream) < 0) return;
@@ -1592,6 +1850,7 @@ static void run_machine(void) {
     audio_reset(&machine);
     ay_pcm_setup(&machine);
     if (machine.tape_size && !machine.pulse_mode) zx48_log_start(path);
+    zx48_math_trace_start(path);
 
     /* A restored snapshot is already at an instruction boundary. Sample an
      * active ULA signal before executing its first instruction as well. */
@@ -1606,6 +1865,7 @@ static void run_machine(void) {
     unsigned long next_input = machine.cpu.cyc;
     border_fill(&machine, frame_end - frame_tstates, machine.cpu.cyc);
     beeper_audio_begin(&machine, frame_end - frame_tstates, frame_tstates);
+emulation_loop:
     for (;;) {
         if (machine.paused) {
             while (machine.paused && !machine.step_frame) {
@@ -1620,7 +1880,12 @@ static void run_machine(void) {
             next_input = machine.cpu.cyc + frame_tstates / 4u;
         }
         while (machine.cpu.cyc < frame_end) {
-            border_sample_until(&machine, machine.cpu.cyc);
+            /* The oracle session only needs ROM execution and its trace. Keep
+             * the expensive per-T-state raster path out of that headless
+             * diagnostic run; the normal interactive renderer still samples
+             * every border cycle. */
+            if (!rom_file_command)
+                border_sample_until(&machine, machine.cpu.cyc);
             autoload_tape(&machine);
             if (machine.tape_autoload && machine.cpu.cyc > 10ul * 3500000ul)
                 machine.tape_failed = 3;
@@ -1640,7 +1905,15 @@ static void run_machine(void) {
                     &machine.pulse, machine.file, machine.tape_size,
                     machine.pulse_format, machine.cpu.cyc);
             }
-            if (!fast_load_tape(&machine)) z80_step(&machine.cpu);
+            if (!fast_load_tape(&machine)) {
+                unsigned int trace_pc = machine.cpu.pc;
+                unsigned int trace_sp = machine.cpu.sp;
+                unsigned int trace_hl = ((unsigned int)machine.cpu.h << 8) |
+                                        machine.cpu.l;
+                z80_step(&machine.cpu);
+                zx48_math_trace_step(trace_pc, machine.cpu.pc, trace_sp, trace_hl,
+                                     machine.memory, &machine.cpu);
+            }
             if (machine.tape_failed) goto stop;
             if (machine.cpu.cyc >= next_input) {
                 /* Four host snapshots per frame (~5 ms emulated intervals).
@@ -1649,7 +1922,8 @@ static void run_machine(void) {
                 if (poll_controls(&machine)) goto stop;
             }
         }
-        border_sample_until(&machine, frame_end);
+        if (!rom_file_command)
+            border_sample_until(&machine, frame_end);
         beeper_sample_until(&machine, frame_end);
         present_screen(&machine);
         update_audio(&machine);
@@ -1665,7 +1939,9 @@ static void run_machine(void) {
     }
 stop:
     zx_tone(0);
-    zx_gfx_mode(0);
+    if (zx48_math_trace_finish() < 0)
+        say("ZX48: COULD NOT WRITE /VAR/LOG/ZX48.MATH\n");
+    if (!rom_file_command) zx_gfx_mode(0);
     if (zx48_log_finish(machine.cpu.pc, machine.tape_failed) < 0)
         say("ZX48: COULD NOT WRITE /VAR/LOG/ZX48.LOG\n");
     if (machine.tape_failed == 1)
@@ -1691,6 +1967,20 @@ stop:
             say("DISK SAVE FAILED\n");
         else
             say("DISK SAVED\n");
+    }
+    /* A ROM file launch is an interactive ROM session.  Stopping the
+     * transient loader (Escape, Ctrl+C, or an exhausted TAP) must not return
+     * to the ZX Fusion shell: the caller asked to stay in the Spectrum ROM.
+     * Keep the current ROM/editor screen alive and resume from the current
+     * CPU state after releasing the host key.  This is also important for a
+     * BASIC program that has already returned to READY>; the shell must not
+     * replace that screen with `ZX>` merely because the loader stopped. */
+    if (rom_file_command && !machine.exit_requested) {
+        machine.tape_failed = 0;
+        machine.tape_autoload = 0;
+        machine.tape_size = 0;
+        wait_for_key_release();
+        goto emulation_loop;
     }
     say("ZX48 STOPPED\n");
 }

@@ -27,12 +27,17 @@ CASES = {
 QCODES = {" ": "spc", "\n": "ret", "/": "slash", ".": "dot", "-": "minus"}
 
 
-def free_port():
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-    return port
+def free_port(used=None):
+    """Return a currently free port, avoiding ports already selected for QEMU."""
+    used = used if used is not None else set()
+    while True:
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        if port not in used:
+            used.add(port)
+            return port
 
 
 def qmp_connect(path):
@@ -155,6 +160,7 @@ def run_case(name):
     serial_log = out / "serial.log"
     qemu_log = out / "qemu.log"
     env = dict(os.environ)
+    ports = set()
     env.update({
         "HEADLESS": "1",
         "ZXFUSION_VDISK_DIR": str(vdisk),
@@ -164,10 +170,10 @@ def run_case(name):
         "ZXFUSION_DEBUG_LOG": str(debug_log),
         "ZXFUSION_SERIAL_LOG": str(serial_log),
         "ZXFUSION_HOME_IMAGE": str(home_copy),
-        "ZXFUSION_SSH_HOST_PORT": str(free_port()),
-        "ZXFUSION_NET_HOST_PORT": str(free_port()),
-        "ZXFUSION_SSH_REMOTE_HOST_PORT": str(free_port()),
-        "ZXFUSION_SSH_REMOTE_DYNAMIC_HOST_PORT": str(free_port()),
+        "ZXFUSION_SSH_HOST_PORT": str(free_port(ports)),
+        "ZXFUSION_NET_HOST_PORT": str(free_port(ports)),
+        "ZXFUSION_SSH_REMOTE_HOST_PORT": str(free_port(ports)),
+        "ZXFUSION_SSH_REMOTE_DYNAMIC_HOST_PORT": str(free_port(ports)),
     })
     log_file = open(qemu_log, "w")
     vm = subprocess.Popen(["scripts/run-qemu.sh", str(image)], cwd=ROOT,

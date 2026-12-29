@@ -23,6 +23,10 @@ void zx_spectrum_input_update(zx_spectrum_input *input,
     int arrow_right = held(state, 0xcdu);
     int arrow_up = held(state, 0xc8u);
     int arrow_down = held(state, 0xd0u);
+    /* The Spectrum ROM has no separate Backspace key: DELETE is CAPS SHIFT
+     * plus 0.  Map the host PS/2 Backspace scan code to that pair so ROM
+     * BASIC editing works just like a real keyboard. */
+    int backspace = held(state, 0x0eu);
     if (mode < 0 || mode >= ZX_INPUT_MODE_COUNT) mode = ZX_INPUT_CURSOR;
     /* Matrix indices (row * 5 + column): left, right, down, up, fire.
      * 255 means no synthesized keyboard switch (Kempston-only mode). */
@@ -47,11 +51,17 @@ void zx_spectrum_input_update(zx_spectrum_input *input,
         for (unsigned int column = 0; column < 5; ++column) {
             int pressed = held(state, keys[row][column]);
             if (row == 0 && column == 0)
-                pressed |= held(state, 0x36u) |
+                pressed |= held(state, 0x36u) | held(state, 0x2au) |
+                           backspace |
                            (mode == ZX_INPUT_ROM_CURSOR && (arrow_left | arrow_right |
                                              arrow_up | arrow_down));
+            if (row == 4 && column == 0)
+                pressed |= backspace;
             if (row == 7 && column == 1 && mode == ZX_INPUT_ROM_CURSOR)
-                pressed |= held(state, 0x9du);
+                /* Right Ctrl is the host Symbol Shift mapping.  Accept left
+                 * Ctrl too so QMP can synthesize Spectrum punctuation with a
+                 * portable `ctrl+key` chord. */
+                pressed |= held(state, 0x9du) || held(state, 0x1du);
             pressed |= (virtual_rows[row] >> column) & 1u;
             if (pressed) pressed_rows[row] |= (unsigned char)(1u << column);
         }
