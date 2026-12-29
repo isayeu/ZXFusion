@@ -194,9 +194,16 @@ def run_case() -> dict:
         type_text(command, "zxfm\n")
         wait_for_launch(debug_log, count)
         time.sleep(0.8)
-        count = launch_count(debug_log)
+        # ZXFM starts with /HOME active and /MNT on the other panel. Switch
+        # to /MNT, open +VDISK, then open BEEPTEST.BAS. Enter on the empty
+        # /HOME row does not select or launch the test program.
+        send_key(command, "tab", 80)
         send_key(command, "ret", 80)
-        wait_for_launch(debug_log, count)
+        time.sleep(0.8)
+        send_key(command, "ret", 80)
+        # Opening a .BAS file from ZXFM starts the resident BASIC workflow,
+        # not another shell-launched ELF, so the kernel's shell-launch marker
+        # does not advance. The audio capture below proves the program ran.
         time.sleep(1.5)
         type_text(command, "run\n")
         time.sleep(2.0)

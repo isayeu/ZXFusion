@@ -111,6 +111,12 @@ write at scanline 32, offset 99; the `topborder` test mode checks the
 top/bottom border samples in both the normal 4x view and the F4 full-frame 3x
 view.
 
+Internal CPU bus phases are inventoried in `docs/ULA_BUS_PHASES.md`. Host
+coverage includes indexed IX/IY read-modify-write, indexed immediate stores,
+and `EX (SP),IX/IY`; the +3 checks apply contention only to actual memory MREQ
+callbacks. `make test-zx48-raster-vm-plus3` also checks an
+extended +3 snapshot and captured raster boundary (5/5 frames).
+
 ## Direct Spectrum screens
 
 ZX48 displays standard 6912-byte `.SCR` files as 6144 bitmap bytes followed
@@ -329,6 +335,31 @@ models.
 The old cassette-signal path is not used by ZX Fusion.
 
 ## ROM boot and optional ROM
+
+### Запуск ROM с файлом
+
+Из shell можно сразу передать ROM-команде файл для беззвуковой загрузки:
+
+```text
+RUN ZX48 ROM /MNT/VDISK/PROGRAM.TAP
+RUN ZX48 ROM /MNT/VDISK/PROGRAM.BAS
+```
+
+Для `.TAP` ZX48 загружает подходящий ROM и подключает стандартные TAP-блоки;
+после старта используется обычная команда ROM `LOAD`, без генерации сигнала на
+порте EAR. `.BAS` принимается в двух бинарных формах: как готовый TAP под
+другим расширением либо как сырая токенизированная Spectrum BASIC-программа.
+Во втором случае ZX48 на лету оборачивает программу в пару BASIC TAP-блоков и
+передаёт их оригинальному ROM. Текстовый numbered listing (`10 PRINT ...`)
+автоматически токенизируется перед упаковкой; поддерживаются ключевые слова,
+строки, `REM`, `DATA`, операторы и целые числовые константы. Звуковая загрузка
+для этого пути не используется.
+
+После `RUN ZX48 ROM …` пользователь остаётся в ROM-сеансе: экран Spectrum и
+состояние Z80 не передаются обратно в shell `ZX>`. Отпускание клавиши, `Ctrl+C`
+или ошибка TAP не закрывают процесс; после отпускания клавиши эмуляция
+продолжается с текущего состояния ROM. Для выхода из такого сеанса нажмите
+`F2`; управление вернётся в shell `ZX>`.
 
 Enter `ROM` at the ZX48 prompt to reset the Z80 at address 0 and execute the
 original 48K Spectrum BASIC ROM. Place a 16,384-byte ROM at `/HOME/48.ROM` or

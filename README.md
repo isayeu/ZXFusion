@@ -288,8 +288,8 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   completion/cancellation and QEMU audio capture.
 - Run `python3 scripts/test-basic-beep-vm.py` for BASIC BEEP/PAUSE audio:
   two fractional-duration beeps around a PAUSE are captured from the PC speaker,
-  and `make test-basic-numeric` checks the exact microsecond conversion and
-  CAT/MOVE command coverage.
+  and `make test-basic-numeric` checks the exact microsecond conversion,
+  CAT/MOVE command coverage and 36 raw ROM `DEC_TO_FP` literal results.
 - Run `python3 scripts/test-zx48-golden-vm.py` to load the project-owned
   `Z80DEMO.TAP`/`SNA`/`Z80` fixtures and compare their normalized 256x192
   screen with `tests/fixtures/zx48-golden/Z80DEMO.PPM`.
@@ -397,6 +397,8 @@ operating system; see the roadmap in [TODO.md](docs/TODO.md).
   test-basic-numeric test-zx48-plus3 test-zx48-timing test-zx48-floating-bus
   test-zx48-fdc test-z80-block-repeat-wait`
   for the current ZX48/BASIC host regressions.
+  Run `make test-zx48-dec-to-fp-rom` to recapture the 36-case `DEC_TO_FP`
+  literal oracle from 48.ROM and compare it with the checked-in fixture.
   Run
   `make test-z80-reference` for
   all six Z80 reference suites, including strict flags and MEMPTR. The MIT

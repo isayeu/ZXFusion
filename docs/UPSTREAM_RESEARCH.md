@@ -154,6 +154,37 @@ code is not copied into the freestanding image.
 Fuse remains an independent behavioral reference. See
 [FUSE_REFERENCE.md](FUSE_REFERENCE.md) for its GPL and ROM-license boundary.
 
+## ULA internal-phase review (2026-12-29)
+
+The Zilog manual, Fuse's Spectrum timing code, and the cycle-level Z80 timing
+article were reviewed while mapping `bus_idle()` in the in-tree Z80 core.
+They support checking an instruction as memory/I/O bus phases plus internal
+T-states; total instruction cycles alone do not prove the phase of a contended
+MREQ. Fuse remains reference-only (GPL source was not copied). ZX Fusion's +3
+model is MREQ-only, so internal cycles and I/O advance phase without
+receiving a WAIT delay. Exact host assertions now cover indexed register
+stores and DDCB/FDCB BIT/modify operations. This found and fixed an ordering
+error in `LD (IX/IY+d),r` (displacement MREQ was late by 5T), plus a one-T
+early operand MREQ and missing read-cycle T-state in DDCB/FDCB. The +3 raster
+VM mode passes 5/5 captures using an extended +3 snapshot. All current
+`bus_idle()` call sites are mapped in [ULA_BUS_PHASES.md](ULA_BUS_PHASES.md)
+and the full current inventory now has corresponding host assertions.
+
+The full `bus_idle()` inventory then exposed two additional local timing
+errors. `BIT (HL)` had a 12T architectural total but advanced `bus_cyc` only
+11T. Block I/O had been modeled as a 4T I/O phase plus four extra idle T-states
+before the RAM write. The official manual specifies block I/O as 16T
+`4,5,3,4`; the core now asserts input port/RAM MREQ at T=9/T=12 and output
+RAM/port MREQ at T=9/T=12. Exact tests cover both directions and all repeat
+forms, plus NMI and IM0/1/2 stack/vector MREQs. These fixes and test evidence
+are recorded in [ULA_BUS_PHASES.md](ULA_BUS_PHASES.md).
+
+- [Zilog Z80 CPU User Manual](https://www.robkalmeijer.nl/techniek/electronica/datasheets/z/z80_cpu.pdf)
+- [Official Zilog Z80 CPU User Manual (UM008011)](https://www.zilog.com/docs/z80/um0080.pdf)
+- [Fuse Spectrum timing implementation](https://github.com/fuse-emulator/fuse/blob/master/spectrum.c)
+- [Cycle-level Z80 instruction timing](https://floooh.github.io/2021/12/06/z80-instruction-timing.html)
+- [+3 contention reference](https://sinclair.wiki.zxnet.co.uk/wiki/Contended_I/O)
+
 ## Later operating-system work
 
 - [lwIP](https://github.com/lwip-tcpip/lwip) — BSD-licensed TCP/IP stack. It

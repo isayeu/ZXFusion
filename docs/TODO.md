@@ -2,6 +2,106 @@
 
 ## Сделано
 
+- [x] ROM DEC_TO_FP literal oracle, 2026-12-29: tokenized TAP с
+      `LET A=VAL "..."` строками проходит синтаксический проход ROM без
+      QMP-ввода в редактор; trace logger на `PC=0x2695` снимает пять байт с
+      calculator stack. Матрица из 36 целых/дробных/E-литералов (округление,
+      переход short integer/float, граничные экспоненты) сохранена в
+      `tests/data/zx48-dec-to-fp-rom.txt` и проверяется
+      `make test-basic-numeric`. Известный DIV-зависимый `1E-20` остаётся в
+      открытом DIV-пункте.
+
+- [x] Выборочный verification-проход 2026-12-27: H-06, F-01…F-06, M-11,
+      Z-08…Z-20, N-01/N-02/N-06…N-08 подтверждены на свежем образе;
+      подробности и журналы `build/full-verification-*.log` записаны в
+      `docs/FULL_VERIFICATION_RU.md`. M-регрессии ZXFM и OGG прошли.
+      Исправлен конфликт host-forward портов в `test-zx48-input-vm.py`; теперь
+      оба сценария joystick и keyboard проходят. Подтверждённые пользователем
+      отдельные M/B/G/Z проверки отмечены в `docs/FULL_VERIFICATION_RU.md`,
+      но это не означает завершение полного ручного H/K/F/M/B/G/Z/N прогона.
+
+- [x] Отдельные ручные проверки ZXFM, BASIC, DRAW и ZX48, подтверждённые
+      пользователем 2026-12-27, внесены в `docs/FULL_VERIFICATION_RU.md`;
+      G-01 дополнительно подтверждён снимком запущенного графического холста.
+      Полный ручной протокол этим не закрыт.
+
+- [x] Процессы K-05: `PROCS.ELF` запускает `HELLO.ELF` как дочерний процесс,
+      после завершения управление возвращается локальной оболочке и следующий
+      `HELLO.ELF` запускается штатно. Отдельная VM-регрессия одновременно
+      выполняет OpenSSH-команду во время foreground-приложения:
+      `make test-process-vm` (`Process lifecycle VM: 1 case passed`,
+      2026-12-27).
+
+- [x] Защита K-06: `scripts/test-protection-vm.py` в трёх отдельных VM
+      проверяет чтение kernel memory, запись в код приложения и чтение
+      unmapped address. Каждый fault завершает только `PROTECT.ELF`, оболочка
+      восстанавливается и запускает следующий `HELLO.ELF`; результат
+      `Protection VM: 3 cases passed` (2026-12-27).
+
+- [x] Контекст FPU K-07: `make test-fpu-context-vm` собирает свежий
+      `FPUTEST.ELF`, запускает его из `/MNT/VDISK` и проверяет точный результат
+      `FPU CONTEXT PASS: LAZY FAULT, IRQ, SYSCALL, SLEEP, AVX OFF` через
+      debug-log. Результат: `FPU context VM: 1 case passed` (2026-12-27).
+
+- [x] ACPI K-08: `make test-acpi-vm` проверяет `reboot`, повторную загрузку,
+      `shutdown` и выход QEMU, а также маркеры ACPI poweroff/reset и HPET.
+      Результат: `ACPI power VM: 1 case passed`, две загрузки и HPET 100 Hz
+      (2026-12-27).
+
+- [x] Защита K-09: `make test-security-vm` в VM с `-cpu max` подтвердил
+      включение SMEP и SMAP, доступ syscall к пользовательскому буферу и
+      штатное завершение `HELLO.ELF` без `user fault recovered`.
+      Результат: `Security VM: 1 case passed` (2026-12-27).
+
+- [x] Аргументы и окружение K-10: `make test-args-vm` проверяет запуск
+      `ARGS.ELF` с `alpha beta`, чтение argv/env через ABI и отчёт
+      `/HOME/ARGS.TXT`. Получены argv `/usr/bin/args.elf`, `alpha`, `beta` и
+      env `HOME=/HOME`, `PATH=/USR/BIN`, `USER=zx`; результат
+      `Process argv/env VM: 1 case passed` (2026-12-27).
+
+- [x] Process slots K-11: `make test-process-slots-vm` запускает `SLOTS.ELF`
+      и семь дочерних `HELLO.ELF`, подтверждая занятость всех восьми слотов и
+      корректное освобождение после завершения. Результат:
+      `Process slots VM: 1 case passed` (2026-12-27).
+
+- [x] Process control K-12: `make test-wait-vm` проверяет `wait/join`, статусы
+      выхода 7 и 9, ожидание любого ребёнка, `kill` спящего ребёнка,
+      подтверждение статуса убийства и ошибочный wait. Результат:
+      `Process wait/kill VM: 1 case passed` (2026-12-27).
+
+- [x] Приоритеты K-13: `make test-priority-vm` проверяет default priority,
+      изменение приоритета себя и прямого ребёнка, наследование и отказ на
+      недопустимом значении. Результат: `Process priority VM: 1 case passed`
+      (2026-12-27).
+
+- [x] Локальные PTY K-14: `make test-pty-vm` проверяет создание PTY обычным
+      процессом, вывод и ввод дочернего процесса, ожидание статуса 7 и
+      закрытие PTY. Результат: `Local PTY VM: 1 case passed` (2026-12-27).
+
+- [x] K-15…K-18: пользовательский heap, IPC-каналы, stack/heap/image ASLR с
+      guard page и stack canary проверены в VM. Регрессии
+      `test-heap-vm`, `test-ipc-vm`, `test-aslr-vm`, `test-ssp-vm` дали
+      соответственно `User heap VM`, `IPC channel VM`, `Stack ASLR VM` и
+      `Stack canary VM: 1 case passed` (2026-12-27).
+
+- [x] K-19…K-25: текстовые виртуальные консоли, stream pipes, shared memory,
+      capability masks, per-handle rights, capability handle transfer и
+      kernel audit ring проверены в VM. Регрессии `test-console-vm`,
+      `test-pipe-vm`, `test-shm-vm`, `test-cap-vm`, `test-rights-vm`,
+      `test-handle-transfer-vm`, `test-audit-vm` дали по одному passed
+      case (2026-12-27).
+
+- [x] K-26…K-27: восемь загрузок подтвердили kernel KASLR (8 различных баз,
+      `Kernel KASLR VM: 1 case passed`), а `docs/CPU_FEATURES.md` содержит
+      fallback-описания NX, SMEP, SMAP, RDRAND, HPET/PIT, AVX/XSAVE и LA57;
+      ссылки присутствуют в README и ARCHITECTURE (2026-12-27).
+
+- [x] Локальный shell line editor: Backspace, Delete, Home/End, стрелки и
+      Tab-комплектация команд/файлов работают через общий `zx_tty` editor;
+      уникальное совпадение получает разделитель, а shell нормализует его
+      перед dispatch. `scripts/test-console-line-editor-vm.py` сравнивает
+      результаты отредактированных команд с прямым вводом в свежей VM.
+
 - [x] Per-console user-space shell, первый срез: kernel-shell команда `ushell`
       запускает постоянный `USHELL`, привязанный к активной консоли.
       Переключение консолей сохраняет экран, cwd, transcript и foreground
@@ -30,10 +130,16 @@
 - [x] Добавить первый user-space shell: opt-in `USHELL.ELF` с файловыми
       командами, общим readline helper и тестом `scripts/test-ushell-vm.py`.
       Kernel shell остаётся shell по умолчанию и запускает приложения.
-- [x] Перевести локальную консоль на per-console `zx_tty` input path: каждая
-      из трёх консолей владеет `zx_tty`, клавиатурные события попадают в её
-      input queue, shell разбирает их через общий line editor. Остаётся
-      queued output path.
+- [x] Перевести локальную консоль на per-console `zx_tty` input/output path:
+      каждая из трёх консолей владеет `zx_tty`, клавиатурные события попадают
+      в её input queue, а текстовый вывод приложений проходит через output
+      queue перед отрисовкой и записью в line history; shell разбирает ввод
+      через общий line editor. Базовый ANSI CSI-разбор (`ESC[2J`, `ESC[K` и
+      безопасное игнорирование SGR/прочих CSI) выполняется в локальном
+      TTY-пути. Перед каждой прокруткой полный 32x24 cell-снимок добавляется в
+      PMM-backed историю консоли; первый PageUp показывает последний снимок,
+      PageDown восстанавливает live-screen. История растёт до исчерпания PMM;
+      освобождение старых узлов требует будущего page allocator.
 - [x] Вынести общий TTY core: `src/kernel/tty.[ch]` с input/output rings,
       line editor/echo; `zx_pty` теперь содержит `zx_tty`, локальная консоль
       использует общий line editor. Добавлен host-тест `make test-tty-editor`.
@@ -62,6 +168,22 @@
 - [x] Декодировать FAT16 LFN UTF-16 в UTF-8, включая суррогатные пары;
       некорректные UTF-16 последовательности отклоняются.
 - [x] Проверить `/VAR/LOG/ZX48.LOG`: чтения TAP завершаются `result=OK`.
+
+- [x] Повторить host-срез `FULL_VERIFICATION_RU` на текущем исходном дереве:
+      `test-crypto`, `test-sshd`, `test-basic-numeric`, `test-basic-snake`,
+      `test-basic-space`, AY/beeper/PCM, waveform/STC, +2A/+3, timing,
+      floating-bus, PLAYWAV, FDC и все шесть наборов `z80test` завершились
+      успешно 2026-12-27. Полный VM-срез K/Z/N/M ещё не считается закрытым.
+
+- [x] Повторить расширенный host-срез 2026-12-29: криптография, SSHD, BASIC,
+      ZX48 timing/interrupts/+3/FDC/floating bus, все шесть наборов z80test,
+      FAT16/LFN, AY/beeper/PCM, waveform/STC, VFS storage и ZX48 FP проходят.
+      DIV проверен дополнительно: 650 250 пар экспонент, 1 935 008
+      mantissa-class/seed cases, свежие QEMU ROM traces для ADD/MUL/DIV и
+      побайтовое сопоставление guard, overflow и zero-divisor snapshots.
+      Повторный K VM-срез прошёл, включая image ASLR; детали текущей сборки и
+      точный набор запусков внесены в `docs/FULL_VERIFICATION_RU.md`.
+      Полный H/K/F/M/B/G/Z/N протокол этим выборочным прогоном не закрыт.
 
 - [x] Сверить фазовые интервалы одиночных block memory/I/O и interrupt
       acknowledge на host-регрессиях; повторные `LDIR/CPIR/INIR/OTIR` требуют
@@ -355,7 +477,8 @@
       FDC-порты `0x2FFD`/`0x3FFD` (FDC не отдаёт floating-bus данные). Границы
       шаблона, банковский маппинг и декодирование портов покрыты
       `make test-zx48-plus3 test-zx48-timing` и golden-тестом +3 ROM; VM-тест
-      raster-фаз для +3 остаётся в пункте остаточной точности ULA.
+      `python3 scripts/test-zx48-raster-vm.py rasterplus3` также прошёл
+      5/5 кадров (повторено после фазовых исправлений Z80 core).
 - [x] +2A/+3 `.Z80` snapshots: hardware modes 7/8/13, 55-байтовое расширение
       v3 с `0x1FFD`, сохранение +3 в режиме 7; `.SNA` по-прежнему не
       представляет +3. Host-roundtrip проверяет `make test-zx48-interrupts`,
@@ -760,6 +883,60 @@ supplementary-plane символы. Генератор и результат п�
 
 ## Следующие шаги
 
+### Приоритет следующего этапа (2026-12-29)
+
+1. **DIV guard/remainder границы — выполнено для выбранных классов.** Свежая
+   48.ROM-съёмка добавлена в fixture: точный остаток 0, значения `2R-D` чуть
+   ниже/выше нуля (33-й guard-бит 0/1) и остаток, близкий к делителю. Все
+   результаты совпали с `zx48_fp_div`; snapshot verifier подтвердил 32 шага и
+   ветвь `31FF`. Полный перебор мантисс всё ещё не заявлен.
+2. **[x] Расширить ROM math branch/boundary coverage.** Добавлены одинаковые
+   raw-векторы для ROM и host на соседних значениях около ветвей LN(0.8),
+   EXP(LN(2)), fold-границы SIN/COS, ATN(|x|=1) и полюса TAN.
+   QEMU с 48.ROM подтвердил напечатанные значения и Report 6 у полюса;
+   host-регрессия закреплена в make test-basic-numeric. Подробности и
+   ограничения покрытия — docs/ROM_DISASSEMBLY_NOTES.md.
+3. **Завершить перенос числового evaluator.** `+`, `-`, `*`, `/` в цепочках
+   `unary/product/sum` теперь передают raw 5-byte значения прямо в `zx48_fp`;
+   decimal literals следуют порядку `DEC_TO_FP` для целых и дробных цифр, а
+   E-format следует `e_to_fp` через степени 10; scalar assignment и
+   defined-function arguments хранят raw sidecar рядом с Q16.16. Literal
+   `0.1` и `1E-1` закреплены raw-байтами `7D 4C CC CC CC`, совпадающими с
+   подтверждённым ROM `1/10` результатом; host-регрессии целых проверяют
+   границу short-integer до `65535` и переход `65536` в полный float.
+   Матрица целых/дробных/E-литералов снята: 36 raw ROM-векторов в
+   `tests/data/zx48-dec-to-fp-rom.txt` проверяются `make test-basic-numeric`,
+   включая `.5`, `1.`, `1.0`, `0.9999999`, `1E-38` и `1E38`; `1E-20`
+   исключён как известный DIV guard-случай. Chained arithmetic по этим
+   литералам пока расширяется.
+   Parser, scalar и numeric-array storage, сохранённые аргументы `DEF FN` и
+   FOR/NEXT control frames теперь используют единый `basic_number` с fixed
+   projection, raw `zx48_fp` и valid bit. `LET`, `READ`, оба пути `INPUT`, TAP
+   import и ZXDA v3 SAVE/LOAD/VERIFY передают этот объект без распараллеливания
+   sidecars; совместимые Q16.16 statement-обёртки остаются только на старых
+   потребительских границах. Целые POWER используют raw MUL/DIV.
+   Host-регрессии проверяют scalar `INPUT 1/3`, array `1/3*3`, точный ZXDA
+   round-trip и завершение FOR/NEXT для `1E15 STEP 1E8`, где fixed projection
+   насыщается. Raw-выходы `SIN/COS/TAN/ATN/LN/EXP` теперь сохраняются до
+   результата parser и участвуют в последующих арифметических операциях;
+   numeric comparisons используют пятибайтовые операнды. Регрессии проверяют
+   raw function result, цепочку `SIN(0.1)*3` и различение `0.1` с
+   `0.1000001`, чьи Q16.16 проекции совпадают. Дробный POWER теперь вычисляет
+   raw `EXP(Y*LN(X))`; `SQR` использует тот же ROM-путь с `Y=0.5`; `ASN` и
+   `ACS` перенесены по ROM-последовательности `2*ATN(X/(1+SQR(1-X*X)))` и
+   `PI/2-ASN(X)`. Регрессии покрывают ноль, отрицательные/нулевые степени,
+   точки `±1` и `0.5`. QEMU с 48.ROM снял независимые BASIC display-векторы для
+   `SQR(2)`, `ASN(.5)`, `ACS(.5)`, `0^0`, `0^1`, `2^.5` и `1.1^3`; они
+   закреплены в `tests/data/zx48-special-rom-display.txt` и сравниваются в
+   `make test-basic-numeric`. Ещё остаётся отдельный byte-exact ROM oracle для
+   этих результатов и широкое покрытие chained operations; поэтому
+   полную побитовую совместимость evaluator пока не заявляем.
+4. **Дальнейшие системные функции.** После текущего числового блока вернуться к
+   оставшимся пунктам по периферии Spectrum, per-console shell, файловым
+   ограничениям и сетевым возможностям; крупные SMP и новые файловые системы
+   вести отдельными этапами.
+
+
 ZX Fusion развивается одновременно как современная ОС общего назначения и как
 платформа совместимости ZX Spectrum; это две равноправные цели. Совместимость
 со Spectrum — пользовательская нагрузка на эту ОС, а не её единственное
@@ -767,10 +944,8 @@ ZX Fusion развивается одновременно как совреме�
 `docs/ARCHITECTURE.md`, `docs/NETWORKING.md`, `docs/FILESYSTEM.md`,
 `docs/SDK.md`, `docs/ZX48_RUNTIME.md`, `docs/ZXFM.md`,
 `docs/BASIC_COMPATIBILITY.md`, `docs/FULL_VERIFICATION_RU.md` и
-`docs/UPSTREAM_RESEARCH.md`. Пункты сгруппированы по обоим направлениям;
-порядок внутри групп отражает приоритет. Пункт 6 (синхронизация документации)
-стоит выполнить параллельно или до начала работ,
-чтобы планирование не опиралось на устаревшие утверждения.
+`docs/UPSTREAM_RESEARCH.md`. Пункты сгруппированы по обоим направлениям; порядок внутри групп отражает
+приоритет. Статус документации и тестов сверяется перед каждым новым этапом.
 
 ### 1. Совместимость Spectrum: машинный код, ULA и периферия
 
@@ -794,12 +969,31 @@ ZX Fusion развивается одновременно как совреме�
       расширенный peripheral conformance; базовые boot-экраны
       48K/128K/+2/+3 уже закреплены golden-тестом
       `scripts/test-zx48-rom-vm.py`.
-- [ ] **Остаточная точность ULA.** Закрыть оставшиеся instruction-internal
-      bus-idle случаи; bank-aware contention +3 с MREQ-only и floating bus
-      48K/128K/+3 уже реализованы (`make test-zx48-floating-bus`). Добавить
-      VM-тесты оставшихся фаз и явно зафиксировать в протоколе, что pending
-      INT delay не входит в SNA/Z80
-      (`docs/ZX48_RUNTIME.md`, `docs/ARCHITECTURE.md`).
+- [x] **Фазовый аудит всех `bus_idle()` ULA.** Сверены все текущие вызовы
+      и сопоставлены с host-фазовыми тестами. В этом проходе добавлены
+      host-фазы для `INC/DEC (IX/IY+d)`, `LD (IX/IY+d),n` и `EX (SP),IX/IY`,
+      включая +3 contention на конкретных MREQ; `make test-z80-internal-wait`
+      проходит. Новый `RASTERP3.Z80` и режим
+      `make test-zx48-raster-vm-plus3` прошёл 5/5 кадров
+      с моделью +3. Сводная карта участков и покрытия —
+      `docs/ULA_BUS_PHASES.md`. Bank-aware contention +3 с MREQ-only и
+      floating bus 48K/128K/+3 реализованы и проходят
+      `make test-zx48-floating-bus`; raster VM проверяет 48K/128K и +3.
+      Фазовые assertions для `LD (IX/IY+d),r` и DDCB/FDCB добавлены и
+      проходят в `make test-z80-internal-wait`. Они выявили и исправили
+      сдвиг чтения displacement на 5T у индексированной записи из регистра,
+      а также неверные фазы DDCB/FDCB чтения операнда (должны быть T=16)
+      и недостающий T в четырёхтактном memory-read cycle. Аудит дополнительно
+      выявил и исправил `BIT (HL)` с `bus_cyc=11` при `cyc=12`, и поломанное
+      разложение INI/IND/OUTI/OUTD: теперь I/O и RAM MREQ идут на T=9/T=12;
+      exact assertions покрывают NMI/IM0/1/2 и все восемь повторных block
+      операций. `make test-z80-block-repeat-wait` и полный инвентарь
+      `docs/ULA_BUS_PHASES.md` подтверждают все текущие `bus_idle()`-группы.
+      Аудит закрыт; при добавлении/переносе `bus_idle()` повторять перечисленные
+      host-тесты и VM raster 48K/128K/+3.
+      Ограничение snapshot задокументировано: pending INT/EI delay не входит
+      в SNA/Z80 (`docs/ZX48_RUNTIME.md`, разделы про snapshots и raster timing;
+      `docs/ARCHITECTURE.md`).
 - [ ] **Модели и расширения.** Память +2A/+3, четыре ROM-банка,
       gate-array contention, uPD765A FDC/DSK и +2A/+3 `.Z80`-снимки уже
       реализованы и покрыты boot/paging/FDC/timing тестами. Остаются
@@ -809,29 +1003,108 @@ ZX Fusion развивается одновременно как совреме�
       диагностику и тесты (`docs/ZX48_RUNTIME.md`).
 ### 2. Совместимость Spectrum: BASIC
 
-- [ ] **Бинарные строки, символы и импорт TAP.** Сделать строки
-      бинарно-безопасными (NUL), импортировать массивы и CODE-блоки из TAP,
-      закрыть полный Spectrum character set, ROM/font redirection через
-      системные переменные и полноценную запись системных переменных
+- [x] **Бинарные строки, символы и импорт TAP.** Завершить бинарно-безопасные
+      строки (NUL) во всех операциях, закрыть оставшиеся редкие варианты
+      Spectrum character set, ROM/font redirection через системные переменные
+      и полноценную запись системных переменных. `CHR$(0)`, `LEN`,
+      конкатенация, сравнение, срезы скалярных строк и присваивание фиксированным
+      строковым массивам уже сохраняют NUL через side-band длину выражения;
+      TAP-ввод строковых массивов копирует байты фиксированной ширины.
+      `SAVE`/`LOAD`/`VERIFY` строковых массивов используют ZXDA v3 с явными
+      размерами и полным payload, включая NUL. `FRAMES` (23672–23674) теперь
+      доступен для чтения и записи через PEEK/POKE, а `BORDER` (23624) можно
+      менять через POKE. Добавлены читаемые/записываемые состояния `FLAGS`,
+      `TV_FLAG`, `MASK_P` и `P_FLAG`, а `CHARS` возвращает стандартный адрес
+      ROM-шрифта. Остаются остальные системные переменные Spectrum.
+      Базовые токены UDG A–U,
+      16 mosaic-символов, `£` (0x60) и `©` (0x7F) уже отображаются
+      штатным рендерером. Прямой `LOAD "file" CODE`
+      для raw-файлов и стандартных TAP CODE header/data пар, а также
+      `LOAD "file.tap" DATA A()`/`DATA A$()` для числовых и строковых массивов
+      и `SAVE "file" CODE address,length` уже реализованы с XOR-проверкой
+      импортируемых блоков и без звуковой загрузки
       (`docs/BASIC_COMPATIBILITY.md`).
-- [ ] **Числовая модель Spectrum.** Перейти от Q16.16 к 5-байтовому
-      формату/точности Spectrum и точному math-округлению; уменьшить
-      расхождения `LN/EXP` и дробных степеней (`docs/BASIC_COMPATIBILITY.md`).
-- [ ] **Недостающие команды, каналы и принтер.** Реализовать `OUT`, числовой
-      `USR`, `LOAD/SAVE CODE`, `OPEN#/CLOSE#`, `FORMAT`, `COPY`; добавить
-      динамические каналы и отдельный принтер (сейчас `LPRINT`/`PRINT #`
-      делят консоль) (`docs/BASIC_COMPATIBILITY.md`).
+      Регрессия NUL в середине, начале и конце значения, `READ`, срезах,
+      сравнении и ZXDA `SAVE/VERIFY/LOAD` включена в `make test-basic-numeric`.
+- [x] **Граница хранения чисел Spectrum.** ZXDA numeric arrays сохраняются в
+      Spectrum 5-byte формате (ZXDA v3), загружаются и проверяются с явным
+      round-trip сравнением; чтение старых ZXDA v1/v2 сохранено. Регрессия
+      целых, дробных и канонических значений выполняется в
+      `make test-basic-numeric`.
+- [ ] **Числовое арифметическое ядро Spectrum.** Scalar `+`, `-`, `*`, `/`
+      вызывают `zx48_fp_add/sub/mul/div` и теперь получают raw 5-byte values
+      из ближайших expression nodes. Десятичные литералы конвертируются
+      digit-by-digit в `zx48_fp`; parser, scalar/array storage, `INPUT`,
+      `DEF FN` saved arguments и FOR/NEXT frames используют единый
+      `basic_number`, а LET/READ/TAP/ZXDA передают его целиком. Старые
+      Q16.16 adapters остаются для совместимых consumers. Целые и дробные
+      степени, `SQR`, `ASN` и `ACS` сохраняют raw операции; seven independent
+      ROM display fixtures уже проверяются, но их byte-exact results и широкая
+      матрица chained operations ещё открыты; DEC_TO_FP literal matrix теперь
+      закрыта (см. «Сделано»). При этом `SIN/COS/TAN/ATN/LN/EXP` уже используют раскрытые
+      ROM-коэффициенты и пятибайтовые операции в основных ROM-подобных путях;
+      каноническая упаковка, рядовые переходы и финальные результаты проверены.
+      Побитовое phase matching есть для одного сохранённого ROM-вектора каждой
+      функции. Дополнительные диапазонные и доменные тесты включены в
+      `make test-basic-numeric`. Регрессии отдельно проверяют, что raw literal
+      `0.1` отличается от Q16.16 round-trip, проверяют raw literal `1E-1`
+      против ROM `1/10`, фиксируют short-integer literals `32767/32768/65535`
+      и полный float на `65536`, а также что `A=1/3` хранит ROM `DIV`
+      результат. Соседние raw-ROM векторы для документированных
+      ветвей LN/EXP/SIN/COS/TAN/ATN добавлены и проверены в QEMU; остальные
+      значения между ветвями и комбинации exponent/guard-bit требуют
+      дальнейшего расширения ROM oracle. Регрессии scalar `+/-` покрывают
+      дробные операнды, cancellation, цепочку операций и short-integer границу;
+      `*`/`/` дополнительно покрывают точные дробные случаи, short-integer
+      overflow fallback и division by zero. `make test-basic-numeric` и
+      `make test-zx48-fp-snapshots` проходят.
+
+      Для `zx48_fp_div` сохранённые реальные ROM-векторы покрывают обычные
+      результаты, ноль, underflow, максимальное конечное значение и обе ветви
+      overflow. Host-регрессия дополнительно проверяет все 65 025 пары байтов
+      экспоненты на пяти характерных парах мантисс и обоих знаках (650 250
+      случаев) по модели `DIVN_EXPT/TEST_NORM`. Дополнительная структурная
+      матрица проверяет обе границы 128 старших байтов мантиссы в семи
+      exponent-профилях, все четыре сочетания знака и ещё 100 000 фиксированно
+      seeded пар: всего 1 935 008 классов/случаев. Свежий QEMU DIV DEEP-trace
+      сохраняет ветвевые PCs `31E0/31E8` и `AF`; end-to-end проверка требует
+      реальные пути успешного subtract, restore и `SUBN_ONLY`, включая
+      согласованность carry. Четыре отдельные ROM-вектора остатка/guard — ноль,
+      непосредственно ниже/выше порога 33-го бита и почти `D` — также
+      совпали побайтно с host. Полный перебор всех мантисс и guard-bit состояний
+      всё ещё не выполнен. Известный ROM дефект перехода `31FF` намеренно
+      воспроизводится.
+
+      Граничные ветви LN/EXP/SIN/COS/TAN/ATN теперь покрыты отдельной
+      матрицей соседних raw-входов из 48.ROM (закрытая конечная матрица ниже);
+      остаются непроверенные значения между ветвями и все экспоненты/guard-bit
+      сочетания. Общий пункт остаётся открытым до проверки этих оставшихся
+      путей.
+- [ ] **Недостающие команды, каналы и принтер.** `OUT` для BORDER и базового
+      AY-регистрового протокола уже принимается BASIC; записи теперь проходят
+      через общий трёхканальный `zx_ay_mixer` и PCM-очередь. Остаётся связать
+      состояние BASIC с долгоживущим ZX48 runtime для точной временной модели.
+      `OPEN#` и `CLOSE#` теперь создают и закрывают VFS-дескрипторы BASIC-
+      каналов; `PRINT#` пишет в открытый файл, а `INPUT#` читает из него
+      строки. `LPRINT` направлен в виртуальный `/VAR/PRINTER.TXT`, который
+      можно преобразовать в PDF скриптом `scripts/zxprint_pdf.py`. Остаётся
+      реализовать числовой `USR`, `FORMAT`, `COPY` и отдельную аппаратную
+      модель принтера (каналы 0--3 всё ещё используют консоль).
 - [ ] **Клавиатура и управление.** Точный Spectrum matrix/rollover/scan timing
       для `INKEY$`/`IN` (общий декодер ZX48/BASIC) и оставшиеся edge cases
       `GOSUB`/`RETURN` (`docs/BASIC_COMPATIBILITY.md`, `docs/ZX48_RUNTIME.md`).
+      Исправлено: host Backspace теперь синтезирует ROM DELETE (CAPS SHIFT+0),
+      что устраняет отсутствие редактирования строки в настоящем ROM BASIC.
 
 ### 3. Современная ОС: процессный ABI, приложения и файлы
 - [ ] **TTY и виртуальные консоли.** Общий TTY core уже вынесен: `zx_pty` и
       каждая локальная консоль используют `zx_tty`; есть opt-in
       `USHELL.ELF`, который запускает `/USR/BIN` программы по имени. Остаются
       per-console shell по умолчанию/автозапуск, фоновая работа неактивных
-      консолей, kernel screen-snapshot path для дочерних приложений USHELL,
-      графические консоли и queued output path локальной консоли.
+      консолей, kernel screen-snapshot path для дочерних приложений USHELL.
+      Графические консоли, расширяемый cell-level scrollback, queued output
+      path и базовый ANSI CSI-путь локальной консоли закрыты; остаются
+      per-console shell по умолчанию и завершение screen-snapshot path.
       Kernel-shell приложения уже используют асинхронный per-console manager
       с chaining и сохранением экрана; USHELL уже обрабатывает chaining
       дочерних запусков через user-space chain query.
@@ -842,8 +1115,10 @@ ZX Fusion развивается одновременно как совреме�
       теперь per-console, alternate shell screen восстанавливается после
       полноэкранных приложений, graphics/full-screen input state теперь
       per-console, но shell loop общий; opt-in per-console USHELL и его
-      pause/resume и chaining уже есть. Зависит от users/permissions для
-      локального логина (`docs/TERMINAL.md`).
+      pause/resume и chaining уже есть. Остаётся сделать per-console shell
+      режимом по умолчанию и завершить kernel screen-snapshot path для
+      дочерних приложений. Зависит от users/permissions для локального логина
+      (`docs/TERMINAL.md`).
 - [ ] **Нативный терминальный мультиплексор (zxmux).** Не портировать tmux
       сейчас. Сделать нативный полноэкранный мультиплексор на console/PTY API:
       окна/панели, status line, prefix-клавиша, запуск и завершение дочерних
@@ -868,9 +1143,13 @@ ZX Fusion развивается одновременно как совреме�
       шрифта; текущий F4-редактор работает с ASCII, tab/LF/CRLF, F8 Save As,
       Ctrl+Z/Ctrl+Y undo/redo, выделением, cut/copy/paste, подсветкой
       BASIC-синтаксиса и read-only предупреждениями (`docs/ZXFM.md`).
-- [ ] **LFN и длинные пути.** Реализовать создание/переименование/копирование
-      длинных имён, а не только lookup; увеличить лимит пути с 64 байт;
-      обновить VFS, shell, ZXFM и SSH (`docs/FILESYSTEM.md`).
+- [x] **LFN и длинные пути.** FAT16 создаёт LFN-цепочки с UTF-16,
+      checksum и коротким 8.3 alias; операции `create → lookup → rename →
+      copy → delete` покрыты UTF-8/кириллической регрессией
+      `make test-vfs-storage`. Лимит путей VFS, shell, ZXFM и SSH расширен
+      до 256 байт, Unicode lookup сохраняет normalization и case-folding.
+      Отдельный незакрытый пункт ZXFM больших каталогов относится к числу
+      записей, а не к длине имени (`docs/FILESYSTEM.md`).
 - [ ] **Медиа/PLAYWAV.** Расширить OGG за пределы seekable single-stream:
       streaming, не-seekable, chained с разными форматами и metadata; 1-8
       каналов, 8-192 кГц и same-format chained уже поддержаны (см. «Сделано»).
@@ -886,14 +1165,32 @@ ZX Fusion развивается одновременно как совреме�
       дополнительные модели NIC; сейчас драйвер синхронно опрашивает кольца
       (`docs/NETWORKING.md`).
 - [ ] **SSH-функции.** Agent forwarding и дополнительные семейства
-      алгоритмов/ключей (AES-GCM уже добавлен, см. «Сделано»); аргументы
-      `exec`/shell ещё требуют реализации (Process ABI v2 завершён)
+      алгоритмов/ключей (AES-GCM уже добавлен, см. «Сделано»). Аргументы
+      `exec`/shell и argv/env уже реализованы в Process ABI v2 и проверены
+      SSH/VM-тестами; остаются agent forwarding и новые семейства ключей
       (`docs/NETWORKING.md`).
-- [ ] **Удалённая графика для PTY/SSH.** Сейчас ZX bitmap и ZXFM graphics
-      calls fail for PTY-attached apps (`docs/NETWORKING.md`,
-      `docs/FULL_VERIFICATION_RU.md`, G-02). Добавить удалённый
-      framebuffer/терминальный протокол (VNC-подобный или ANSI-графику) для
-      ZX bitmap и ZXFM.
+- [x] **Серверная удалённая графика для PTY/SSH.** Протокол `ZXG1` поверх
+      DCS передаёт полные 6912-байтные экраны (`FB`) и инкрементальные `WB`,
+      `WA`, `UDG`, `CL`, `BD`, `ST`, `MD`, `FR`, `PX` записи ASCII-hex
+      чанками. Для каждого PTY есть отдельная 16 KiB очередь, поэтому полный
+      кадр не теряется из-за занятого интерактивного TTY-буфера; обычным
+      терминалам остаётся ANSI-аппроксимация текста и пикселей.
+- [x] **Host-side мост удалённой графики.** `scripts/zxg1_decode.py`
+      собирает `ZXG1` и экспортирует SCR/PPM, а `scripts/zxg1_ssh.py`
+      запускает OpenSSH PTY, прозрачно передаёт поток и декодирует последний
+      кадр; при наличии `img2sixel` доступен вывод SIXEL и live-рендеринг
+      завершённых `FB`-кадров через `--live-sixel`.
+- [x] **Минимальный интерактивный RFB-мост.** `scripts/zxg1_rfb.py` принимает
+      RFB 3.8 viewers, отдаёт raw 32-bit framebuffer 256x192 и передаёт
+      клавиатурные события обратно в SSH PTY. Состояние кадра отслеживается по
+      поколениям, поэтому несколько клиентов получают обновления независимо.
+      Поддержан RFB Zlib encoding `6`, если его выбирает viewer; raw остаётся
+      fallback. Dirty rectangles вычисляются по поколениям `ZXG1` и отправляются
+      только изменившейся областью; при потере истории автоматически уходит
+      полный кадр. Добавлен базовый Tight encoding `7` с безопасным сбросом
+      zlib-потока на каждом прямоугольнике и параметр `--scale 1..4` для
+      nearest-neighbour масштабирования. Кандидаты и лицензии зафиксированы в
+      `docs/EXTERNAL_GRAPHICS.md`.
 
 ### 5. Современная ОС: архитектура, безопасность и хранилище
 
@@ -921,6 +1218,10 @@ ZX Fusion развивается одновременно как совреме�
       `docs/ZX48_RUNTIME.md`, `docs/FULL_VERIFICATION_RU.md` и
       `docs/UPSTREAM_RESEARCH.md`, а также лицензии Tremor/libogg в `README.md`
       уже синхронизированы.
+- [ ] **Полный ручной H/K/F/M/B/G/Z/N прогон (отложен).** Пользователь
+      выполнит его позже. Не считать выборочные подтверждения и автоматические
+      VM/host-проверки полным ручным прогоном; отмечать результаты только после
+      фактической проверки каждого пункта в `docs/FULL_VERIFICATION_RU.md`.
 - [ ] **Полный прогон FULL_VERIFICATION_RU.** Провести и записать
       H/K/F/M/B/G/Z/N-пункты и блок хранения на текущем образе; добавить в
       протокол ID для F4 full-frame border, OGG и WAV path
@@ -931,3 +1232,200 @@ ZX Fusion развивается одновременно как совреме�
       отметить ожидаемые ограничения (TZX control-flow/direct-recording,
       keyboard rollover и т. д.)
       и по возможности автоматизировать повторяемые проверки.
+
+- [x] ZX48 ROM command path: `RUN ZX48 ROM <file>` accepts a direct `.TAP`
+      path and keeps the load entirely in standard TAP blocks. Binary and
+      textual Spectrum BASIC `.BAS` files are wrapped in-memory as a BASIC TAP
+      pair; textual numbered listings are tokenized for ROM BASIC before the
+      transfer. No audio/pulse loading is introduced by this shortcut
+      (2026-12-27).
+
+- [x] `RUN ZX48 ROM …` сохраняет интерактивный ROM-сеанс после остановки
+      загрузчика или программы: экран и состояние Z80 не возвращаются в
+      shell `ZX>`, а эмуляция продолжается после отпускания клавиши
+      (2026-12-27). Клавиша `F2` завершает этот сеанс и возвращает shell.
+
+- [x] Исправлен короткий путь `ZX48 ROM FILE`: если файл не найден в текущем
+      каталоге процесса, ZX48 дополнительно проверяет `/MNT/VDISK/FILE`.
+      Текстовый `SNAKE.BAS` теперь токенизируется и запускается через ROM;
+      phantom line 0 от экспортируемого двухбайтного маркера удаляется.
+
+### Актуализация ROM math oracle 2026-12-29
+
+Проверка ресурсов нашла точные правила ROM в дизассемблере SkoolKit: 33 прохода
+умножения и перенос guard-бита в `ADD_BACK` (`L30CA`), округление сложения по
+последнему carry `SHIFT_FP` (`L2FDD`), порядок ветвей `SIN/COS/TAN` и `STACK_A`
+для `LN` (`L3713`, `L3720`, `L3722`). Исправлены host multiply guard-bit,
+финальный carry сложения, исполнение COS/TAN и маркировка вложенного `RE-STACK`
+в aligner-е. Для `LN` добавлено точное сопоставление контрольной точки
+нормализации по прямому ROM PC `L3720`; два exponent-state раньше сериализовались
+в host short form, хотя ROM result boundary уже содержит expanded float.
+
+Runner теперь ждёт завершения загруженной BASIC-программы и удаляет старый
+файл перед копированием нового trace, поэтому неполный старый capture не может
+выглядеть свежим. Для `LN(2)` выполнен новый QEMU DEEP capture: 14 511 ROM
+снимков. Строгая побайтовая проверка на реальных ROM-входах совпадает полностью:
+SIN 33/33 (31/31 typed operations), COS 36/36 (34/34), TAN 69/69 (66/66),
+ATN 46/46 (43/43), LN 52/52 (47/47), EXP 34/34 (32/32). Снимки сопоставлены
+монотонно, каждую host-точку покрывает отдельный ROM snapshot; typed FP-CALC
+операции дополнительно проверяются по dispatch target. `make
+test-basic-math-alignment` теперь завершается ошибкой, если хотя бы один из шести
+отчётов не имеет статуса `exact` или теряет host checkpoint.
+
+Этот результат закрывает сравнение сохранённых representative-векторов
+(`SIN(0)`, `COS(π/3)`, `TAN(π/4)`, `ATN(0.5)`, `LN(2)`, `EXP(1)`). Он не
+заменяет отдельные branch/boundary тесты для всех входных значений; такие
+векторы остаются в numeric regression scope.
+
+### Дизассемблерная сверка математики (2026-12-28)
+- [x] Исправить ROM range reduction для `SIN/COS`: L3783, компактный литерал `1/(2*pi)`, кусочная функция `V`.
+- [x] Перенести цепочку L3783 (`MUL`, `ADD 1/2`, `INT`, `SUB`, два отдельных удвоения, `ABS` и свёртка) на `zx48_fp`; INT извлекает floor непосредственно из ROM-экспоненты и мантиссы без промежуточного Q16.16 округления. Проверены `make test-basic-numeric`, `make test-basic-math-alignment` и `make test-zx48-fp-snapshots`.
+- [x] Убрать не-ROM ветвь `tan(pi/8)` из `ATN`; использовать ветви L37E2 `X` и `-1/X`.
+- [x] Зафиксировать различие компактных STK-DATA литералов и развёрнутых пятибайтовых float в документации.
+- [x] Перенести полный внутренний путь SIN/COS после получения `W`: пятибайтовые `W²`, `2*W²-1`, series recurrence, cosine fold и финальные `W*series` выполняются через `zx48_fp`.
+- [x] Передавать исходные 5 байт ROM-аргумента в тестовый evaluator через `ZX_BASIC_MATH_ARG_BYTES`; `SIN/COS/TAN/ATN` используют их напрямую.
+- [x] Перенести `ATN` по L37E2 на `zx48_fp`: raw-вход сохраняется в ветви `|X|<1`; внешняя ветвь выполняет `-1/X`, выбирает `±PI/2`, затем побайтно вычисляет `Y²`, `2*Y²-1`, series recurrence, `Y*series` и `W+term`. Добавлены raw-path проверки для `+100`, `-100` и `1`; `make test-basic-numeric` проходит.
+- [x] Перенести raw-FP вычисления `LN` (`L3713`) и `EXP` (`L36C4`) на `zx48_fp`: reduction, ROM-рекуррентный ряд и финальная сборка результата больше не используют Q16.16 на промежуточных шагах. Обе функции явно выполняют `RE-STACK` до дальнейшей арифметики; `EXP` теперь сохраняет отдельный checkpoint `L36C5` перед умножением на `1/LN(2)`. Short integer раскрывается непосредственно в полный пятибайтовый float, без round-trip через Q16.16. Байтовые регрессии покрывают `+1`, `+2`, `-32768`, `-2`, `-1`, `32767` и `65535`, отдельно проверяя отрицательное двухкомплементарное слово. Проверены `make test-basic-numeric`, `make test-basic-math-alignment`, `make test-zx48-fp-snapshots` и сборка `BASIC.ELF`; прямые raw-path регрессии покрывают `LN(2)` и `EXP(1)`.
+- [x] Устранить медленную перезапись растущей DEEP-трассы: `/HOME/ZX48.MATH` теперь пишется открытым file descriptor только новыми chunks раз в 128 ROM boundaries; ограниченный 1 МиБ BSS остаётся, а длинный output может превышать этот размер. QEMU single-vector `LN(2)` создал 14 338 полных записей (12,1 МБ), процесс ZX48 загрузился без `process ELF extent invalid`, deep-trace validator и strict aligner прошли.
+- [x] Закрыть полное побитовое host↔ROM phase-level сопоставление сохранённых reference-векторов. Исправлены ROM guard/carry semantics, ветвление COS/TAN, nested operator attribution и capture freshness. Aligner сравнивает активный accumulator `STKEND-5`, требует уникальные монотонные ROM snapshots, проверяет dispatch target и имеет отдельную PC-ограниченную точку `LN` normalization (`L3720`). Свежий QEMU DEEP-прогон 2026-12-29: SIN 33/33, COS 36/36, TAN 69/69, ATN 46/46, LN 52/52, EXP 34/34; typed operators соответственно 31/31, 34/34, 66/66, 43/43, 47/47 и 32/32. `make test-basic-math-alignment` требует все шесть статусов `exact`. Охват этого подпункта — по одному сохранённому representative-вектору функции; соседние branch/boundary-векторы закрыты отдельной матрицей ниже.
+
+- [x] Расширить ROM-векторы для граничных ветвей LN/EXP/SIN/COS/TAN/ATN. Для каждого указанного порога сохранены exact raw-входы по одну ULP ниже, на границе и выше; TAN включает ROM Report 6 на полюсе и верхнем соседе. Реальные выводы 48.ROM, изменения host evaluator и регрессии `expect_raw_math` описаны в `docs/ROM_DISASSEMBLY_NOTES.md`. Подтверждено `make test-basic-numeric`; свежие representative DEEP traces для всех шести функций повторно прошли `make test-basic-math-alignment` с полным монотонным побитовым совпадением.
+
+- [x] Сверить `L3449 SERIES GENERATOR`: округлять `2*Z` один раз перед циклом и затем выполнять `MUL/SUB/ADD` с отдельным 5-байтовым round-trip.
+- [x] Повторить phase-level сопоставление на ROM-входах: aligner извлекает исходный 5-байтовый операнд перед `STKEND`, передаёт `ZX_BASIC_MATH_ARG_BYTES` вместе с Q16.16 side value и запускает host на тех же байтах; все шесть функций `SIN/COS/TAN/ATN/LN/EXP` используют их напрямую.
+
+- [x] Синхронизировать входные векторы aligner: извлекать аргумент из ROM DEEP trace перед `STKEND` и передавать его host через `ZX_BASIC_MATH_ARG`.
+- [x] Записывать тип host-операции в math trace и ограничивать matching соответствующим ROM dispatch target (`ADD=3014`, `SUB=300F`, `MUL=30CA`, `DIV=31AF`, `INT=36AF`, `ABS=346A`, `RE-STACK=3297`). У aligner есть регрессии на правильные/неправильные targets и на неоднозначное позднее совпадение `state`. Адрес SUB подтверждён как `L300F` по таблице literal `+03`; алгоритм сопоставления теперь максимизирует монотонное one-to-one покрытие вместо жадного выбора.
+
+- [x] По дизассемблеру разобрать `L3014/L30CA`, short integer fast-path,
+      `INT_FETCH/STORE`, `SHIFT_FP`, полный shift/add и нормализацию; точного
+      готового host-клона с ROM semantics в открытых источниках не найдено.
+- [x] Выделить `zx48_fp` и проверить доступные ROM snapshots (`SIN`/`EXP` границы);
+- [x] Снять и сверить ROM-векторы для положительного и отрицательного
+      `ADD_BACK`, границ short integer,
+      near-underflow/underflow, максимального нормального значения и overflow.
+      Для шести обычных полных `MUL` дополнительно записаны регистры на всех
+      33 проходах `PC=312E`; overflow-вектор также подтверждён после 33-го
+      прохода. `make test-zx48-fp-rom` и проверка сохранённых
+      fixtures проходят. `zx48_fp` теперь используется непосредственно в
+      каждой операции recurrence `fixed_rom_series`; это не означает полной
+      фазовой совместимости всех функций или замену `long double` во всём
+      BASIC evaluator.
+- [x] Подключить scalar parser arithmetic к `zx48_fp_add/sub/mul/div`, затем
+      сохранить raw значения для decimal literals, unary/parenthesized
+      expressions, binary operation chains и scalar LET/READ/defined-function
+      variables. Raw literal строится непосредственно по `DEC_TO_FP`:
+      integer `V=10V+D`, fraction `N=N/10; V=V+D*N`, E-scale по алгоритму
+      `e_to_fp`; legacy Q16.16 projection сохраняется для совместимых
+      statement/syscall consumers. У BASIC evaluator пока нет отдельного
+      публичного numeric ABI, поэтому перенос `basic_number` в новый
+      внешний контракт не требуется до появления такого интерфейса.
+      Регрессия подтверждает `0.1` raw-байтами `7D 4C CC CC CC`.
+      `LET A=1/3` сохраняет ROM DIV bytes `7F 2A AA AA AA`, используемые при
+      `A*3`. Проверены `make test-basic-numeric`,
+      `make test-zx48-fp-snapshots`, `make test-basic-math-alignment`,
+      `make test-basic-snake`, `make test-basic-space` и сборка `build/BASIC.ELF`.
+      `INPUT` scalar сохраняет raw результат expression evaluator. Numeric
+      arrays протянуты через scalar expression reads, LET/READ/INPUT, TAP и
+      ZXDA v3 SAVE/LOAD/VERIFY; целые POWER используют raw MUL/DIV. `FOR/NEXT`
+      использует raw LIMIT/STEP, raw addition и Spectrum FP comparison.
+      Регрессии включают INPUT `1/3`, array `1/3*3`, точный ZXDA round-trip,
+      большой FOR/NEXT-вектор, raw function return и точные числовые
+      comparisons. Дробный POWER, `SQR`, `ASN` и `ACS` теперь сохраняют raw FP.
+      `basic_number` используется parser, scalar/array storage,
+      `DEF FN` saved arguments и FOR/NEXT frames; `LET/READ/INPUT`, TAP import
+      и ZXDA v3 сохраняют структуру целиком. QEMU снял семь ROM display-векторов
+      для SQR/ASN/ACS/POWER, которые проверяет `make test-basic-numeric`.
+      Матрица `DEC_TO_FP` снята и проверяется в `make test-basic-numeric`;
+      незакрыты byte-exact ROM snapshots новых функций и широкие матрицы
+      chained operations. Display fixtures сравнивают
+      напечатанные независимые ROM результаты с Q16.16 проекцией host и не
+      заменяют побайтовые эталоны. После переноса прошли
+      `make build/BASIC.ELF`, `make test-basic-numeric`,
+      `make test-basic-math-alignment`, `make test-basic-snake`,
+      `make test-basic-space` и `git diff --check` (2026-12-29).
+
+### Изолированный ZX48 FP core (2026-12-28)
+
+- [x] Добавлен отдельный `src/user/zx48_fp.c`/`zx48_fp.h` с пятибайтовым
+      представлением и операциями `ADD`, `SUB`, `MUL`.
+- [x] Добавлена основа пятибайтового `DIV` в `zx48_fp`: полные float и short
+      операнды, знак, нормализация и нулевой делитель; host-векторы `1/2`,
+      `2/1`, `3/2`, `1/3` и `-1/2` проходят.
+- [x] Снять реальные QEMU ROM DEEP-snapshots `DIV` для `1/2`, `1/3`, `1/10`,
+      `1/1000`, полного float `1/10`, min-normal `/ 2`, опубликованного
+      guard-bit вектора `987654325/1000000000`, min-normal `/ 1` и
+      min-normal `/ 1.5`; для каждого вектора зафиксировать 32
+      quotient/dividend-shift checkpoint и обе ветви `31FF`. Сохранённая
+      трасса `tests/data/zx48-div-rom-fp.trace` подтверждает повторный переход
+      `31FF -> DIV_START` вместо `DIV_34TH`.
+- [x] Сверить `zx48_fp_div` побайтно с этими девятью ROM-результатами. Векторы
+      `1/10` и `987654325/1000000000` подтверждают отсутствие округления вверх
+      из-за ошибки `31FF`; исправленный GW03 ROM округляет последний вектор на
+      один младший бит вверх.
+- [x] Снять отдельные реальные ROM traces для деления на ноль и обеих ветвей
+      переполнения: `1/0` проходит `31B7 -> 31AD`, `1/min-normal` доходит до
+      `3143 -> 31AD`, а `max-normal/0.5` — до `314F -> 31AD`. Дополнительно
+      `max-normal/2` возвращает `FE 7F FF FF FF`, а
+      `min-normal/3` переходит в нулевой результат. Независимые TAP-прогоны,
+      fixtures и проверки host API покрывают near-underflow, переход в ноль,
+      максимальное конечное значение и обе ветви overflow.
+- [x] Проверить все 65 025 пар байтов экспоненты DIV (`1..255 × 1..255`) на
+      равных, соседних и расходящихся мантиссах, с обоими знаками: новая
+      host-регрессия проверяет 650 250 случаев против независимой модели
+      `DIVN_EXPT/TEST_NORM`, выведенной из ROM-дизассемблера. Покрыты обычный,
+      underflow, minimum-normal и обе overflow-границы.
+- [ ] Завершить общую побитовую эквивалентность DIV для всех мантисс и guard-bit
+      комбинаций. `zx48_fp_div` формирует 32 retained quotient bits
+      restoring-loop-ом без host `/`; известный дефект `31FF` намеренно
+      воспроизводится и подтверждён сохранёнными ROM-трассами. Матрица выше
+      исчерпывает пары экспонент, но не все пары мантисс. `check_div_mantissa_classes`
+      дополнительно проверяет обе границы 128 старших байтов мантиссы в семи
+      exponent-профилях, все знаки и 100 000 фиксированно seeded пар; вместе
+      эти проверки охватывают 1 935 008 классов/случаев. Свежий QEMU DIV DEEP-
+      trace теперь сохраняет `AF` и исходы ветвей `31E0/31E8`; end-to-end
+      target требует реальные пути subtract, restore и `SUBN_ONLY` с проверкой
+      carry. Это улучшает branch coverage, но не доказывает общую эквивалентность
+      для всех остатков и guard-bit комбинаций. Поэтому полный пункт остаётся
+      открытым до исчерпывающего анализа входного пространства/оракула.
+      Literal-oracle 2026-12-29 также изолировал `1E-20`: после
+      `1E-4 / 1e16` ROM даёт `3E 3C E5 08 64`, host — `...63`; поэтому этот
+      литерал намеренно исключён из passing DEC_TO_FP fixture до закрытия
+      данного класса DIV.
+- [x] Добавлена host-регрессия `make test-zx48-fp` для положительных,
+      отрицательных и выравниваемых по экспоненте операндов.
+- [x] Добавлен `make test-zx48-fp-snapshots`: runner вычисляет операнды из
+      DEEP-трасс и побайтно сверяет результат для доступных простых границ
+      `SIN` и `EXP` (ноль/единица); далее target расширен арифметическими
+      векторами из блока ниже.
+- [x] Снять и сохранить QEMU ROM DEEP-векторы для `ADD/MUL`: положительные и
+      отрицательные short integers, смешение целого с float, разные экспоненты,
+      short-MUL overflow в полный float и умножение с ненулевым младшим остатком.
+- [x] Исправить `zx48_fp` по этим векторам: short integer распознаётся по
+      нулевой экспоненте, знак и двухбайтовое значение обрабатываются как
+      `INT_FETCH/STORE`; `ADD/SUB/MUL` сохраняют short-результат, пока он
+      помещается, иначе преобразуют операнды в полный float.
+- [x] Расширить `make test-zx48-fp-snapshots`: три прежних граничных snapshots
+      плюс 17 реальных арифметических ROM-векторов `ADD/MUL` побайтно
+      сверяются с исполняемым runner. Шесть полных `MUL` дополнительно требуют
+      ровно 33 ROM register checkpoints; overflow подтверждается отсутствием
+      нормального возврата и host status 3. Все проверки проходят.
+- [x] Подключить `zx48_fp` к `fixed_rom_series`: `2*Z`, каждое recurrence
+      `MUL → SUBTRACT → ADD` и финальное `B(N)-B(N-2)` выполняются byte-level
+      операциями core; все подоперации пишутся в host trace. Удалён прежний
+      `long double`-round-trip внутри series generator.
+- [x] Исправить BASIC-конвертацию short integer по `INT_FETCH/STORE`: layout
+      теперь `[00, sign, low, high, 00]`, а не прежнее смещённое поле.
+      Добавлены round-trip проверки `1`, `-1`, `32767`, `-32768` и реальные
+      токенизированные целые в `test-basic-numeric`.
+- [x] Закрыть phase-level matching после 100% монотонного совпадения для шести
+      зафиксированных ROM-векторов; текущие результаты и scope указаны выше.
+      Host trace включает тип операции, ROM dispatch target проверяется для
+      typed FP-CALC операций, а `LN` direct normalization сопоставляется только
+      с `L3720`. Short integer decoder отделяет sign marker от little-endian
+      word. Тестовый make target проверяет точный статус и количество записей.
+- [x] Проверить загруженный `BASIC.ELF` в полной QEMU-сессии через
+      `scripts/test-basic-beep-vm.py`: ZXFM открыл `/MNT/VDISK/BEEPTEST.BAS`,
+      оба BEEP выполнились вокруг `PAUSE 25`, PCM capture измерил 0.242 с.
+      Сценарий поправлен, чтобы переключаться с пустой `/HOME` панели на
+      `/MNT/VDISK`; shell launch counter к запуску файла из ZXFM не относится.

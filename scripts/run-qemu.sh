@@ -103,7 +103,7 @@ NET_EXTRA="${ZXFUSION_NET_EXTRA:-}"
 QEMU_ARGS=(
   -machine "q35,accel=$ACCEL,pcspk-audiodev=pcspk"
   -cpu "$CPU"
-  -smp 2
+  -smp "${ZXFUSION_SMP:-2}"
   -m 2048
   -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
   -drive "if=pflash,format=raw,file=$OVMF_VARS"
@@ -124,6 +124,10 @@ if [[ "$PCM_DEVICE" == "ac97" ]]; then
 fi
 
 QEMU_ARGS+=(-monitor none -qmp "unix:$QMP_SOCKET,server=on,wait=off")
+
+if [[ -n "${ZXFUSION_QEMU_DEBUG:-}" ]]; then
+  QEMU_ARGS+=(-d "$ZXFUSION_QEMU_DEBUG" -D "${ZXFUSION_QEMU_DEBUG_LOG:-$BUILD_DIR/qemu-internal.log}")
+fi
 
 if [[ "${HEADLESS:-0}" == "1" ]]; then
   QEMU_ARGS+=(-display none)

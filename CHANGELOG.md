@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-29 — DEC_TO_FP literal ROM oracle
+
+- Capture raw five-byte `DEC_TO_FP` results from 48.ROM through tokenized `VAL` strings and a trace checkpoint at `PC=0x2695`, without QMP input into the ROM editor.
+- Add a 36-case integer/fraction/E-format literal matrix covering rounding, the short-integer/full-float transition and boundary exponents; `make test-basic-numeric` checks the host against `tests/data/zx48-dec-to-fp-rom.txt`.
+- Add `make test-zx48-dec-to-fp-rom` to regenerate and compare the literal oracle.
+- Isolate the open DIV guard-rounding case `1E-20` (ROM `3E 3C E5 08 64` vs host `...63`) and keep it with the DIV TODO instead of the passing literal matrix.
+- Remove the stale TODO statement that the scalar evaluator still needed a `zx48_fp` port; document the completed literal coverage and remaining chained-operation gaps.
+
 ## 2026-12-26 — USHELL child application chains
 
 - Add `ZX_SYS_TAKE_CHAIN` (syscall 133) and `zx_take_chain_target()` so the top-level USHELL can consume pending BASIC, ZX48, PLAYWAV and file-manager chain requests.
