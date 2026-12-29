@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""VM raster check: launch RASTER/RASTERT/RASTER128 snapshots in ZX48.
+"""VM raster check: launch RASTER/RASTERT/RASTER128/+3 snapshots in ZX48.
 
 The diagnostic snapshots run an IM2 handler each frame, paint the border red,
 execute a timing body in contended RAM, then paint it blue. `raster` uses a
 long NOP chain; `rastert` additionally executes CALL/RST/PUSH/POP/RET/DJNZ/JR
 with a contended stack and needs a minimal ROM with RET at 0x0038. The
-`raster128` and `rastert128` use the same programs as 128K snapshots; `subras`
+`raster128` and `rastert128` use the same programs as 128K snapshots;
+`rasterplus3` uses an extended .Z80 fixture and the +3 MREQ contention model; `subras`
 places its blue write in the middle of a right-border window; `topborder`
 places it in a top-border window and verifies both the normal and F4
 full-frame views. The red/blue boundary and per-T-state border detail are
@@ -30,6 +31,7 @@ VISIBLE = 192 * LINE
 FIRST_DISPLAY = 64
 INT_LENGTH = 32
 DELAY = [6, 5, 4, 3, 2, 1, 0, 0]
+CONTENTION_WINDOW = 128
 DETAIL_SAMPLES = 24
 NOP_START = 0x6000
 NOP_END = 0x7F00
@@ -45,7 +47,7 @@ def contention(cycles):
     if relative >= VISIBLE:
         return 0
     phase = relative % LINE
-    if phase >= 128:
+    if phase >= CONTENTION_WINDOW:
         return 0
     return DELAY[phase & 7]
 
@@ -567,18 +569,22 @@ def capture_and_check(out_dir, command, prefix, checker, count=5):
 
 def main():
     global OUT, FRAME, LINE, CONTENTION_START, VISIBLE, FIRST_DISPLAY, INT_LENGTH
+    global DELAY, CONTENTION_WINDOW
     mode = sys.argv[1] if len(sys.argv) > 1 else "raster"
-    if mode not in ("raster", "rastert", "raster128", "rastert128", "subras",
-                    "topborder"):
+    if mode not in ("raster", "rastert", "raster128", "rastert128",
+                    "rasterplus3", "subras", "topborder"):
         raise SystemExit("usage: test-zx48-raster-vm.py "
-                         "[raster|rastert|raster128|rastert128|subras|topborder]")
-    if mode in ("raster128", "rastert128"):
+                         "[raster|rastert|raster128|rastert128|rasterplus3|subras|topborder]")
+    if mode in ("raster128", "rastert128", "rasterplus3"):
         FRAME = 70908
         LINE = 228
         CONTENTION_START = 14361
         VISIBLE = 192 * LINE
         FIRST_DISPLAY = 63
-        INT_LENGTH = 36
+        INT_LENGTH = 32 if mode == "rasterplus3" else 36
+        if mode == "rasterplus3":
+            DELAY = [1, 0, 7, 6, 5, 4, 3, 2]
+            CONTENTION_WINDOW = 129
     else:
         FRAME = 69888
         LINE = 224
@@ -588,7 +594,11 @@ def main():
         INT_LENGTH = 32
     OUT = BASE_OUT / mode
     OUT.mkdir(parents=True, exist_ok=True)
-    snapshot_name = ("RASTER.SNA" if mode == "raster" else
+    if mode == "rasterplus3":
+        subprocess.run([sys.executable, "scripts/make-z80-demo.py"],
+                       cwd=ROOT, check=True)
+    snapshot_name = ("RASTERP3.Z80" if mode == "rasterplus3" else
+                     "RASTER.SNA" if mode == "raster" else
                      "RASTERT.SNA" if mode == "rastert" else
                      "RASTER128.SNA" if mode == "raster128" else
                      "RASTERT128.SNA" if mode == "rastert128" else
@@ -605,6 +615,10 @@ def main():
         shutil.rmtree(vdisk)
     vdisk.mkdir()
     shutil.copy2(snapshot, vdisk / snapshot_name)
+    plus3_rom = ROOT / "external" / "vdisk" / "PLUS3.ROM"
+    if mode == "rasterplus3":
+        if not plus3_rom.exists() or plus3_rom.stat().st_size != 65536:
+            raise SystemExit("external/vdisk/PLUS3.ROM (64 KiB) is required")
     image = ROOT / "build" / "ZXFusion.img"
     if not image.exists():
         raise SystemExit("build/ZXFusion.img is missing; run make image")
@@ -654,6 +668,9 @@ def main():
     elif home.exists():
         shutil.copy2(home, home_copy)
         env["ZXFUSION_HOME_IMAGE"] = str(home_copy)
+    if mode == "rasterplus3":
+        subprocess.run(["mcopy", "-o", "-i", str(home_copy), str(plus3_rom),
+                        "::/PLUS3.ROM"], check=True)
     subprocess.run(["mdel", "-i", str(home_copy), "::/ZXFM.STA"],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                    check=False)
@@ -686,11 +703,23 @@ def main():
         if launch_count(debug_log) <= count:
             raise TimeoutError("ZXFM did not launch")
         time.sleep(0.5)
+        command("send-key", {"keys": [{"type": "qcode", "data": "tab"}],
+                             "hold-time": 40})
+        time.sleep(0.1)
+        send_text(command, "\n")
+        time.sleep(0.2)
         send_text(command, "\n")
         deadline = time.time() + 20
         while launch_count(debug_log) <= count + 1 and time.time() < deadline:
             time.sleep(0.1)
         if launch_count(debug_log) <= count + 1:
+            if sock is not None:
+                try:
+                    command("screendump", {"filename": str(OUT / "zx48-launch-timeout.ppm")})
+                except Exception:
+                    pass
+            print(f"ZX48 launch timeout; debug log: {debug_log.read_text(errors='replace')[-2000:]}",
+                  flush=True)
             raise TimeoutError("ZX48 did not launch from ZXFM")
         time.sleep(1.5)
         red_phase = None
@@ -726,6 +755,20 @@ def main():
             if matches < 2:
                 raise AssertionError(last_error or
                                      "full-frame scale did not activate")
+        elif mode == "rasterplus3":
+            left_line = phase // LINE + 1
+            right_line = (phase - 128) // LINE + 1 if phase >= 128 else 64
+            print(f"expected +3 blue phase={phase} (line {write_line} offset "
+                  f"{write_offset}), left line={left_line}, right line={right_line}",
+                  flush=True)
+            matches, last_error = capture_and_check(
+                OUT, command, "rasterplus3",
+                lambda shot: check_screenshot(shot, phase))
+            print(f"+3 raster screenshots matched {matches}/5; last error: "
+                  f"{last_error}", flush=True)
+            if matches < 2:
+                raise AssertionError(last_error or
+                                     "no stable +3 raster frame captured")
         else:
             left_line = phase // LINE + 1
             right_line = (phase - 128) // LINE + 1 if phase >= 128 else 64
@@ -761,6 +804,8 @@ def main():
         if mode == "topborder":
             print("ZX48 raster VM (topborder): top/bottom sub-scanline "
                   "border and full-frame scale passed")
+        elif mode == "rasterplus3":
+            print("ZX48 +3 raster VM: +3 MREQ contention and raster boundary passed")
         else:
             print(f"ZX48 raster VM ({mode}): per-scanline border bands and "
                   "contention boundary passed")

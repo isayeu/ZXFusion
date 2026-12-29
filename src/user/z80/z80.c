@@ -69,16 +69,20 @@ static inline void wb(z80* const z, uint16_t addr, uint8_t val) {
   z->write_byte(z->userdata, addr, val);
 }
 
-static inline uint8_t io_in(z80* const z, uint16_t port) {
+static inline uint8_t io_in_width(
+    z80* const z, uint16_t port, unsigned int tstates) {
   if (z->io_wait) {
     unsigned int wait = z->io_wait(z, port, false);
     z->cyc += wait;
     z->bus_cyc += wait;
   }
-  /* An I/O transfer occupies a four-T bus slot.  Keep it in bus_cyc even
-   * though the architectural instruction timing is committed by z80_step(). */
-  z->bus_cyc += 4;
+  z->bus_cyc += tstates;
   return z->port_in(z, port);
+}
+
+static inline uint8_t io_in(z80* const z, uint16_t port) {
+  /* Ordinary I/O cycles occupy a four-T bus slot. */
+  return io_in_width(z, port, 4);
 }
 
 static inline void io_out(z80* const z, uint16_t port, uint8_t value) {
@@ -712,10 +716,13 @@ static uint8_t ini(z80* const z) {
   mark_flags_modified(z);
   const uint8_t old_c = z->c;
   const uint16_t old_bc = get_bc(z);
-  uint8_t val = io_in(z, get_bc(z));
-  /* INI/IND performs a four-T I/O cycle before its memory write. */
-  bus_idle(z, 4);
+  /* Zilog's 16T block-I/O sequence is 4,5,3,4: the second opcode fetch
+   * contributes one internal T, I/O takes 3T, and the memory-write MREQ is
+   * followed by one internal T. */
+  bus_idle(z, 1);
+  uint8_t val = io_in_width(z, get_bc(z), 3);
   wb(z, get_hl(z), val);
+  bus_idle(z, 1);
   set_hl(z, get_hl(z) + 1);
   z->b -= 1;
   block_io_flags(z, val, (uint8_t)(old_c + 1u));
@@ -727,10 +734,10 @@ static uint8_t ind(z80* const z) {
   mark_flags_modified(z);
   const uint8_t old_c = z->c;
   const uint16_t old_bc = get_bc(z);
-  uint8_t val = io_in(z, get_bc(z));
-  /* IND/INDR has the same four-T I/O-to-memory internal interval as INI. */
-  bus_idle(z, 4);
+  bus_idle(z, 1);
+  uint8_t val = io_in_width(z, get_bc(z), 3);
   wb(z, get_hl(z), val);
+  bus_idle(z, 1);
   set_hl(z, get_hl(z) - 1);
   z->b -= 1;
   block_io_flags(z, val, (uint8_t)(old_c - 1u));
@@ -740,6 +747,8 @@ static uint8_t ind(z80* const z) {
 
 static uint8_t outi(z80* const z) {
   mark_flags_modified(z);
+  /* The second opcode fetch occupies five T-states in the block-I/O timing. */
+  bus_idle(z, 1);
   const uint8_t val = rb(z, get_hl(z));
   /* OUTI/OUTD place the post-decrement B on the address bus. */
   io_out(z, (uint16_t)(get_bc(z) - 0x100u), val);
@@ -752,6 +761,8 @@ static uint8_t outi(z80* const z) {
 
 static uint8_t outd(z80* const z) {
   mark_flags_modified(z);
+  /* Match OUTI's five-T second opcode fetch before the memory read. */
+  bus_idle(z, 1);
   const uint8_t val = rb(z, get_hl(z));
   /* OUTI/OUTD place the post-decrement B on the address bus. */
   io_out(z, (uint16_t)(get_bc(z) - 0x100u), val);
@@ -1549,13 +1560,15 @@ void exec_opcode_ddfd(z80* const z, uint8_t opcode, uint16_t* const iz) {
     wb(z, addr, value);
   } break; // ld (iz+*),*
 
-  case 0x70: bus_idle(z, 5); wb(z, IZD, z->b); break; // ld (iz+*),b
-  case 0x71: bus_idle(z, 5); wb(z, IZD, z->c); break; // ld (iz+*),c
-  case 0x72: bus_idle(z, 5); wb(z, IZD, z->d); break; // ld (iz+*),d
-  case 0x73: bus_idle(z, 5); wb(z, IZD, z->e); break; // ld (iz+*),e
-  case 0x74: bus_idle(z, 5); wb(z, IZD, z->h); break; // ld (iz+*),h
-  case 0x75: bus_idle(z, 5); wb(z, IZD, z->l); break; // ld (iz+*),l
-  case 0x77: bus_idle(z, 5); wb(z, IZD, z->a); break; // ld (iz+*),a
+  case 0x70: case 0x71: case 0x72: case 0x73:
+  case 0x74: case 0x75: case 0x77: {
+    const uint16_t addr = IZD;
+    const uint8_t value = opcode == 0x70 ? z->b : opcode == 0x71 ? z->c :
+                          opcode == 0x72 ? z->d : opcode == 0x73 ? z->e :
+                          opcode == 0x74 ? z->h : opcode == 0x75 ? z->l : z->a;
+    bus_idle(z, 5);
+    wb(z, addr, value);
+  } break; // ld (iz+*),r
 
   case 0x46: z->b = rb(z, IZD); break; // ld b,(iz+*)
   case 0x4E: z->c = rb(z, IZD); break; // ld c,(iz+*)
@@ -1614,6 +1627,9 @@ void exec_opcode_ddfd(z80* const z, uint8_t opcode, uint16_t* const iz) {
   case 0xCB: {
     uint16_t addr = IZD;
     uint8_t op = next_opcode(z);
+    /* The final DDCB/FDCB opcode is a 5T cycle before the 4T data read.
+     * next_opcode accounts for four T-states, so keep its extra T here. */
+    bus_idle(z, 1);
     exec_opcode_dcb(z, op, addr);
   } break;
 
@@ -1676,6 +1692,7 @@ void exec_opcode_cb(z80* const z, uint8_t opcode) {
     if (z_ == 6) {
       z->yf = GET_BIT(5, z->mem_ptr >> 8);
       z->xf = GET_BIT(3, z->mem_ptr >> 8);
+      bus_idle(z, 1);
       z->cyc += 4;
     }
   } break;
@@ -1696,6 +1713,9 @@ void exec_opcode_cb(z80* const z, uint8_t opcode) {
 // executes a displaced CB opcode (DDCB or FDCB)
 void exec_opcode_dcb(z80* const z, uint8_t opcode, uint16_t addr) {
   uint8_t val = rb(z, addr);
+  /* The DDCB/FDCB memory-read cycle is four T-states: the callback performs
+   * the three T-state MREQ, followed by one internal T-state. */
+  bus_idle(z, 1);
   uint8_t result = 0;
 
   // decoding instructions from http://z80.info/decoding.htm#ddcb
@@ -1752,7 +1772,6 @@ void exec_opcode_dcb(z80* const z, uint8_t opcode, uint16_t addr) {
     // bit instructions take 20 cycles, others take 23
     z->cyc += 20;
   } else {
-    bus_idle(z, 2);
     wb(z, addr, result);
     z->cyc += 23;
   }

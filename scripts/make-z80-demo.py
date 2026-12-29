@@ -395,3 +395,37 @@ for _bank in (1, 3, 4, 6, 7):
     rastert128.extend(bytes(16384))
 assert len(rastert128) == 131103
 vdisk.joinpath("RASTERT128.SNA").write_bytes(rastert128)
+
+
+# +3 ULA raster diagnostic. This is the same IM2/NOP-chain workload in an
+# extended 55-byte .Z80 snapshot so ZX48 selects the +2A/+3 machine profile.
+# Bank 5 is contended RAM (screen and NOP chain); bank 2 holds the main loop,
+# IM2 vector table and handler. The test supplies the project's local PLUS3.ROM.
+plus3_banks = [bytearray(16384) for _ in range(8)]
+plus3_banks[5][0x1800:0x1B00] = bytes([0x07]) * 768
+plus3_banks[5][RASTER_CHAIN - 0x4000:
+               RASTER_CHAIN - 0x4000 + raster_chain_length] = \
+    bytes([0x00]) * raster_chain_length
+plus3_banks[5][RASTER_TAIL - 0x4000:
+               RASTER_TAIL - 0x4000 + len(raster_tail)] = raster_tail
+plus3_banks[2][RASTER_MAIN - 0x8000:
+               RASTER_MAIN - 0x8000 + len(raster_main)] = raster_main
+plus3_banks[2][RASTER_HANDLER - 0x8000:
+               RASTER_HANDLER - 0x8000 + len(raster_handler)] = raster_handler
+plus3_z80 = bytearray(30)
+plus3_z80[6:8] = b"\x00\x00"  # extended header stores PC
+plus3_z80[8:10] = (0xFFFC).to_bytes(2, "little")
+plus3_z80[10] = 0x80
+plus3_z80[29] = 2
+plus3_extra = bytearray(55)
+plus3_extra[0:2] = RASTER_MAIN.to_bytes(2, "little")
+plus3_extra[2] = 7  # +2A/+3 128K hardware
+plus3_extra[3] = 0  # 7FFD: normal screen, bank 0 at C000
+plus3_extra[23:25] = (17727 - 1).to_bytes(2, "little")
+plus3_extra[25] = 3  # frame phase field present
+plus3_extra[54] = 0  # 1FFD: normal RAM and ROM configuration
+plus3_z80.extend(len(plus3_extra).to_bytes(2, "little"))
+plus3_z80.extend(plus3_extra)
+for bank, content in enumerate(plus3_banks):
+    plus3_z80.extend(b"\xff\xff" + bytes([3 + bank]) + content)
+vdisk.joinpath("RASTERP3.Z80").write_bytes(plus3_z80)
