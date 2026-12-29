@@ -10,9 +10,9 @@ static int scenario;
 static int snake_key(void) {
     if (scenario == 0) return -1;
     if (scenario == 1) return 'q';
-    long long head = fixed_round(variables['H' - 'A']) - 22528;
-    long long food_row = fixed_round(variables['P' - 'A']);
-    long long food_column = fixed_round(variables['C' - 'A']);
+    long long head = fixed_round(numeric_variables['H' - 'A'].fixed) - 22528;
+    long long food_row = fixed_round(numeric_variables['P' - 'A'].fixed);
+    long long food_column = fixed_round(numeric_variables['C' - 'A'].fixed);
     if (head / 32 != food_row) return head / 32 > food_row ? 'q' : 'a';
     return head % 32 > food_column ? 'o' : 'p';
 }
@@ -20,7 +20,7 @@ static int snake_key(void) {
 static int snake_break(void) {
     return ++checks > 5000 ||
         (scenario == 2 && variable_set['S' - 'A'] &&
-         fixed_round(variables['S' - 'A']) >= 10);
+         fixed_round(numeric_variables['S' - 'A'].fixed) >= 10);
 }
 
 int main(int argc, char **argv) {
@@ -47,9 +47,9 @@ int main(int argc, char **argv) {
                 test_output[0] = '\0';
                 basic_random_seed(1);
                 run_program(0);
-                long long head = fixed_round(variables['H' - 'A']);
-                long long collision = fixed_round(variables['Z' - 'A']);
-                long long score = fixed_round(variables['S' - 'A']);
+                long long head = fixed_round(numeric_variables['H' - 'A'].fixed);
+                long long collision = fixed_round(numeric_variables['Z' - 'A'].fixed);
+                long long score = fixed_round(numeric_variables['S' - 'A'].fixed);
                 int ok = checks <= 5000;
                 /* The board must keep its black cells and its surrounding
                    paper after RUN, including with PAPER 8 left permanent. */

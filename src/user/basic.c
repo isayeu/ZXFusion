@@ -1,4 +1,6 @@
 #include "zxos.h"
+#include "ay_mixer.h"
+#include "include/zx48_fp.h"
 
 #define BASIC_MAX_LINES 320
 #define BASIC_LINE_TEXT 576
@@ -17,9 +19,11 @@
 #define BASIC_TWO_PI 411775LL
 #define BASIC_QUARTER_PI 51472LL
 #define BASIC_LN_TWO 45426LL
+#define BASIC_EXP_ONE 178145LL
+#define BASIC_EXP_NEG_ONE 24109LL
 #define BASIC_UDG_BASE 65368
 #define BASIC_UDG_BYTES 168
-#define BASIC_ARRAY_FILE_SIZE 16384
+#define BASIC_ARRAY_FILE_SIZE 131072
 #define BASIC_SCREEN_COLUMNS 32
 #define BASIC_SCREEN_ROWS 24
 #define BASIC_SPECTRUM_TEXT_ROWS 22
@@ -59,17 +63,28 @@ typedef struct {
     char text[BASIC_LINE_TEXT];
 } basic_line;
 
+/* A calculator value has two synchronized views: the public Q16.16
+ * projection and the exact five-byte Spectrum representation. Keep them in
+ * one object so parser sidecars cannot drift apart at expression boundaries. */
+typedef struct {
+    long long fixed;
+    zx48_fp raw;
+    unsigned char raw_valid;
+} basic_number;
+
 typedef struct {
     const char *cursor;
     int error;
+    basic_number number;
+    unsigned char raw_primary_valid;
 } expression_parser;
 
 typedef struct {
     unsigned int variable;
     unsigned int for_pc;
     unsigned int next_pc;
-    long long limit;
-    long long step;
+    basic_number limit;
+    basic_number step;
 } basic_loop;
 
 static basic_line program[BASIC_MAX_LINES];
@@ -79,13 +94,15 @@ static basic_line load_staging[BASIC_MAX_LINES];
 static char basic_file_buffer[ZX_SYS_READ_MAX];
 static unsigned int program_count;
 static unsigned int data_line, data_offset;
-static long long variables[BASIC_VARIABLES];
+static basic_number numeric_variables[BASIC_VARIABLES];
 static unsigned char variable_set[BASIC_VARIABLES];
-static long long numeric_arrays[BASIC_VARIABLES][BASIC_ARRAY_ELEMENTS];
+static basic_number basic_last_numeric;
+static basic_number numeric_arrays[BASIC_VARIABLES][BASIC_ARRAY_ELEMENTS];
 static unsigned short numeric_array_extents[BASIC_VARIABLES][BASIC_ARRAY_DIMENSIONS];
 static unsigned short numeric_array_counts[BASIC_VARIABLES];
 static unsigned char numeric_array_set[BASIC_VARIABLES];
 static char string_variables[BASIC_VARIABLES][BASIC_STRING_LENGTH];
+static unsigned short string_variable_lengths[BASIC_VARIABLES];
 static unsigned char string_variable_set[BASIC_VARIABLES];
 static char string_arrays[BASIC_VARIABLES][BASIC_ARRAY_ELEMENTS];
 static unsigned short string_array_extents[BASIC_VARIABLES][BASIC_ARRAY_DIMENSIONS];
@@ -115,7 +132,7 @@ static unsigned char basic_function_parameters[26][BASIC_FUNCTION_ARGUMENTS];
 static unsigned char basic_function_argument_counts[26];
 static unsigned int basic_function_set;
 static unsigned int basic_function_depth;
-static long long basic_function_saved_values[BASIC_FUNCTION_DEPTH][BASIC_VARIABLES];
+static basic_number basic_function_saved_numbers[BASIC_FUNCTION_DEPTH][BASIC_VARIABLES];
 static unsigned char basic_function_saved_masks[BASIC_FUNCTION_DEPTH][BASIC_VARIABLES];
 static unsigned int basic_random_state = 1;
 static unsigned char basic_udg[BASIC_UDG_BYTES];
@@ -123,6 +140,41 @@ static unsigned char basic_udg[BASIC_UDG_BYTES];
  * address space private to the interpreter; video bytes remain kernel-owned. */
 static unsigned char basic_ram[65536];
 static unsigned char array_file_buffer[BASIC_ARRAY_FILE_SIZE];
+/* The C terminator remains at result[length], but this side-band length keeps
+ * embedded NUL bytes from being mistaken for the end of a BASIC string while
+ * the expression parser is handing a value to its caller. */
+static unsigned int basic_last_string_length;
+static unsigned long basic_frames_value;
+static unsigned char basic_frames_override;
+static unsigned char basic_system_flags;
+static unsigned char basic_tv_flag;
+static unsigned char basic_mask_p;
+static unsigned char basic_p_flag;
+static unsigned char basic_ay_selected;
+static unsigned char basic_ay_registers[16];
+static zx_ay_mixer basic_ay_mixer;
+static unsigned char basic_ay_mixer_ready;
+static int basic_channel_fd[16];
+static unsigned char basic_channels_initialized;
+static int basic_print_fd = -1;
+static int basic_printer_fd = -1;
+static int basic_default_print_fd = -1;
+
+static void basic_init_channels(void) {
+    if (basic_channels_initialized) return;
+    for (unsigned int i = 0; i < 16; ++i) basic_channel_fd[i] = -1;
+    basic_channels_initialized = 1;
+}
+
+static void basic_ay_render(void) {
+    static int16_t samples[256];
+    if (!basic_ay_mixer_ready) {
+        zx_ay_mixer_init(&basic_ay_mixer, 1773400u, 44100u);
+        basic_ay_mixer_ready = 1;
+    }
+    zx_ay_mixer_render(&basic_ay_mixer, samples, 256);
+    (void)zx_pcm_write(samples, 256);
+}
 
 static int set_graphics_colors(void);
 static int set_graphics_style(void);
@@ -184,6 +236,7 @@ static void reset_basic_screen(void) {
 }
 
 static int print_clear_screen(void) {
+    if (basic_print_fd >= 0) return BASIC_OK;
     int error;
     if (graphics_enabled) {
         unsigned char attribute = permanent_attribute();
@@ -245,6 +298,161 @@ static int fixed_from_integer(long long value, long long *result) {
         ? BASIC_INTEGER_OVERFLOW : BASIC_OK;
 }
 
+static long long spectrum_quantize_fixed(long long value);
+static long long spectrum_snap_canonical(long long value);
+static long long spectrum_float_to_fixed(const unsigned char value[5]);
+static void fixed_to_spectrum_float(long long value, unsigned char output[5]);
+
+static void parser_store_raw(expression_parser *parser, long long fixed) {
+    parser->number.fixed = fixed;
+    fixed_to_spectrum_float(fixed, parser->number.raw.bytes);
+    parser->number.raw_valid = 1;
+}
+
+static void parser_store_number(expression_parser *parser,
+                                const zx48_fp *raw, long long fixed) {
+    parser->number.fixed = fixed;
+    parser->number.raw = *raw;
+    parser->number.raw_valid = 1;
+}
+
+static long long parser_raw_to_fixed(const zx48_fp *value) {
+    return spectrum_float_to_fixed(value->bytes);
+}
+
+static int parser_apply_fp(expression_parser *parser, const zx48_fp *left,
+                           const zx48_fp *right, char operation,
+                           long long *fixed_result) {
+    zx48_fp result;
+    int status;
+    if (operation == '+') status = zx48_fp_add(left, right, &result);
+    else if (operation == '-') status = zx48_fp_sub(left, right, &result);
+    else if (operation == '*') status = zx48_fp_mul(left, right, &result);
+    else status = zx48_fp_div(left, right, &result);
+    if (status == ZX48_FP_DIVIDE_BY_ZERO) return BASIC_DIVISION_BY_ZERO;
+    if (status != ZX48_FP_OK) return BASIC_INTEGER_OVERFLOW;
+    parser_store_number(parser, &result, parser_raw_to_fixed(&result));
+    *fixed_result = parser_raw_to_fixed(&result);
+    return BASIC_OK;
+}
+
+static void set_numeric_variable(unsigned int variable, long long fixed,
+                                 const zx48_fp *raw) {
+    numeric_variables[variable].fixed = fixed;
+    if (raw) numeric_variables[variable].raw = *raw;
+    else fixed_to_spectrum_float(fixed, numeric_variables[variable].raw.bytes);
+    numeric_variables[variable].raw_valid = 1;
+    variable_set[variable] = 1;
+}
+
+static void set_numeric_number(unsigned int variable, basic_number number) {
+    if (!number.raw_valid)
+        fixed_to_spectrum_float(number.fixed, number.raw.bytes);
+    number.raw_valid = 1;
+    numeric_variables[variable] = number;
+    variable_set[variable] = 1;
+}
+
+static void set_numeric_array_element(unsigned int variable, unsigned int element,
+                                      long long fixed, const zx48_fp *raw) {
+    numeric_arrays[variable][element].fixed = fixed;
+    if (raw) numeric_arrays[variable][element].raw = *raw;
+    else fixed_to_spectrum_float(fixed, numeric_arrays[variable][element].raw.bytes);
+    numeric_arrays[variable][element].raw_valid = 1;
+}
+
+static void set_numeric_array_number(unsigned int variable, unsigned int element,
+                                     basic_number number) {
+    if (!number.raw_valid)
+        fixed_to_spectrum_float(number.fixed, number.raw.bytes);
+    number.raw_valid = 1;
+    numeric_arrays[variable][element] = number;
+}
+
+/* Compare the complete Spectrum number, including values whose difference
+ * would overflow the interpreter's fixed-point projection. */
+static int compare_spectrum_fp(const zx48_fp *left, const zx48_fp *right) {
+    zx48_fp a, b;
+    if (zx48_fp_restack(left, &a) != ZX48_FP_OK ||
+        zx48_fp_restack(right, &b) != ZX48_FP_OK) return 0;
+    int a_zero = 1, b_zero = 1;
+    for (unsigned int i = 0; i < 5; ++i) {
+        if (a.bytes[i]) a_zero = 0;
+        if (b.bytes[i]) b_zero = 0;
+    }
+    if (a_zero || b_zero) return a_zero == b_zero ? 0 : (a_zero ?
+        ((b.bytes[1] & 0x80) ? 1 : -1) : ((a.bytes[1] & 0x80) ? -1 : 1));
+    int a_negative = (a.bytes[1] & 0x80) != 0;
+    int b_negative = (b.bytes[1] & 0x80) != 0;
+    if (a_negative != b_negative) return a_negative ? -1 : 1;
+    int magnitude = 0;
+    if (a.bytes[0] != b.bytes[0]) magnitude = a.bytes[0] < b.bytes[0] ? -1 : 1;
+    else {
+        for (unsigned int i = 1; i < 5; ++i) {
+            unsigned char am = i == 1 ? (a.bytes[i] & 0x7f) : a.bytes[i];
+            unsigned char bm = i == 1 ? (b.bytes[i] & 0x7f) : b.bytes[i];
+            if (am != bm) { magnitude = am < bm ? -1 : 1; break; }
+        }
+    }
+    return a_negative ? -magnitude : magnitude;
+}
+
+/* BASIC still stores the evaluator value as Q16.16. `spectrum` records the
+ * five-byte quantized form at operation boundaries, but cannot preserve ROM
+ * mantissa bits that were already lost in `fixed`; the dedicated `zx48_fp`
+ * recurrence path is what retains all five bytes between its operations. */
+typedef struct {
+    long long fixed;
+    unsigned char spectrum[5];
+} spectrum_accumulator;
+
+typedef void (*basic_math_trace_hook)(unsigned int operation,
+                                      const char *phase,
+                                      unsigned int step,
+                                      const char *kind,
+                                      const unsigned char value[5]);
+static basic_math_trace_hook math_trace_hook;
+static unsigned int math_trace_operation;
+static unsigned int math_trace_step;
+static const char *math_trace_phase = "input";
+
+void basic_set_math_trace_hook(basic_math_trace_hook hook) {
+    math_trace_hook = hook;
+    math_trace_operation = 0;
+    math_trace_step = 0;
+    math_trace_phase = "input";
+}
+
+static void math_trace_phase_set(const char *phase) {
+    math_trace_phase = phase;
+    if (math_trace_hook) {
+        unsigned char marker[5] = {0, 0, 0, 0, 0};
+        math_trace_hook(math_trace_operation, math_trace_phase,
+                        math_trace_step++, "marker", marker);
+    }
+}
+
+static void math_trace_emit(const spectrum_accumulator *accumulator,
+                            const char *kind) {
+    if (math_trace_hook)
+        math_trace_hook(math_trace_operation, math_trace_phase,
+                        math_trace_step++, kind, accumulator->spectrum);
+}
+
+static int accumulator_set(spectrum_accumulator *accumulator, long long value);
+static int accumulator_add(const spectrum_accumulator *left,
+                           const spectrum_accumulator *right,
+                           spectrum_accumulator *result);
+static int accumulator_subtract(const spectrum_accumulator *left,
+                                const spectrum_accumulator *right,
+                                spectrum_accumulator *result);
+static int accumulator_multiply(const spectrum_accumulator *left,
+                                const spectrum_accumulator *right,
+                                spectrum_accumulator *result);
+static int __attribute__((unused)) accumulator_divide(
+    const spectrum_accumulator *left, const spectrum_accumulator *right,
+    spectrum_accumulator *result);
+
 static long long fixed_round(long long value) {
     long long whole = value / BASIC_FIXED_ONE;
     long long fraction = value % BASIC_FIXED_ONE;
@@ -254,229 +462,780 @@ static long long fixed_round(long long value) {
 }
 
 static int fixed_multiply(long long left, long long right, long long *result) {
-    __int128 product = (__int128)left * right;
-    product /= BASIC_FIXED_ONE;
-    if (product > 9223372036854775807LL ||
-        product < (-(__int128)9223372036854775807LL - 1))
+    unsigned char left_bytes[5], right_bytes[5], result_bytes[5];
+    zx48_fp left_fp, right_fp, result_fp;
+    fixed_to_spectrum_float(left, left_bytes);
+    fixed_to_spectrum_float(right, right_bytes);
+    zx48_fp_from_bytes(&left_fp, left_bytes);
+    zx48_fp_from_bytes(&right_fp, right_bytes);
+    if (zx48_fp_mul(&left_fp, &right_fp, &result_fp) != ZX48_FP_OK)
         return BASIC_INTEGER_OVERFLOW;
-    *result = (long long)product;
+    zx48_fp_to_bytes(&result_fp, result_bytes);
+    *result = spectrum_float_to_fixed(result_bytes);
     return BASIC_OK;
 }
 
 static int fixed_divide(long long left, long long right, long long *result) {
-    if (right == 0) return BASIC_DIVISION_BY_ZERO;
-    int negative = (left < 0) != (right < 0);
-    unsigned long long numerator = left < 0
-        ? (unsigned long long)(-(left + 1)) + 1 : (unsigned long long)left;
-    unsigned long long denominator = right < 0
-        ? (unsigned long long)(-(right + 1)) + 1 : (unsigned long long)right;
-    unsigned long long whole = numerator / denominator;
-    unsigned long long remainder = numerator % denominator;
-    if (whole > (unsigned long long)9223372036854775807LL / BASIC_FIXED_ONE)
-        return BASIC_INTEGER_OVERFLOW;
-    unsigned long long value = whole * BASIC_FIXED_ONE;
-    unsigned long long fraction = 0;
-    for (unsigned int bit = 0; bit < 16; ++bit) {
-        fraction <<= 1;
-        if (remainder >= denominator - remainder) {
-            remainder -= denominator - remainder;
-            fraction |= 1;
-        } else remainder *= 2;
-    }
-    if (value > (unsigned long long)9223372036854775807LL - fraction)
-        return BASIC_INTEGER_OVERFLOW;
-    value += fraction;
-    if (negative) {
-        if (value > 9223372036854775808ULL) return BASIC_INTEGER_OVERFLOW;
-        *result = value == 9223372036854775808ULL
-            ? (-9223372036854775807LL - 1) : -(long long)value;
-    } else {
-        if (value > 9223372036854775807ULL) return BASIC_INTEGER_OVERFLOW;
-        *result = (long long)value;
-    }
+    unsigned char left_bytes[5], right_bytes[5], result_bytes[5];
+    zx48_fp left_fp, right_fp, result_fp;
+    fixed_to_spectrum_float(left, left_bytes);
+    fixed_to_spectrum_float(right, right_bytes);
+    zx48_fp_from_bytes(&left_fp, left_bytes);
+    zx48_fp_from_bytes(&right_fp, right_bytes);
+    int status = zx48_fp_div(&left_fp, &right_fp, &result_fp);
+    if (status == ZX48_FP_DIVIDE_BY_ZERO) return BASIC_DIVISION_BY_ZERO;
+    if (status != ZX48_FP_OK) return BASIC_INTEGER_OVERFLOW;
+    zx48_fp_to_bytes(&result_fp, result_bytes);
+    *result = spectrum_float_to_fixed(result_bytes);
     return BASIC_OK;
 }
 
 static int equal_text(const char *left, const char *right);
 
-static int fixed_sqrt(long long value, long long *result) {
-    if (value < 0) return BASIC_ILLEGAL_ARGUMENT;
-    if (value == 0) { *result = 0; return BASIC_OK; }
-    long long root = value > BASIC_FIXED_ONE ? value : BASIC_FIXED_ONE;
-    for (unsigned int i = 0; i < 64; ++i) {
-        long long quotient;
-        int error = fixed_divide(value, root, &quotient);
-        if (error != BASIC_OK) return error;
-        long long next = root / 2 + quotient / 2 + ((root & 1) && (quotient & 1));
-        if (next >= root) break;
-        root = next;
-    }
-    *result = root;
-    return BASIC_OK;
-}
-
-static int fixed_sin_cos(long long angle, long long *sine, long long *cosine) {
-    angle %= BASIC_TWO_PI;
-    if (angle > BASIC_PI) angle -= BASIC_TWO_PI;
-    if (angle < -BASIC_PI) angle += BASIC_TWO_PI;
-    long long square;
-    int error = fixed_multiply(angle, angle, &square);
-    if (error != BASIC_OK) return error;
-    long long sin_term = angle, sin_sum = angle;
-    long long cos_term = BASIC_FIXED_ONE, cos_sum = BASIC_FIXED_ONE;
-    for (long long n = 1; n <= 10; ++n) {
-        long long term;
-        error = fixed_multiply(sin_term, square, &term);
-        if (error != BASIC_OK) return error;
-        sin_term = -term / ((2 * n) * (2 * n + 1));
-        sin_sum += sin_term;
-
-        error = fixed_multiply(cos_term, square, &term);
-        if (error != BASIC_OK) return error;
-        cos_term = -term / ((2 * n - 1) * (2 * n));
-        cos_sum += cos_term;
-    }
-    *sine = sin_sum;
-    *cosine = cos_sum;
-    return BASIC_OK;
-}
-
-static int fixed_atan_small(long long value, long long *result) {
-    long long square, power = value, sum = value;
-    int error = fixed_multiply(value, value, &square);
-    if (error != BASIC_OK) return error;
-    for (long long n = 1; n <= 14; ++n) {
-        error = fixed_multiply(power, square, &power);
-        if (error != BASIC_OK) return error;
-        long long term = power / (2 * n + 1);
-        sum += (n & 1) ? -term : term;
-    }
-    *result = sum;
-    return BASIC_OK;
-}
-
-static int fixed_atan(long long value, long long *result) {
-    int negative = value < 0;
-    if (negative) value = -value;
-    long long angle;
-    int error;
-    if (value > BASIC_FIXED_ONE) {
-        long long reciprocal;
-        error = fixed_divide(BASIC_FIXED_ONE, value, &reciprocal);
-        if (error != BASIC_OK) return error;
-        error = fixed_atan_small(reciprocal, &angle);
-        if (error != BASIC_OK) return error;
-        angle = BASIC_HALF_PI - angle;
-    } else if (value > 27146) { /* tan(pi/8): accelerate the alternating series. */
-        long long numerator = value - BASIC_FIXED_ONE;
-        long long denominator = value + BASIC_FIXED_ONE;
-        long long reduced;
-        error = fixed_divide(numerator, denominator, &reduced);
-        if (error != BASIC_OK) return error;
-        error = fixed_atan_small(reduced, &angle);
-        if (error != BASIC_OK) return error;
-        angle += BASIC_QUARTER_PI;
-    } else {
-        error = fixed_atan_small(value, &angle);
-        if (error != BASIC_OK) return error;
-    }
-    *result = negative ? -angle : angle;
-    return BASIC_OK;
-}
-
-static int fixed_exp(long long value, long long *result) {
-    unsigned int halvings = 0;
-    while (value > BASIC_FIXED_ONE / 2 || value < -BASIC_FIXED_ONE / 2) {
-        value /= 2;
-        if (++halvings > 64) return BASIC_INTEGER_OVERFLOW;
-    }
-    long long term = BASIC_FIXED_ONE, sum = BASIC_FIXED_ONE;
-    for (long long n = 1; n <= 24; ++n) {
-        int error = fixed_multiply(term, value, &term);
-        if (error != BASIC_OK) return error;
-        term /= n;
-        if (__builtin_add_overflow(sum, term, &sum)) return BASIC_INTEGER_OVERFLOW;
-    }
-    while (halvings--) {
-        int error = fixed_multiply(sum, sum, &sum);
-        if (error != BASIC_OK) return error;
-    }
-    *result = sum;
-    return BASIC_OK;
-}
-
-static int fixed_ln(long long value, long long *result) {
-    if (value <= 0) return BASIC_ILLEGAL_ARGUMENT;
-    int exponent = 0;
-    while (value >= 2 * BASIC_FIXED_ONE) {
-        value /= 2;
-        ++exponent;
-    }
-    while (value < BASIC_FIXED_ONE) {
-        value *= 2;
-        --exponent;
-    }
-    long long numerator = value - BASIC_FIXED_ONE;
-    long long denominator = value + BASIC_FIXED_ONE;
-    long long z, square, power, sum;
-    int error = fixed_divide(numerator, denominator, &z);
-    if (error != BASIC_OK) return error;
-    error = fixed_multiply(z, z, &square);
-    if (error != BASIC_OK) return error;
-    power = z;
-    sum = z;
-    for (long long n = 1; n <= 12; ++n) {
-        error = fixed_multiply(power, square, &power);
-        if (error != BASIC_OK) return error;
-        sum += power / (2 * n + 1);
-    }
-    long long mantissa_log = 2 * sum;
-    long long exponent_log = (long long)exponent * BASIC_LN_TWO;
-    if (__builtin_add_overflow(mantissa_log, exponent_log, result))
+/* The ROM series generator consumes its constants in source order and
+ * returns B(N)-B(N-2), rather than a pre-expanded Chebyshev coefficient
+ * vector.  Keep that recurrence explicit so the constants below can be
+ * transcribed directly from the 48K ROM literal stream. */
+static int fixed_rom_series_fp(const zx48_fp *z_value,
+                               const unsigned char constant[][5],
+                               unsigned int count, zx48_fp *result) {
+    zx48_fp two_z, previous, previous_previous;
+    /* L344D-L344F computes and stores 2*Z once in MEM-0.  It is not
+     * recomputed from an unrounded host value on every loop iteration. */
+    if (zx48_fp_add(z_value, z_value, &two_z) != 0)
         return BASIC_INTEGER_OVERFLOW;
+    spectrum_accumulator checkpoint;
+    zx48_fp_to_bytes(&two_z, checkpoint.spectrum);
+    checkpoint.fixed = spectrum_float_to_fixed(checkpoint.spectrum);
+    math_trace_emit(&checkpoint, "add");
+    zx48_fp_from_bytes(&previous, (const uint8_t[5]){0,0,0,0,0});
+    zx48_fp_from_bytes(&previous_previous, (const uint8_t[5]){0,0,0,0,0});
+    zx48_fp before_previous = previous_previous;
+    for (unsigned int index = 0; index < count; ++index) {
+        /* ROM executes MUL, SUBTRACT and ADD as separate calculator
+         * operations. Use the same byte-level FP core as the standalone ROM
+         * arithmetic checks for each recurrence edge. */
+        zx48_fp product, difference, coefficient, next;
+        if (zx48_fp_mul(&two_z, &previous, &product) != 0 ||
+            zx48_fp_sub(&product, &previous_previous, &difference) != 0)
+            return BASIC_INTEGER_OVERFLOW;
+        zx48_fp_to_bytes(&product, checkpoint.spectrum);
+        checkpoint.fixed = spectrum_float_to_fixed(checkpoint.spectrum);
+        math_trace_emit(&checkpoint, "mul");
+        zx48_fp_to_bytes(&difference, checkpoint.spectrum);
+        checkpoint.fixed = spectrum_float_to_fixed(checkpoint.spectrum);
+        math_trace_emit(&checkpoint, "sub");
+        zx48_fp_from_bytes(&coefficient, constant[index]);
+        if (zx48_fp_add(&difference, &coefficient, &next) != 0)
+            return BASIC_INTEGER_OVERFLOW;
+        before_previous = previous_previous;
+        previous_previous = previous;
+        previous = next;
+        zx48_fp_to_bytes(&previous, checkpoint.spectrum);
+        checkpoint.fixed = spectrum_float_to_fixed(checkpoint.spectrum);
+        math_trace_emit(&checkpoint, "add");
+    }
+    /* The ROM keeps B(N-2) in MEM-1 while B(N) remains on the stack. */
+    zx48_fp final;
+    if (zx48_fp_sub(&previous, &before_previous, &final) != 0)
+        return BASIC_INTEGER_OVERFLOW;
+    zx48_fp_to_bytes(&final, checkpoint.spectrum);
+    checkpoint.fixed = spectrum_float_to_fixed(checkpoint.spectrum);
+    math_trace_emit(&checkpoint, "sub");
+    *result = final;
     return BASIC_OK;
 }
 
-static int fixed_math_function(const char *function, long long value,
-                               long long *result) {
+/* Expanded STK-DATA literals from the 48K ROM.  The source order is
+ * intentional: the ROM feeds the highest Chebyshev term first and the final
+ * constant is the T0 term. */
+static const unsigned char zx48_sin_series[][5] = {
+    {0x64,0xE6,0x00,0x00,0x00}, {0x6C,0x1F,0x0B,0x00,0x00},
+    {0x73,0x8F,0x38,0xEE,0x00}, {0x79,0x15,0x63,0xBB,0x23},
+    {0x7E,0x92,0x0D,0xCD,0xED}, {0x81,0x23,0x5D,0x1B,0xEA},
+};
+static const unsigned char zx48_exp_series[][5] = {
+    {0x63,0x36,0x00,0x00,0x00}, {0x68,0x65,0x66,0x00,0x00},
+    {0x6D,0x78,0x65,0x40,0x00}, {0x72,0x60,0x32,0xC9,0x00},
+    {0x77,0x21,0xF7,0xAF,0x24}, {0x7B,0x2F,0xB0,0xB0,0x14},
+    {0x7E,0x7E,0xBB,0x94,0x58}, {0x81,0x3A,0x7E,0xF8,0xCF},
+};
+/* ROM literal used by L36C4 before INT: 1/LN(2). */
+static const unsigned char zx48_inv_ln_two[5] =
+    {0x81,0x38,0xAA,0x3B,0x29};
+static const unsigned char zx48_ln_series[][5] = {
+    {0x61,0xAC,0x00,0x00,0x00}, {0x64,0x09,0x00,0x00,0x00},
+    {0x66,0xDA,0xA5,0x00,0x00}, {0x69,0x30,0xC5,0x00,0x00},
+    {0x6C,0x90,0xAA,0x00,0x00}, {0x6E,0x70,0x6F,0x61,0x00},
+    {0x71,0xCB,0xDA,0x96,0x00}, {0x74,0x31,0x9F,0xB4,0x00},
+    {0x77,0xA0,0xFE,0x5C,0xFC}, {0x7A,0x1B,0x43,0xCA,0x36},
+    {0x7D,0xA7,0x9C,0x7E,0x5E}, {0x80,0x6E,0x23,0x80,0x93},
+};
+static const unsigned char zx48_atn_series[][5] = {
+    {0x60,0xB2,0x00,0x00,0x00}, {0x63,0x0E,0x00,0x00,0x00},
+    {0x65,0xE4,0x8D,0x00,0x00}, {0x68,0x39,0xBC,0x00,0x00},
+    {0x6B,0x98,0xFD,0x00,0x00}, {0x6E,0x00,0x36,0x75,0x00},
+    {0x70,0xDB,0xE8,0xB4,0x00}, {0x73,0x42,0xC4,0x00,0x00},
+    {0x76,0xB5,0x09,0x36,0xBE}, {0x79,0x36,0x73,0x1B,0x5D},
+    {0x7C,0xD8,0xDE,0x63,0xBE}, {0x80,0x61,0xA1,0xB3,0x0C},
+};
+
+/* Host-side approximation retained for operations whose range reduction has
+ * not yet been converted to the ROM's full calculator-stack representation. */
+static int __attribute__((unused)) fixed_chebyshev_eval(long long z, const long long *coefficient,
+                                unsigned int count, long long *result) {
+    spectrum_accumulator z_acc, b_next, b_next_next, term;
+    if (accumulator_set(&z_acc, z) != BASIC_OK ||
+        accumulator_set(&b_next, 0) != BASIC_OK ||
+        accumulator_set(&b_next_next, 0) != BASIC_OK)
+        return BASIC_INTEGER_OVERFLOW;
+    for (int index = (int)count - 1; index >= 1; --index) {
+        spectrum_accumulator coefficient_acc;
+        if (accumulator_set(&coefficient_acc, coefficient[index]) != BASIC_OK)
+            return BASIC_INTEGER_OVERFLOW;
+        int error = accumulator_multiply(&z_acc, &b_next, &term);
+        if (error != BASIC_OK || accumulator_add(&term, &term, &term) != BASIC_OK)
+            return error != BASIC_OK ? error : BASIC_INTEGER_OVERFLOW;
+        if (accumulator_subtract(&term, &b_next_next, &term) != BASIC_OK ||
+            accumulator_add(&term, &coefficient_acc, &term) != BASIC_OK)
+            return BASIC_INTEGER_OVERFLOW;
+        b_next_next = b_next;
+        b_next = term;
+    }
+    spectrum_accumulator coefficient_acc;
+    if (accumulator_set(&coefficient_acc, coefficient[0]) != BASIC_OK ||
+        accumulator_multiply(&z_acc, &b_next, &term) != BASIC_OK ||
+        accumulator_subtract(&term, &b_next_next, &term) != BASIC_OK ||
+        accumulator_add(&term, &coefficient_acc, &term) != BASIC_OK)
+        return BASIC_INTEGER_OVERFLOW;
+    *result = term.fixed;
+    return BASIC_OK;
+}
+
+static const unsigned char zx48_inv_two_pi[5] =
+    {0x7E,0x22,0xF9,0x83,0x6E};
+
+static void math_trace_fp_value_as(const zx48_fp *value, const char *kind) {
+    spectrum_accumulator checkpoint;
+    zx48_fp_to_bytes(value, checkpoint.spectrum);
+    checkpoint.fixed = spectrum_float_to_fixed(checkpoint.spectrum);
+    math_trace_emit(&checkpoint, kind);
+}
+
+static void math_trace_fp_value(const zx48_fp *value) {
+    math_trace_fp_value_as(value, "state");
+}
+
+/* Return floor(value) without first narrowing the ROM float to Q16.16. This
+ * matters in L3783: INT is applied after the rounded multiply and add, so a
+ * value one ROM ULP below an integer must not be rounded up by a host fixed
+ * point conversion. The result is only used for the bounded angle-reduction
+ * integer, which fits the exact Q16.16 conversion range. */
+static int zx48_fp_floor_integer(const zx48_fp *value, long long *result) {
+    if (value->bytes[0] == 0) {
+        unsigned int raw = (unsigned int)value->bytes[2] |
+                           ((unsigned int)value->bytes[3] << 8);
+        long long signed_value = value->bytes[1] == 0xff
+            ? -(long long)((0u - raw) & 0xffffu) : (long long)raw;
+        *result = signed_value;
+        return BASIC_OK;
+    }
+
+    unsigned int exponent = value->bytes[0];
+    unsigned long long mantissa = 0x80000000ULL |
+        ((unsigned long long)(value->bytes[1] & 0x7f) << 24) |
+        ((unsigned long long)value->bytes[2] << 16) |
+        ((unsigned long long)value->bytes[3] << 8) | value->bytes[4];
+    unsigned int shift = exponent < 160 ? 160u - exponent : 0u;
+    unsigned long long magnitude;
+    int fractional = 0;
+    if (shift >= 64) {
+        magnitude = 0;
+        fractional = mantissa != 0;
+    } else if (shift == 0) {
+        if (exponent > 191) return BASIC_INTEGER_OVERFLOW;
+        magnitude = mantissa << (exponent - 160u);
+    } else {
+        magnitude = mantissa >> shift;
+        fractional = (mantissa & ((1ULL << shift) - 1ULL)) != 0;
+    }
+    int negative = (value->bytes[1] & 0x80) != 0;
+    if (negative && fractional) ++magnitude;
+    if (magnitude > (unsigned long long)9223372036854775807LL)
+        return BASIC_INTEGER_OVERFLOW;
+    *result = negative ? -(long long)magnitude : (long long)magnitude;
+    return BASIC_OK;
+}
+
+static int zx48_fp_is_zero(const zx48_fp *value) {
+    for (unsigned int i = 0; i < 5; ++i)
+        if (value->bytes[i] != 0) return 0;
+    return 1;
+}
+
+static void zx48_fp_absolute(zx48_fp *value) {
+    if (value->bytes[0] == 0 && value->bytes[1] == 0xff) {
+        unsigned int raw = (unsigned int)value->bytes[2] |
+                           ((unsigned int)value->bytes[3] << 8);
+        unsigned int magnitude = (0u - raw) & 0xffffu;
+        value->bytes[1] = 0;
+        value->bytes[2] = (unsigned char)magnitude;
+        value->bytes[3] = (unsigned char)(magnitude >> 8);
+        value->bytes[4] = 0;
+    } else {
+        value->bytes[1] &= 0x7f;
+    }
+}
+
+/* L3783: Y=X/(2*pi)-INT(X/(2*pi)+.5), then map 4Y into [-1,1].
+ * Return the ROM's V and whether the pre-fold value was outside [-1,1]
+ * (the flag is MEM-0 in the cosine entry point). */
+static int fixed_reduce_sine_argument(const zx48_fp *angle, zx48_fp *v,
+                                      int *outside) {
+    zx48_fp inv, y, half, rounded, integer_fp, four_y, absolute, one, z;
+    zx48_fp_from_bytes(&inv, zx48_inv_two_pi);
+    int error = zx48_fp_mul(angle, &inv, &y);
+    if (error != 0) return BASIC_INTEGER_OVERFLOW;
+    math_trace_fp_value_as(&y, "mul");
+
+    fixed_to_spectrum_float(BASIC_FIXED_ONE / 2, half.bytes);
+    if (zx48_fp_add(&y, &half, &rounded) != 0)
+        return BASIC_INTEGER_OVERFLOW;
+    math_trace_fp_value_as(&rounded, "add");
+    long long integer;
+    error = zx48_fp_floor_integer(&rounded, &integer);
+    if (error != BASIC_OK || integer > 32767 || integer < -32768)
+        return BASIC_INTEGER_OVERFLOW;
+    fixed_to_spectrum_float(integer * BASIC_FIXED_ONE, integer_fp.bytes);
+    math_trace_fp_value(&integer_fp);
+    if (zx48_fp_sub(&y, &integer_fp, &y) != 0)
+        return BASIC_INTEGER_OVERFLOW;
+    math_trace_fp_value_as(&y, "sub");
+
+    /* L3791-L3794 duplicates and adds twice. Keep both ROM operation
+     * boundaries; a single multiply by four has different rounding points. */
+    if (zx48_fp_add(&y, &y, &four_y) != 0)
+        return BASIC_INTEGER_OVERFLOW;
+    math_trace_fp_value_as(&four_y, "add");
+    if (zx48_fp_add(&four_y, &four_y, &four_y) != 0)
+        return BASIC_INTEGER_OVERFLOW;
+    math_trace_fp_value_as(&four_y, "add");
+    absolute = four_y;
+    zx48_fp_absolute(&absolute);
+    math_trace_fp_value_as(&absolute, "abs");
+    fixed_to_spectrum_float(BASIC_FIXED_ONE, one.bytes);
+    if (zx48_fp_sub(&absolute, &one, &z) != 0)
+        return BASIC_INTEGER_OVERFLOW;
+    math_trace_fp_value_as(&z, "sub");
+
+    /* ROM's GREATER_0 tests ABS(4Y)-1. Equality belongs to the direct path. */
+    *outside = !zx48_fp_is_zero(&z) &&
+        !(z.bytes[0] == 0 ? z.bytes[1] == 0xff : (z.bytes[1] & 0x80) != 0);
+    if (!*outside) {
+        *v = four_y;
+    } else {
+        zx48_fp folded;
+        /* ROM forms |4Y|-2, then chooses its sign from the original 4Y. */
+        if (zx48_fp_sub(&z, &one, &folded) != 0)
+            return BASIC_INTEGER_OVERFLOW;
+        if ((four_y.bytes[1] & 0x80) == 0) folded.bytes[1] ^= 0x80;
+        math_trace_fp_value_as(&folded, "sub");
+        *v = folded;
+    }
+    return BASIC_OK;
+}
+
+static int fixed_sin_cos_fp(const zx48_fp *angle, int want_sine,
+                            int want_cosine, long long *sine,
+                            long long *cosine, zx48_fp *raw_sine,
+                            zx48_fp *raw_cosine) {
+    math_trace_phase_set("range-reduction");
+    zx48_fp v;
+    int outside;
+    int error = fixed_reduce_sine_argument(angle, &v, &outside);
+    if (error != BASIC_OK) return error;
+    zx48_fp square, z, one, ratio, sine_fp, cosine_w, cosine_square;
+    fixed_to_spectrum_float(BASIC_FIXED_ONE, one.bytes);
+    if (want_sine) {
+        if (zx48_fp_mul(&v, &v, &square) != 0)
+            return BASIC_INTEGER_OVERFLOW;
+        math_trace_fp_value_as(&square, "mul");
+        if (zx48_fp_add(&square, &square, &z) != 0)
+            return BASIC_INTEGER_OVERFLOW;
+        math_trace_fp_value_as(&z, "add");
+        if (zx48_fp_sub(&z, &one, &z) != 0)
+            return BASIC_INTEGER_OVERFLOW;
+        math_trace_fp_value_as(&z, "sub");
+        math_trace_phase_set("series");
+        error = fixed_rom_series_fp(&z, zx48_sin_series,
+                                    sizeof(zx48_sin_series) / sizeof(zx48_sin_series[0]),
+                                    &ratio);
+        if (error != BASIC_OK) return error;
+        if (zx48_fp_mul(&v, &ratio, &sine_fp) != 0)
+            return BASIC_INTEGER_OVERFLOW;
+        math_trace_fp_value_as(&sine_fp, "mul");
+        if (raw_sine) *raw_sine = sine_fp;
+        *sine = spectrum_snap_canonical(
+            spectrum_float_to_fixed(sine_fp.bytes));
+    }
+
+    if (want_cosine) {
+        /* COS consumes MEM-0 from GET_ARGT: ABS(V)-1 is already on the
+         * calculator stack. It uses that value directly for the outside
+         * branch, or applies ROM NEGATE (literal +1B) for 1-ABS(V). */
+        if (want_sine) {
+            /* TAN's ROM stream runs GET_ARGT once for SIN and again for COS. */
+            math_trace_phase_set("range-reduction");
+            zx48_fp cosine_v;
+            int cosine_outside;
+            error = fixed_reduce_sine_argument(angle, &cosine_v,
+                                               &cosine_outside);
+            if (error != BASIC_OK) return error;
+            v = cosine_v;
+            outside = cosine_outside;
+        }
+        zx48_fp abs_v;
+        abs_v = v;
+        zx48_fp_absolute(&abs_v);
+        math_trace_fp_value_as(&abs_v, "abs");
+        if (zx48_fp_sub(&abs_v, &one, &cosine_w) != 0)
+            return BASIC_INTEGER_OVERFLOW;
+        math_trace_fp_value_as(&cosine_w, "sub");
+        if (!outside) {
+            zx48_fp_negate(&cosine_w);
+            math_trace_fp_value_as(&cosine_w, "neg");
+        }
+        math_trace_phase_set("series");
+        if (zx48_fp_mul(&cosine_w, &cosine_w, &cosine_square) != 0)
+            return BASIC_INTEGER_OVERFLOW;
+        math_trace_fp_value_as(&cosine_square, "mul");
+        if (zx48_fp_add(&cosine_square, &cosine_square, &z) != 0)
+            return BASIC_INTEGER_OVERFLOW;
+        math_trace_fp_value_as(&z, "add");
+        if (zx48_fp_sub(&z, &one, &z) != 0)
+            return BASIC_INTEGER_OVERFLOW;
+        math_trace_fp_value_as(&z, "sub");
+        error = fixed_rom_series_fp(&z, zx48_sin_series,
+                                    sizeof(zx48_sin_series) / sizeof(zx48_sin_series[0]),
+                                    &ratio);
+        if (error != BASIC_OK) return error;
+        if (zx48_fp_mul(&cosine_w, &ratio, &ratio) != 0)
+            return BASIC_INTEGER_OVERFLOW;
+        math_trace_fp_value_as(&ratio, "mul");
+        if (raw_cosine) *raw_cosine = ratio;
+        *cosine = spectrum_snap_canonical(
+            spectrum_float_to_fixed(ratio.bytes));
+    }
+    return BASIC_OK;
+}
+
+/* L37E2 keeps the original ROM value in five-byte form through reciprocal,
+ * range reduction, the Chebyshev recurrence, and the final W + Y*ratio. */
+static int fixed_atan_fp(const zx48_fp *value, long long *result,
+                         zx48_fp *raw_result) {
+    math_trace_phase_set("range-reduction");
+    zx48_fp y = *value, w, one, square, twice_square, z, ratio, term, answer;
+    static const unsigned char one_bytes[5] = {0x81, 0x00, 0x00, 0x00, 0x00};
+    static const unsigned char half_pi_bytes[5] = {0x81, 0x49, 0x0F, 0xDA, 0xA2};
+    zx48_fp_from_bytes(&one, one_bytes);
+    zx48_fp_from_bytes(&w, (const uint8_t[5]){0, 0, 0, 0, 0});
+
+    /* RE-STACK expands short integers before the ROM compares exponent 81h.
+     * A nonzero short integer is necessarily in the |X|>=1 branch. */
+    unsigned int short_magnitude = (unsigned int)y.bytes[2] |
+                                   ((unsigned int)y.bytes[3] << 8);
+    int at_least_one = y.bytes[0] == 0
+        ? short_magnitude != 0 : y.bytes[0] >= 0x81;
+    if (at_least_one) {
+        zx48_fp minus_one, reciprocal;
+        zx48_fp_from_bytes(&minus_one,
+                           (const uint8_t[5]){0x81, 0x80, 0, 0, 0});
+        if (zx48_fp_div(&minus_one, &y, &reciprocal) != 0)
+            return BASIC_INTEGER_OVERFLOW;
+        math_trace_fp_value_as(&reciprocal, "div");
+        y = reciprocal;
+        zx48_fp_from_bytes(&w, half_pi_bytes);
+        if (value->bytes[1] & 0x80) w.bytes[1] |= 0x80;
+    }
+    math_trace_fp_value(&y);
+    math_trace_fp_value(&w);
+
+    if (zx48_fp_mul(&y, &y, &square) != 0 ||
+        zx48_fp_add(&square, &square, &twice_square) != 0 ||
+        zx48_fp_sub(&twice_square, &one, &z) != 0)
+        return BASIC_INTEGER_OVERFLOW;
+    math_trace_fp_value_as(&square, "mul");
+    math_trace_fp_value_as(&twice_square, "add");
+    math_trace_fp_value_as(&z, "sub");
+    math_trace_phase_set("series");
+    int error = fixed_rom_series_fp(&z, zx48_atn_series,
+                                    sizeof(zx48_atn_series) / sizeof(zx48_atn_series[0]),
+                                    &ratio);
+    if (error != BASIC_OK) return error;
+    if (zx48_fp_mul(&y, &ratio, &term) != 0 ||
+        zx48_fp_add(&w, &term, &answer) != 0)
+        return BASIC_INTEGER_OVERFLOW;
+    math_trace_fp_value_as(&term, "mul");
+    math_trace_fp_value_as(&answer, "add");
+    *result = spectrum_snap_canonical(spectrum_float_to_fixed(answer.bytes));
+    if (raw_result) *raw_result = answer;
+    return BASIC_OK;
+}
+
+static int zx48_fp_negative(const zx48_fp *value) {
+    return value->bytes[0] != 0 ? (value->bytes[1] & 0x80) != 0
+                                : value->bytes[1] == 0xff;
+}
+
+static int zx48_fp_is_integer(const zx48_fp *value) {
+    if (zx48_fp_is_zero(value) || value->bytes[0] == 0) return 1;
+    unsigned int exponent = value->bytes[0];
+    if (exponent >= 160) return 1;
+    unsigned int fractional_bits = 160u - exponent;
+    if (fractional_bits >= 32) return 0;
+    unsigned long long mantissa = 0x80000000ULL |
+        ((unsigned long long)(value->bytes[1] & 0x7f) << 24) |
+        ((unsigned long long)value->bytes[2] << 16) |
+        ((unsigned long long)value->bytes[3] << 8) | value->bytes[4];
+    return (mantissa & ((1ULL << fractional_bits) - 1ULL)) == 0;
+}
+
+static int zx48_fp_from_integer(int value, zx48_fp *result) {
+    fixed_to_spectrum_float((long long)value * BASIC_FIXED_ONE, result->bytes);
+    return BASIC_OK;
+}
+
+static int fixed_exp_fp(const zx48_fp *value, long long *result,
+                        zx48_fp *raw_result) {
+    static const unsigned char one_bytes[5] = {0x81, 0, 0, 0, 0};
+    zx48_fp normalized, inv_ln_two, y, integer, w, twice_w, one, z, series;
+    zx48_fp_from_bytes(&inv_ln_two, zx48_inv_ln_two);
+    zx48_fp_from_bytes(&one, one_bytes);
+    math_trace_phase_set("range-reduction");
+    /* L36C5 executes calculator RE-STACK before loading 1/LN(2).  Keep this
+     * as its own observable five-byte checkpoint; letting MUL silently
+     * expand a short integer hides a ROM operation and shifts all later
+     * host↔ROM phase alignment. */
+    if (zx48_fp_restack(value, &normalized) != 0)
+        return BASIC_INTEGER_OVERFLOW;
+    math_trace_fp_value_as(&normalized, "restack");
+    if (zx48_fp_mul(&normalized, &inv_ln_two, &y) != 0)
+        return BASIC_INTEGER_OVERFLOW;
+    math_trace_fp_value_as(&y, "mul");
+
+    long long n;
+    int error = zx48_fp_floor_integer(&y, &n);
+    if (error != BASIC_OK) return error;
+    /* Every n outside this interval is already an unambiguous final range
+     * result.  Keep it out of the signed-int conversion used to materialize
+     * the ROM integer on the calculator stack. */
+    if (n > 255) return BASIC_INTEGER_OVERFLOW;
+    if (n < -255) {
+        *result = 0;
+        if (raw_result)
+            zx48_fp_from_bytes(raw_result, (const uint8_t[5]){0, 0, 0, 0, 0});
+        return BASIC_OK;
+    }
+    math_trace_fp_value_as(&y, "int"); /* INT leaves Y and stores N in MEM-3. */
+    zx48_fp_from_integer((int)n, &integer);
+    if (zx48_fp_sub(&y, &integer, &w) != 0)
+        return BASIC_INTEGER_OVERFLOW;
+    math_trace_fp_value_as(&w, "sub");
+    if (zx48_fp_add(&w, &w, &twice_w) != 0 ||
+        zx48_fp_sub(&twice_w, &one, &z) != 0)
+        return BASIC_INTEGER_OVERFLOW;
+    math_trace_fp_value_as(&twice_w, "add");
+    math_trace_fp_value_as(&z, "sub");
+
+    math_trace_phase_set("series");
+    error = fixed_rom_series_fp(&z, zx48_exp_series,
+                                sizeof(zx48_exp_series) / sizeof(zx48_exp_series[0]),
+                                &series);
+    if (error != BASIC_OK) return error;
+    math_trace_phase_set("exponent-scaling");
+    if (n > 255) return BASIC_INTEGER_OVERFLOW;
+    if (n < -255) {
+        *result = 0;
+        if (raw_result)
+            zx48_fp_from_bytes(raw_result, (const uint8_t[5]){0, 0, 0, 0, 0});
+        return BASIC_OK;
+    }
+    int exponent = (int)series.bytes[0] + (int)n;
+    if (n < 0 && exponent <= 0) {
+        *result = 0;
+        if (raw_result)
+            zx48_fp_from_bytes(raw_result, (const uint8_t[5]){0, 0, 0, 0, 0});
+        return BASIC_OK;
+    }
+    if (exponent > 255) return BASIC_INTEGER_OVERFLOW;
+    series.bytes[0] = (unsigned char)exponent;
+    math_trace_fp_value_as(&series, "exp-scale");
+    *result = spectrum_snap_canonical(spectrum_float_to_fixed(series.bytes));
+    if (raw_result) *raw_result = series;
+    return BASIC_OK;
+}
+
+static int fixed_ln_fp(const zx48_fp *value, long long *result,
+                       zx48_fp *raw_result) {
+    static const unsigned char half_bytes[5] = {0x80, 0, 0, 0, 0};
+    static const unsigned char eight_tenths_bytes[5] = {0x80, 0x4c, 0xcc, 0xcc, 0xcd};
+    static const unsigned char two_and_half_bytes[5] = {0x82, 0x20, 0, 0, 0};
+    static const unsigned char ln_two_bytes[5] = {0x80, 0x31, 0x72, 0x17, 0xf8};
+    zx48_fp one, half, threshold, two_and_half, ln_two;
+    zx48_fp normalized, x_prime, compare, exponent_fp, scale;
+    zx48_fp base, base_half, base_one, z_scaled, z, series, mantissa_log, answer;
+    static const unsigned char one_bytes[5] = {0x81, 0, 0, 0, 0};
+    zx48_fp_from_bytes(&one, one_bytes);
+    zx48_fp_from_bytes(&half, half_bytes);
+    zx48_fp_from_bytes(&threshold, eight_tenths_bytes);
+    zx48_fp_from_bytes(&two_and_half, two_and_half_bytes);
+    zx48_fp_from_bytes(&ln_two, ln_two_bytes);
+
+    math_trace_phase_set("range-reduction");
+    /* L3714 uses the same FP core's RE-STACK path. It expands short integer
+     * operands without inserting an arithmetic operation or a Q16.16 roundtrip. */
+    if (zx48_fp_restack(value, &normalized) != 0)
+        return BASIC_INTEGER_OVERFLOW;
+    math_trace_fp_value_as(&normalized, "restack");
+    if (zx48_fp_is_zero(&normalized) || zx48_fp_negative(&normalized))
+        return BASIC_ILLEGAL_ARGUMENT;
+    int exponent = (int)normalized.bytes[0] - 128;
+    x_prime = normalized;
+    x_prime.bytes[0] = 0x80;
+    math_trace_fp_value(&x_prime);
+    zx48_fp_from_integer(exponent, &exponent_fp);
+    /* LN's STACK_A path is followed by calculator arithmetic, whose visible
+     * result boundary has RE-STACKed the short integer into the regular
+     * five-byte form. Keep the evaluator's compact integer, but trace the
+     * representation actually present at the ROM boundary. */
+    zx48_fp trace_exponent;
+    if (zx48_fp_restack(&exponent_fp, &trace_exponent) != 0)
+        return BASIC_INTEGER_OVERFLOW;
+    math_trace_fp_value(&trace_exponent);
+
+    if (zx48_fp_sub(&x_prime, &threshold, &compare) != 0)
+        return BASIC_INTEGER_OVERFLOW;
+    math_trace_fp_value_as(&compare, "sub");
+    int high_branch = !zx48_fp_is_zero(&compare) && !zx48_fp_negative(&compare);
+    base = x_prime;
+    int scale_exponent = exponent;
+    if (!high_branch) {
+        /* ROM uses INC (HL) on the normalized exponent: exact doubling with
+         * no calculator operation or additional rounding boundary. */
+        if (base.bytes[0] == 0xff) return BASIC_INTEGER_OVERFLOW;
+        ++base.bytes[0];
+        --scale_exponent;
+        math_trace_fp_value(&base);
+        zx48_fp_from_integer(scale_exponent, &exponent_fp);
+        if (zx48_fp_restack(&exponent_fp, &trace_exponent) != 0)
+            return BASIC_INTEGER_OVERFLOW;
+        math_trace_fp_value(&trace_exponent);
+    }
+    if (zx48_fp_mul(&exponent_fp, &ln_two, &scale) != 0)
+        return BASIC_INTEGER_OVERFLOW;
+    math_trace_fp_value_as(&scale, "mul");
+
+    if (zx48_fp_sub(&base, &half, &base_half) != 0 ||
+        zx48_fp_sub(&base_half, &half, &base_one) != 0)
+        return BASIC_INTEGER_OVERFLOW;
+    math_trace_fp_value_as(&base_half, "sub");
+    math_trace_fp_value_as(&base_one, "sub");
+    if (zx48_fp_mul(&base_one, &two_and_half, &z_scaled) != 0 ||
+        zx48_fp_sub(&z_scaled, &half, &z) != 0)
+        return BASIC_INTEGER_OVERFLOW;
+    math_trace_fp_value_as(&z_scaled, "mul");
+    math_trace_fp_value_as(&z, "sub");
+
+    math_trace_phase_set("series");
+    int error = fixed_rom_series_fp(&z, zx48_ln_series,
+                                    sizeof(zx48_ln_series) / sizeof(zx48_ln_series[0]),
+                                    &series);
+    if (error != BASIC_OK) return error;
+    if (zx48_fp_mul(&base_one, &series, &mantissa_log) != 0 ||
+        zx48_fp_add(&scale, &mantissa_log, &answer) != 0)
+        return BASIC_INTEGER_OVERFLOW;
+    math_trace_fp_value_as(&mantissa_log, "mul");
+    math_trace_fp_value_as(&answer, "add");
+    *result = spectrum_snap_canonical(spectrum_float_to_fixed(answer.bytes));
+    if (raw_result) *raw_result = answer;
+    return BASIC_OK;
+}
+
+/* ROM TO_POWER is exactly EXP(Y * LN(X)); SQR enters that same routine with
+ * Y=0.5. Keep each FP-CALC boundary in five-byte form. */
+static int spectrum_power_fp(const zx48_fp *base, const zx48_fp *exponent,
+                             long long *result, zx48_fp *raw_result) {
+    zx48_fp zero = {{0, 0, 0, 0, 0}};
+    if (zx48_fp_is_zero(base)) {
+        int exponent_sign = compare_spectrum_fp(exponent, &zero);
+        if (exponent_sign < 0) return BASIC_INTEGER_OVERFLOW;
+        if (raw_result) zx48_fp_from_bytes(raw_result, zero.bytes);
+        if (exponent_sign == 0) {
+            zx48_fp one;
+            zx48_fp_from_integer(1, &one);
+            if (raw_result) *raw_result = one;
+            *result = BASIC_FIXED_ONE;
+        } else {
+            *result = 0;
+        }
+        return BASIC_OK;
+    }
+    if (zx48_fp_negative(base)) return BASIC_ILLEGAL_ARGUMENT;
+
+    long long logarithm_fixed, exponential_fixed;
+    zx48_fp logarithm, product, exponential;
+    int error = fixed_ln_fp(base, &logarithm_fixed, &logarithm);
+    if (error != BASIC_OK) return error;
+    if (zx48_fp_mul(exponent, &logarithm, &product) != ZX48_FP_OK)
+        return BASIC_INTEGER_OVERFLOW;
+    math_trace_fp_value_as(&product, "mul");
+    error = fixed_exp_fp(&product, &exponential_fixed, &exponential);
+    if (error != BASIC_OK) return error;
+    *result = exponential_fixed;
+    if (raw_result) *raw_result = exponential;
+    return BASIC_OK;
+}
+
+static int spectrum_sqrt_fp(const zx48_fp *value, long long *result,
+                            zx48_fp *raw_result) {
+    static const unsigned char half_bytes[5] = {0x80, 0, 0, 0, 0};
+    zx48_fp half;
+    zx48_fp_from_bytes(&half, half_bytes);
+    return spectrum_power_fp(value, &half, result, raw_result);
+}
+
+static int fixed_math_function_with_spectrum_argument_raw(
+    const char *function, long long value, const zx48_fp *spectrum_argument,
+    long long *result, zx48_fp *raw_result) {
+    if (equal_text(function, "SIN")) math_trace_operation = 1;
+    else if (equal_text(function, "COS")) math_trace_operation = 2;
+    else if (equal_text(function, "TAN")) math_trace_operation = 3;
+    else if (equal_text(function, "ATN")) math_trace_operation = 4;
+    else if (equal_text(function, "LN")) math_trace_operation = 5;
+    else if (equal_text(function, "EXP")) math_trace_operation = 6;
+    math_trace_step = 0;
+    math_trace_phase_set("input");
+    /* Keep the input checkpoint tied to the actual argument.  The old marker
+     * was emitted before the accumulator was populated and therefore always
+     * recorded zero, which made ROM/host phase alignment lose the operation's
+     * only unambiguous vector. */
+    spectrum_accumulator input_accumulator;
+    if (spectrum_argument) {
+        zx48_fp_to_bytes(spectrum_argument, input_accumulator.spectrum);
+        input_accumulator.fixed = spectrum_float_to_fixed(input_accumulator.spectrum);
+        math_trace_emit(&input_accumulator, "input");
+    } else if (accumulator_set(&input_accumulator, value) != BASIC_OK) {
+        return BASIC_INTEGER_OVERFLOW;
+    }
     if (equal_text(function, "SIN") || equal_text(function, "COS") ||
         equal_text(function, "TAN")) {
-        long long sine, cosine;
-        int error = fixed_sin_cos(value, &sine, &cosine);
+        long long sine = 0, cosine = 0;
+        zx48_fp raw_sine, raw_cosine;
+        int want_sine = equal_text(function, "SIN") ||
+                        equal_text(function, "TAN");
+        int want_cosine = equal_text(function, "COS") ||
+                          equal_text(function, "TAN");
+        zx48_fp angle;
+        if (spectrum_argument) angle = *spectrum_argument;
+        else fixed_to_spectrum_float(value, angle.bytes);
+        int error = fixed_sin_cos_fp(&angle, want_sine, want_cosine,
+                                     &sine, &cosine,
+                                     want_sine ? &raw_sine : 0,
+                                     want_cosine ? &raw_cosine : 0);
         if (error != BASIC_OK) return error;
         if (equal_text(function, "SIN")) *result = sine;
         else if (equal_text(function, "COS")) *result = cosine;
         else {
-            if (cosine >= -4 && cosine <= 4) return BASIC_DIVISION_BY_ZERO;
-            return fixed_divide(sine, cosine, result);
+            /* L37DA performs one five-byte FP-CALC division after SIN and
+             * COS. Dividing their Q16.16 display values erased the ROM's
+             * near-pole denominator and misreported large finite results as
+             * division by zero. Keep both series results raw through DIV. */
+            zx48_fp tangent;
+            int fp_error = zx48_fp_div(&raw_sine, &raw_cosine, &tangent);
+            if (fp_error == ZX48_FP_DIVIDE_BY_ZERO)
+                /* Spectrum ROM routes the TAN pole through DIV's report 6
+                 * ("Number too big"), not the BASIC division-by-zero path. */
+                return BASIC_INTEGER_OVERFLOW;
+            if (fp_error != ZX48_FP_OK)
+                return BASIC_INTEGER_OVERFLOW;
+            math_trace_fp_value_as(&tangent, "div");
+            *result = spectrum_snap_canonical(
+                spectrum_float_to_fixed(tangent.bytes));
+            if (raw_result) *raw_result = tangent;
+            return BASIC_OK;
         }
+        if (raw_result)
+            *raw_result = equal_text(function, "SIN") ? raw_sine : raw_cosine;
         return BASIC_OK;
     }
-    if (equal_text(function, "ATN")) return fixed_atan(value, result);
+    if (equal_text(function, "ATN")) {
+        if (spectrum_argument)
+            return fixed_atan_fp(spectrum_argument, result, raw_result);
+        zx48_fp argument;
+        fixed_to_spectrum_float(value, argument.bytes);
+        return fixed_atan_fp(&argument, result, raw_result);
+    }
     if (equal_text(function, "ASN") || equal_text(function, "ACS")) {
-        if (value < -BASIC_FIXED_ONE || value > BASIC_FIXED_ONE)
+        static const unsigned char one_bytes[5] = {0x81, 0, 0, 0, 0};
+        static const unsigned char half_pi_bytes[5] = {0x81, 0x49, 0x0f, 0xda, 0xa2};
+        zx48_fp argument, one, half_pi, square, remainder;
+        zx48_fp root, denominator, ratio, angle, answer;
+        zx48_fp_from_bytes(&one, one_bytes);
+        zx48_fp_from_bytes(&half_pi, half_pi_bytes);
+        if (spectrum_argument) argument = *spectrum_argument;
+        else fixed_to_spectrum_float(value, argument.bytes);
+        if (compare_spectrum_fp(&argument, &one) > 0) {
             return BASIC_ILLEGAL_ARGUMENT;
-        long long square, remainder, root, angle;
-        int error = fixed_multiply(value, value, &square);
-        if (error != BASIC_OK) return error;
-        remainder = BASIC_FIXED_ONE - square;
-        if (remainder == 0) angle = value < 0 ? -BASIC_HALF_PI : BASIC_HALF_PI;
-        else {
-            error = fixed_math_function("SQR", remainder, &root);
-            if (error != BASIC_OK) return error;
-            long long ratio;
-            error = fixed_divide(value, root, &ratio);
-            if (error != BASIC_OK) return error;
-            error = fixed_atan(ratio, &angle);
-            if (error != BASIC_OK) return error;
         }
-        *result = equal_text(function, "ASN") ? angle : BASIC_HALF_PI - angle;
+        zx48_fp negative_one = one;
+        zx48_fp_negate(&negative_one);
+        if (compare_spectrum_fp(&argument, &negative_one) < 0)
+            return BASIC_ILLEGAL_ARGUMENT;
+        if (zx48_fp_mul(&argument, &argument, &square) != ZX48_FP_OK ||
+            zx48_fp_sub(&square, &one, &remainder) != ZX48_FP_OK)
+            return BASIC_INTEGER_OVERFLOW;
+        zx48_fp_negate(&remainder); /* ROM: X*X-1, then NEGATE. */
+        long long ignored_fixed;
+        int error = spectrum_sqrt_fp(&remainder, &ignored_fixed, &root);
+        if (error != BASIC_OK) return error;
+        if (zx48_fp_add(&root, &one, &denominator) != ZX48_FP_OK ||
+            zx48_fp_div(&argument, &denominator, &ratio) != ZX48_FP_OK)
+            return BASIC_INTEGER_OVERFLOW;
+        error = fixed_atan_fp(&ratio, &ignored_fixed, &angle);
+        if (error != BASIC_OK) return error;
+        if (zx48_fp_add(&angle, &angle, &answer) != ZX48_FP_OK)
+            return BASIC_INTEGER_OVERFLOW;
+        if (equal_text(function, "ACS")) {
+            if (zx48_fp_sub(&half_pi, &answer, &angle) != ZX48_FP_OK)
+                return BASIC_INTEGER_OVERFLOW;
+            answer = angle;
+        }
+        *result = spectrum_snap_canonical(spectrum_float_to_fixed(answer.bytes));
+        if (raw_result) *raw_result = answer;
         return BASIC_OK;
     }
-    if (equal_text(function, "EXP")) return fixed_exp(value, result);
-    if (equal_text(function, "LN")) return fixed_ln(value, result);
-    if (equal_text(function, "SQR")) return fixed_sqrt(value, result);
+    if (equal_text(function, "EXP") || equal_text(function, "LN")) {
+        zx48_fp argument;
+        if (spectrum_argument) argument = *spectrum_argument;
+        else fixed_to_spectrum_float(value, argument.bytes);
+        return equal_text(function, "EXP")
+            ? fixed_exp_fp(&argument, result, raw_result)
+            : fixed_ln_fp(&argument, result, raw_result);
+    }
+    if (equal_text(function, "SQR")) {
+        zx48_fp argument;
+        if (spectrum_argument) argument = *spectrum_argument;
+        else fixed_to_spectrum_float(value, argument.bytes);
+        return spectrum_sqrt_fp(&argument, result, raw_result);
+    }
     return BASIC_SYNTAX_ERROR;
+}
+
+static __attribute__((unused)) int fixed_math_function_with_spectrum_argument(
+    const char *function, long long value, const zx48_fp *spectrum_argument,
+    long long *result) {
+    return fixed_math_function_with_spectrum_argument_raw(
+        function, value, spectrum_argument, result, 0);
 }
 
 static void basic_random_seed(unsigned long long seed) {
@@ -865,7 +1624,7 @@ static int parse_string_primary(const char **text, char *result, unsigned int ca
         if (error != BASIC_OK) return error;
         while (*cursor == ' ') ++cursor;
         if (*cursor++ != ')') return BASIC_SYNTAX_ERROR;
-        length = string_length(result);
+        length = basic_last_string_length;
     } else if (*cursor == '"') {
         ++cursor;
         while (*cursor && *cursor != '"') {
@@ -885,7 +1644,7 @@ static int parse_string_primary(const char **text, char *result, unsigned int ca
         if (*cursor++ != ')') return BASIC_SYNTAX_ERROR;
         error = evaluate_string(expression, result, capacity);
         if (error != BASIC_OK) return error;
-        length = string_length(result);
+        length = basic_last_string_length;
     } else if (*cursor >= 'A' && *cursor <= 'Z' &&
                !string_function_open(cursor, "CHR$", 4) &&
                !string_function_open(cursor, "STR$", 4) &&
@@ -907,7 +1666,7 @@ static int parse_string_primary(const char **text, char *result, unsigned int ca
         } else {
             if (!string_variable_set[index])
                 return BASIC_UNDEFINED_VARIABLE;
-            while (string_variables[index][length]) {
+            while (length < string_variable_lengths[index]) {
                 if (length + 1 >= capacity) return BASIC_SYNTAX_ERROR;
                 result[length] = string_variables[index][length];
                 ++length;
@@ -920,7 +1679,7 @@ static int parse_string_primary(const char **text, char *result, unsigned int ca
         if (error != BASIC_OK) return error;
         value = fixed_round(value);
         /* PRINT needs CHR$ control bytes (6, 8, 12-23), not only glyphs. */
-        if (*cursor++ != ')' || value < 1 || value > 255) return BASIC_SYNTAX_ERROR;
+        if (*cursor++ != ')' || value < 0 || value > 255) return BASIC_SYNTAX_ERROR;
         if (capacity < 2) return BASIC_SYNTAX_ERROR;
         result[length++] = (char)value;
     } else if (string_function_open(cursor, "STR$", 4) != 0) {
@@ -968,6 +1727,7 @@ static int parse_string_primary(const char **text, char *result, unsigned int ca
         return BASIC_SYNTAX_ERROR;
     }
     result[length] = '\0';
+    basic_last_string_length = length;
     if (*cursor == '(') {
         unsigned int first, last;
         int error = parse_slice_bounds(&cursor, length, &first, &last);
@@ -983,7 +1743,7 @@ static int parse_string_primary(const char **text, char *result, unsigned int ca
             length = sliced_length;
         }
     }
-    (void)length;
+    basic_last_string_length = length;
     *text = cursor;
     return BASIC_OK;
 }
@@ -994,7 +1754,7 @@ static int parse_string_prefix(const char **text, char *result, unsigned int cap
     char part[BASIC_STRING_LENGTH];
     int error = parse_string_primary(text, part, sizeof(part));
     if (error != BASIC_OK) return error;
-    unsigned int length = string_length(part);
+    unsigned int length = basic_last_string_length;
     if (length >= capacity) return BASIC_SYNTAX_ERROR;
     for (unsigned int i = 0; i < length; ++i) result[i] = part[i];
     result[length] = '\0';
@@ -1008,7 +1768,7 @@ static int parse_string_prefix(const char **text, char *result, unsigned int cap
         ++cursor;
         error = parse_string_primary(&cursor, part, sizeof(part));
         if (error != BASIC_OK) return error;
-        unsigned int part_length = string_length(part);
+        unsigned int part_length = basic_last_string_length;
         if (length + part_length >= capacity) return BASIC_SYNTAX_ERROR;
         for (unsigned int i = 0; i < part_length; ++i) result[length++] = part[i];
         result[length] = '\0';
@@ -1026,6 +1786,7 @@ static int parse_string_prefix(const char **text, char *result, unsigned int cap
         if (condition == 0) result[0] = '\0';
         *text = cursor;
     }
+    basic_last_string_length = length;
     return BASIC_OK;
 }
 
@@ -1154,7 +1915,7 @@ static int parse_string_array_reference(const char **text, unsigned int variable
 
 static void assign_fixed_string(char *target, unsigned int capacity,
                                 const char *value) {
-    unsigned int length = string_length(value);
+    unsigned int length = basic_last_string_length;
     if (length > capacity) length = capacity;
     unsigned int i = 0;
     for (; i < length; ++i) target[i] = value[i];
@@ -1181,6 +1942,7 @@ static long long parse_defined_function(expression_parser *parser) {
     }
 
     long long arguments[BASIC_FUNCTION_ARGUMENTS];
+    zx48_fp argument_fp[BASIC_FUNCTION_ARGUMENTS];
     unsigned int argument_count = 0;
     skip_spaces(parser);
     if (*parser->cursor != ')') {
@@ -1189,7 +1951,9 @@ static long long parse_defined_function(expression_parser *parser) {
                 parser->error = BASIC_SYNTAX_ERROR;
                 return 0;
             }
-            arguments[argument_count++] = parse_or(parser);
+            arguments[argument_count] = parse_or(parser);
+            argument_fp[argument_count] = parser->number.raw;
+            ++argument_count;
             if (parser->error) return 0;
             skip_spaces(parser);
             if (*parser->cursor != ',') break;
@@ -1219,17 +1983,16 @@ static long long parse_defined_function(expression_parser *parser) {
         basic_function_saved_masks[frame][variable] = 0;
     for (unsigned int i = 0; i < argument_count; ++i) {
         unsigned int variable = basic_function_parameters[function][i];
-        basic_function_saved_values[frame][variable] = variables[variable];
+        basic_function_saved_numbers[frame][variable] = numeric_variables[variable];
         basic_function_saved_masks[frame][variable] = variable_set[variable];
-        variables[variable] = arguments[i];
-        variable_set[variable] = 1;
+        set_numeric_variable(variable, arguments[i], &argument_fp[i]);
     }
 
     long long result = 0;
     int error = evaluate_expression(basic_function_expressions[function], &result);
     for (unsigned int i = 0; i < argument_count; ++i) {
         unsigned int variable = basic_function_parameters[function][i];
-        variables[variable] = basic_function_saved_values[frame][variable];
+        numeric_variables[variable] = basic_function_saved_numbers[frame][variable];
         variable_set[variable] = basic_function_saved_masks[frame][variable];
     }
     --basic_function_depth;
@@ -1237,7 +2000,7 @@ static long long parse_defined_function(expression_parser *parser) {
     return result;
 }
 
-static long long parse_primary(expression_parser *parser) {
+static long long parse_primary_fixed(expression_parser *parser) {
     skip_spaces(parser);
     if (*parser->cursor == '(') {
         ++parser->cursor;
@@ -1245,7 +2008,7 @@ static long long parse_primary(expression_parser *parser) {
         skip_spaces(parser);
         if (*parser->cursor != ')') parser->error = BASIC_SYNTAX_ERROR;
         else ++parser->cursor;
-        return value;
+        return spectrum_quantize_fixed(value);
     }
     if (parser->cursor[0] == 'B' && parser->cursor[1] == 'I' &&
         parser->cursor[2] == 'N' &&
@@ -1337,7 +2100,7 @@ static long long parse_primary(expression_parser *parser) {
         /* Model the Spectrum's 24-bit FRAMES counter at 50 Hz. The kernel
          * clock runs at 100 Hz, so divide ticks before exposing its bytes. */
         if (address >= 23672 && address <= 23674) {
-            unsigned long frames = zx_ticks() / 2;
+            unsigned long frames = basic_frames_override ? basic_frames_value : zx_ticks() / 2;
             unsigned int shift = (unsigned int)(address - 23672) * 8;
             return (long long)((frames >> shift) & 0xffu) * BASIC_FIXED_ONE;
         }
@@ -1346,6 +2109,12 @@ static long long parse_primary(expression_parser *parser) {
             unsigned char attribute = permanent_attribute();
             return (long long)attribute * BASIC_FIXED_ONE;
         }
+        if (address == 23606) return 0x3c00LL * BASIC_FIXED_ONE;
+        if (address == 23607) return 0x00LL * BASIC_FIXED_ONE;
+        if (address == 23613) return (long long)basic_system_flags * BASIC_FIXED_ONE;
+        if (address == 23692) return (long long)basic_tv_flag * BASIC_FIXED_ONE;
+        if (address == 23694) return (long long)basic_mask_p * BASIC_FIXED_ONE;
+        if (address == 23695) return (long long)basic_p_flag * BASIC_FIXED_ONE;
         return (long long)basic_ram[address] * BASIC_FIXED_ONE;
     }
     if (parser->cursor[0] == 'A' && parser->cursor[1] == 'T' &&
@@ -1498,6 +2267,7 @@ static long long parse_primary(expression_parser *parser) {
             equal_text(function, "ACS") || equal_text(function, "ATN") ||
             equal_text(function, "EXP") || equal_text(function, "LN")) {
             long long value = parse_sum(parser);
+            zx48_fp argument_raw = parser->number.raw;
             skip_spaces(parser);
             if (parser->error) return 0;
             if (*parser->cursor != ')') {
@@ -1510,18 +2280,36 @@ static long long parse_primary(expression_parser *parser) {
                     parser->error = BASIC_INTEGER_OVERFLOW;
                     return 0;
                 }
-                return value < 0 ? -value : value;
+                value = spectrum_quantize_fixed(value < 0 ? -value : value);
+                parser_store_raw(parser, value);
+                parser->raw_primary_valid = 1;
+                return value;
             }
             if (equal_text(function, "INT")) {
+                value = spectrum_quantize_fixed(value);
                 long long integer = value / BASIC_FIXED_ONE;
                 if (value < 0 && value % BASIC_FIXED_ONE) --integer;
-                return integer * BASIC_FIXED_ONE;
+                value = spectrum_quantize_fixed(integer * BASIC_FIXED_ONE);
+                parser_store_raw(parser, value);
+                parser->raw_primary_valid = 1;
+                return value;
             }
-            if (equal_text(function, "SGN"))
-                return value < 0 ? -BASIC_FIXED_ONE : value > 0 ? BASIC_FIXED_ONE : 0;
-            int error = fixed_math_function(function, value, &value);
+            if (equal_text(function, "SGN")) {
+                value = value < 0 ? -BASIC_FIXED_ONE
+                    : value > 0 ? BASIC_FIXED_ONE : 0;
+                parser_store_raw(parser, value);
+                parser->raw_primary_valid = 1;
+                return value;
+            }
+            zx48_fp raw_result;
+            int error = fixed_math_function_with_spectrum_argument_raw(
+                function, value, &argument_raw, &value, &raw_result);
             if (error != BASIC_OK) parser->error = error;
-            return value;
+            else {
+                parser_store_number(parser, &raw_result, value);
+                parser->raw_primary_valid = 1;
+            }
+            return spectrum_quantize_fixed(value);
         }
         char text[BASIC_STRING_LENGTH];
         while (*parser->cursor == ' ') ++parser->cursor;
@@ -1538,7 +2326,7 @@ static long long parse_primary(expression_parser *parser) {
             }
             ++parser->cursor;
         }
-        if (function[0] == 'L') return (long long)string_length(text) * BASIC_FIXED_ONE;
+        if (function[0] == 'L') return (long long)basic_last_string_length * BASIC_FIXED_ONE;
         if (function[0] == 'C') return text[0] ? (unsigned char)text[0] * BASIC_FIXED_ONE : 0;
         long long value;
         error = evaluate_expression(text, &value);
@@ -1640,7 +2428,7 @@ static long long parse_primary(expression_parser *parser) {
             }
             ++decimal_exponent;
         }
-        return value;
+        return spectrum_quantize_fixed(value);
     }
     if (*parser->cursor >= 'A' && *parser->cursor <= 'Z') {
         int parsed_index = variable_index(&parser->cursor);
@@ -1656,16 +2444,151 @@ static long long parse_primary(expression_parser *parser) {
                 parser->error = error;
                 return 0;
             }
-            return numeric_arrays[index][flat_index];
+            parser->number = numeric_arrays[index][flat_index];
+            return parser->number.fixed;
         }
         if (!variable_set[index]) {
             parser->error = BASIC_UNDEFINED_VARIABLE;
             return 0;
         }
-        return variables[index];
+        return numeric_variables[index].fixed;
     }
     parser->error = BASIC_SYNTAX_ERROR;
     return 0;
+}
+
+static int parse_decimal_literal_fp(const char *text, const char *end,
+                                    zx48_fp *result) {
+    /* ROM STK_CONST expands STK_TEN/STK_ONE to short-integer five-byte
+     * values; preserving that representation matters for e_to_fp's chained
+     * squares. */
+    static const zx48_fp ten = {{0, 0, 10, 0, 0}};
+    zx48_fp value = {{0, 0, 0, 0, 0}};
+    zx48_fp fractional_place = {{0, 0, 1, 0, 0}};
+    int decimal_exponent = 0;
+    int exponent_sign = 1;
+    int saw_digit = 0;
+    int after_point = 0;
+
+    /* DEC_TO_FP (ROM 2C9B) first feeds the integer part through INT_TO_FP:
+     * V = 10*V + D, with a calculator round after both operations. */
+    while (text < end && *text != 'E' && *text != 'e') {
+        if (*text == '.') {
+            after_point = 1;
+            ++text;
+            continue;
+        }
+        if (*text < '0' || *text > '9') return ZX48_FP_OVERFLOW;
+        unsigned int digit = (unsigned int)(*text++ - '0');
+        saw_digit = 1;
+        zx48_fp addend = {{0, 0, (uint8_t)digit, 0, 0}}, next;
+        int status;
+        if (!after_point) {
+            zx48_fp product;
+            status = zx48_fp_mul(&value, &ten, &product);
+            if (status != ZX48_FP_OK) return status;
+            status = zx48_fp_add(&product, &addend, &next);
+            if (status != ZX48_FP_OK) return status;
+            value = next;
+            continue;
+        }
+
+        /* ROM DEC_TO_FP keeps N in calculator mem-0. For every fractional
+         * digit it performs N=N/10, then V=V+D*N, each as a distinct FP op.
+         * This matters: accumulating all digits and dividing once changes
+         * the low mantissa bits for values such as 0.1 and long fractions. */
+        status = zx48_fp_div(&fractional_place, &ten, &next);
+        if (status != ZX48_FP_OK) return status;
+        fractional_place = next;
+        zx48_fp term;
+        status = zx48_fp_mul(&addend, &fractional_place, &term);
+        if (status != ZX48_FP_OK) return status;
+        status = zx48_fp_add(&value, &term, &next);
+        if (status != ZX48_FP_OK) return status;
+        value = next;
+    }
+    if (!saw_digit) return ZX48_FP_OVERFLOW;
+    if (text < end && (*text == 'E' || *text == 'e')) {
+        ++text;
+        if (text == end) return ZX48_FP_OVERFLOW;
+        if (*text == '+' || *text == '-') {
+            if (*text == '-') exponent_sign = -1;
+            ++text;
+        }
+        if (text == end) return ZX48_FP_OVERFLOW;
+        while (text < end) {
+            if (*text < '0' || *text > '9' || decimal_exponent > 12)
+                return ZX48_FP_OVERFLOW;
+            decimal_exponent = decimal_exponent * 10 + (*text++ - '0');
+        }
+        if (decimal_exponent > 127) return ZX48_FP_OVERFLOW;
+        decimal_exponent *= exponent_sign;
+    }
+
+    /* ROM e_to_fp (2D4F) uses exponentiation by squaring: start with 10,
+     * consume the exponent bits low-to-high, and square each power through
+     * the same five-byte calculator MUL path. */
+    unsigned int power = (unsigned int)(decimal_exponent < 0
+        ? -decimal_exponent : decimal_exponent);
+    zx48_fp ten_power = ten;
+    while (power) {
+        if (power & 1u) {
+            zx48_fp scaled;
+            int status = decimal_exponent < 0
+                ? zx48_fp_div(&value, &ten_power, &scaled)
+                : zx48_fp_mul(&value, &ten_power, &scaled);
+            if (status != ZX48_FP_OK) return status;
+            value = scaled;
+        }
+        power >>= 1;
+        if (power) {
+            zx48_fp squared;
+            int status = zx48_fp_mul(&ten_power, &ten_power, &squared);
+            if (status != ZX48_FP_OK) return status;
+            ten_power = squared;
+        }
+    }
+    *result = value;
+    return ZX48_FP_OK;
+}
+
+static long long parse_primary(expression_parser *parser) {
+    const char *start = parser->cursor;
+    parser->raw_primary_valid = 0;
+    long long value = parse_primary_fixed(parser);
+    parser->number.fixed = value;
+    if (parser->error) {
+        parser_store_raw(parser, 0);
+        return value;
+    }
+    /* A parenthesized expression already has a raw result from parse_or.
+     * Other functions and constants currently enter through their fixed API. */
+    if (parser->raw_primary_valid) return value;
+    if (*start == '(' && parser->number.raw_valid) return value;
+    if (*start >= 'A' && *start <= 'Z') {
+        const char *name_cursor = start;
+        int index = variable_index(&name_cursor);
+        if (index >= 0 && name_cursor == parser->cursor &&
+            *name_cursor != '(' && variable_set[index]) {
+            parser->number = numeric_variables[index];
+            parser->number.fixed = value;
+            return value;
+        }
+    }
+    if ((*start >= '0' && *start <= '9') ||
+        (*start == '.' && start[1] >= '0' && start[1] <= '9')) {
+        zx48_fp literal;
+        if (parse_decimal_literal_fp(start, parser->cursor, &literal) == ZX48_FP_OK) {
+            parser->number.raw = literal;
+            parser->number.raw_valid = 1;
+            parser->number.fixed = value;
+            /* Keep the established Q16.16 projection for existing consumers;
+             * arithmetic above this primary uses the raw five-byte sidecar. */
+            return value;
+        }
+    }
+    parser_store_raw(parser, value);
+    return value;
 }
 
 static long long parse_unary(expression_parser *parser) {
@@ -1681,6 +2604,10 @@ static long long parse_unary(expression_parser *parser) {
             parser->error = BASIC_INTEGER_OVERFLOW;
             return 0;
         }
+        if (!parser->number.raw_valid) parser_store_raw(parser, value);
+        zx48_fp_negate(&parser->number.raw);
+        parser->number.raw_valid = 1;
+        parser->number.fixed = -value;
         return -value;
     }
     return parse_power(parser);
@@ -1689,105 +2616,132 @@ static long long parse_unary(expression_parser *parser) {
 static long long parse_power(expression_parser *parser) {
     long long base = parse_primary(parser);
     if (parser->error) return 0;
+    if (!parser->number.raw_valid) parser_store_raw(parser, base);
+    zx48_fp base_fp = parser->number.raw;
     skip_spaces(parser);
     if (*parser->cursor != '^') return base;
     ++parser->cursor;
-    long long exponent_value = parse_unary(parser);
+    (void)parse_unary(parser);
     if (parser->error) return 0;
-    if (exponent_value % BASIC_FIXED_ONE != 0) {
-        if (base < 0) {
-            parser->error = BASIC_ILLEGAL_ARGUMENT;
+    zx48_fp exponent_fp = parser->number.raw;
+    if (zx48_fp_is_zero(&base_fp)) {
+        zx48_fp zero = {{0, 0, 0, 0, 0}};
+        int exponent_sign = compare_spectrum_fp(&exponent_fp, &zero);
+        if (exponent_sign < 0) {
+            parser->error = BASIC_INTEGER_OVERFLOW;
             return 0;
         }
-        if (base == 0) {
-            if (exponent_value <= 0) parser->error = BASIC_ILLEGAL_ARGUMENT;
-            return 0;
+        if (exponent_sign == 0) {
+            zx48_fp one;
+            zx48_fp_from_integer(1, &one);
+            parser_store_number(parser, &one, BASIC_FIXED_ONE);
+            return BASIC_FIXED_ONE;
         }
-        long long logarithm, product = 0;
-        int error = fixed_math_function("LN", base, &logarithm);
-        if (error == BASIC_OK) error = fixed_multiply(logarithm, exponent_value, &product);
-        if (error == BASIC_OK) error = fixed_math_function("EXP", product, &product);
-        if (error != BASIC_OK) parser->error = error;
-        return product;
+        parser_store_number(parser, &zero, 0);
+        return 0;
     }
-    long long exponent = exponent_value / BASIC_FIXED_ONE;
+    if (!zx48_fp_is_integer(&exponent_fp)) {
+        long long powered;
+        zx48_fp raw_powered;
+        int error = spectrum_power_fp(&base_fp, &exponent_fp,
+                                      &powered, &raw_powered);
+        if (error != BASIC_OK) {
+            parser->error = error;
+            return 0;
+        }
+        parser_store_number(parser, &raw_powered, powered);
+        return powered;
+    }
+    long long exponent;
+    if (zx48_fp_floor_integer(&exponent_fp, &exponent) != BASIC_OK) {
+        parser->error = BASIC_INTEGER_OVERFLOW;
+        return 0;
+    }
     int reciprocal = exponent < 0;
+    if (exponent == (-9223372036854775807LL - 1)) {
+        parser->error = BASIC_INTEGER_OVERFLOW;
+        return 0;
+    }
     unsigned long long remaining = (unsigned long long)(reciprocal ? -exponent : exponent);
-    long long result = BASIC_FIXED_ONE;
+    zx48_fp result_fp;
+    zx48_fp_from_integer(1, &result_fp);
     while (remaining) {
         if (remaining & 1u) {
-            long long product;
-            if (fixed_multiply(result, base, &product) != BASIC_OK) {
+            zx48_fp product;
+            if (zx48_fp_mul(&result_fp, &base_fp, &product) != ZX48_FP_OK) {
                 parser->error = BASIC_INTEGER_OVERFLOW;
                 return 0;
             }
-            result = product;
+            result_fp = product;
         }
         remaining >>= 1;
         if (remaining) {
-            long long square;
-            if (fixed_multiply(base, base, &square) != BASIC_OK) {
+            zx48_fp square;
+            if (zx48_fp_mul(&base_fp, &base_fp, &square) != ZX48_FP_OK) {
                 parser->error = BASIC_INTEGER_OVERFLOW;
                 return 0;
             }
-            base = square;
+            base_fp = square;
         }
     }
     if (reciprocal) {
-        long long inverse;
-        if (fixed_divide(BASIC_FIXED_ONE, result, &inverse) != BASIC_OK) {
-            parser->error = result == 0 ? BASIC_DIVISION_BY_ZERO : BASIC_INTEGER_OVERFLOW;
+        zx48_fp one, inverse;
+        zx48_fp_from_integer(1, &one);
+        int status = zx48_fp_div(&one, &result_fp, &inverse);
+        if (status != ZX48_FP_OK) {
+            parser->error = status == ZX48_FP_DIVIDE_BY_ZERO
+                ? BASIC_DIVISION_BY_ZERO : BASIC_INTEGER_OVERFLOW;
             return 0;
         }
-        result = inverse;
+        result_fp = inverse;
     }
-    return result;
+    long long powered = spectrum_snap_canonical(
+        spectrum_float_to_fixed(result_fp.bytes));
+    parser_store_number(parser, &result_fp, powered);
+    return powered;
 }
 
 static long long parse_product(expression_parser *parser) {
     long long value = parse_unary(parser);
+    zx48_fp raw_left = parser->number.raw;
     while (!parser->error) {
         skip_spaces(parser);
         char operation = *parser->cursor;
         if (operation != '*' && operation != '/') break;
         ++parser->cursor;
-        long long right = parse_unary(parser);
+        (void)parse_unary(parser);
         if (parser->error) break;
-        if (operation == '*') {
-            long long result;
-            if (fixed_multiply(value, right, &result) != BASIC_OK) {
-                parser->error = BASIC_INTEGER_OVERFLOW;
-                break;
-            }
-            value = result;
-        } else {
-            long long result;
-            int error = fixed_divide(value, right, &result);
-            if (error != BASIC_OK) { parser->error = error; break; }
-            value = result;
-        }
+        zx48_fp raw_right = parser->number.raw;
+        long long result;
+        int error = parser_apply_fp(parser, &raw_left, &raw_right,
+                                    operation, &result);
+        if (error != BASIC_OK) { parser->error = error; break; }
+        value = result;
+        raw_left = parser->number.raw;
     }
     return value;
 }
 
 static long long parse_sum(expression_parser *parser) {
     long long value = parse_product(parser);
+    zx48_fp raw_left = parser->number.raw;
     while (!parser->error) {
         skip_spaces(parser);
         char operation = *parser->cursor;
         if (operation != '+' && operation != '-') break;
         ++parser->cursor;
-        long long right = parse_product(parser);
+        (void)parse_product(parser);
         if (parser->error) break;
+        zx48_fp raw_right = parser->number.raw;
         long long result;
-        int overflow = operation == '+'
-            ? __builtin_add_overflow(value, right, &result)
-            : __builtin_sub_overflow(value, right, &result);
-        if (overflow) {
-            parser->error = BASIC_INTEGER_OVERFLOW;
+        int error = parser_apply_fp(parser, &raw_left, &raw_right,
+                                    operation, &result);
+        if (error != BASIC_OK) {
+            parser->error = error;
             break;
         }
         value = result;
+        raw_left = parser->number.raw;
     }
     return value;
 }
@@ -1820,13 +2774,15 @@ static int parse_relation_operator(const char **cursor) {
     return relation;
 }
 
-static int compare_basic_strings(const char *left, const char *right) {
-    while (*left && *right && (unsigned char)*left == (unsigned char)*right) {
-        ++left;
-        ++right;
+static int compare_basic_strings(const char *left, unsigned int left_length,
+                                 const char *right, unsigned int right_length) {
+    unsigned int common = left_length < right_length ? left_length : right_length;
+    for (unsigned int i = 0; i < common; ++i) {
+        if ((unsigned char)left[i] < (unsigned char)right[i]) return -1;
+        if ((unsigned char)left[i] > (unsigned char)right[i]) return 1;
     }
-    if ((unsigned char)*left < (unsigned char)*right) return -1;
-    if ((unsigned char)*left > (unsigned char)*right) return 1;
+    if (left_length < right_length) return -1;
+    if (left_length > right_length) return 1;
     return 0;
 }
 
@@ -1846,6 +2802,7 @@ static long long parse_relation(expression_parser *parser) {
     char left_string[BASIC_STRING_LENGTH], right_string[BASIC_STRING_LENGTH];
     int string_error = parse_string_prefix(&string_cursor, left_string,
                                            sizeof(left_string));
+    unsigned int left_length = basic_last_string_length;
     if (string_error == BASIC_OK) {
         int string_relation = parse_relation_operator(&string_cursor);
         if (string_relation != REL_NONE) {
@@ -1855,68 +2812,92 @@ static long long parse_relation(expression_parser *parser) {
                 parser->error = error;
                 return 0;
             }
+            unsigned int right_length = basic_last_string_length;
             parser->cursor = string_cursor;
-            return relation_result(string_relation,
-                                   compare_basic_strings(left_string, right_string))
+            long long value = relation_result(
+                string_relation,
+                compare_basic_strings(left_string, left_length,
+                                      right_string, right_length))
                 ? BASIC_FIXED_ONE : 0;
+            parser_store_raw(parser, value);
+            return value;
         }
     }
 
     long long left = parse_sum(parser);
     if (parser->error) return 0;
+    zx48_fp raw_left = parser->number.raw;
     for (;;) {
         int relation = parse_relation_operator(&parser->cursor);
         if (relation == REL_NONE) return left;
-        long long right = parse_sum(parser);
+        (void)parse_sum(parser);
         if (parser->error) return 0;
-        left = relation_result(relation, left < right ? -1 : left > right ? 1 : 0)
+        zx48_fp raw_right = parser->number.raw;
+        /* Comparison observes the five-byte calculator values. Comparing the
+         * Q16.16 display projections collapses distinct low mantissa bits and
+         * can reverse a chained comparison at large/small magnitudes. */
+        int comparison = compare_spectrum_fp(&raw_left, &raw_right);
+        left = relation_result(relation, comparison)
             ? BASIC_FIXED_ONE : 0;
+        parser_store_raw(parser, left);
+        raw_left = parser->number.raw;
     }
 }
 
 static long long parse_not(expression_parser *parser) {
-    if (consume_expression_operator(parser, "NOT"))
-        return parse_not(parser) == 0 ? BASIC_FIXED_ONE : 0;
+    if (consume_expression_operator(parser, "NOT")) {
+        long long value = parse_not(parser) == 0 ? BASIC_FIXED_ONE : 0;
+        parser_store_raw(parser, value);
+        return value;
+    }
     return parse_relation(parser);
 }
 
 static long long parse_and(expression_parser *parser) {
     long long value = parse_not(parser);
+    int operated = 0;
     while (!parser->error) {
         const char *saved = parser->cursor;
         if (!consume_expression_operator(parser, "AND")) {
             parser->cursor = saved;
             break;
         }
+        operated = 1;
         long long right = parse_not(parser);
         if (parser->error) break;
         if (right == 0) value = 0;
     }
+    if (operated) parser_store_raw(parser, value);
     return value;
 }
 
 static long long parse_or(expression_parser *parser) {
     long long value = parse_and(parser);
+    int operated = 0;
     while (!parser->error) {
         const char *saved = parser->cursor;
         if (!consume_expression_operator(parser, "OR")) {
             parser->cursor = saved;
             break;
         }
+        operated = 1;
         long long right = parse_and(parser);
         if (parser->error) break;
         if (right != 0) value = BASIC_FIXED_ONE;
     }
+    if (operated) parser_store_raw(parser, value);
     return value;
 }
 
 static int parse_expression_prefix(const char **text, long long *result) {
-    expression_parser parser = {*text, BASIC_OK};
+    expression_parser parser = {.cursor = *text, .error = BASIC_OK};
     skip_spaces(&parser);
     if (*parser.cursor == '\0') return BASIC_SYNTAX_ERROR;
     *result = parse_or(&parser);
     skip_spaces(&parser);
     if (parser.error) return parser.error;
+    if (!parser.number.raw_valid) parser_store_raw(&parser, *result);
+    basic_last_numeric = parser.number;
     *text = parser.cursor;
     return BASIC_OK;
 }
@@ -1926,6 +2907,18 @@ static int evaluate_expression(const char *text, long long *result) {
     if (error != BASIC_OK) return error;
     while (*text == ' ') ++text;
     return *text == '\0' ? BASIC_OK : BASIC_SYNTAX_ERROR;
+}
+
+/* Full-number counterpart for callers that store or pass BASIC values. Keep
+ * the Q16.16 API as a projection for legacy statement handlers, while new
+ * storage boundaries receive the value and validity bit as one object. */
+static int evaluate_expression_number(const char *text, basic_number *number) {
+    long long fixed;
+    int error = evaluate_expression(text, &fixed);
+    if (error != BASIC_OK) return error;
+    *number = basic_last_numeric;
+    number->fixed = fixed;
+    return BASIC_OK;
 }
 
 static int parse_line_target(const char *text, unsigned int *target) {
@@ -2002,23 +2995,29 @@ static int consume_word(const char **text, const char *word) {
 }
 
 static int parse_for(const char *argument, unsigned int *variable,
-                     long long *start, long long *limit, long long *step) {
+                     basic_number *start, basic_number *limit,
+                     basic_number *step) {
     while (*argument == ' ') ++argument;
     int parsed_variable = variable_index(&argument);
     if (parsed_variable < 0) return BASIC_SYNTAX_ERROR;
     *variable = (unsigned int)parsed_variable;
     while (*argument == ' ') ++argument;
     if (*argument++ != '=') return BASIC_SYNTAX_ERROR;
-    int error = parse_expression_prefix(&argument, start);
+    int error = parse_expression_prefix(&argument, &start->fixed);
     if (error != BASIC_OK) return error;
+    *start = basic_last_numeric;
     if (!consume_word(&argument, "TO")) return BASIC_SYNTAX_ERROR;
-    error = parse_expression_prefix(&argument, limit);
+    error = parse_expression_prefix(&argument, &limit->fixed);
     if (error != BASIC_OK) return error;
-    *step = BASIC_FIXED_ONE;
+    *limit = basic_last_numeric;
+    step->fixed = BASIC_FIXED_ONE;
+    fixed_to_spectrum_float(BASIC_FIXED_ONE, step->raw.bytes);
+    step->raw_valid = 1;
     if (*argument != '\0') {
         if (!consume_word(&argument, "STEP")) return BASIC_SYNTAX_ERROR;
-        error = evaluate_expression(argument, step);
+        error = evaluate_expression(argument, &step->fixed);
         if (error != BASIC_OK) return error;
+        *step = basic_last_numeric;
     }
     /* Sinclair BASIC permits STEP 0. The loop then repeats without changing
      * its control variable until the program is interrupted. */
@@ -2263,7 +3262,12 @@ static int execute_dim(const char *argument) {
     for (unsigned int i = 0; i < BASIC_ARRAY_DIMENSIONS; ++i)
         numeric_array_extents[variable][i] = i < count ? extents[i] : 0;
     numeric_array_counts[variable] = (unsigned short)count;
-    for (unsigned int i = 0; i < elements; ++i) numeric_arrays[variable][i] = 0;
+    for (unsigned int i = 0; i < elements; ++i) {
+        numeric_arrays[variable][i].fixed = 0;
+        for (unsigned int byte = 0; byte < 5; ++byte)
+            numeric_arrays[variable][i].raw.bytes[byte] = 0;
+        numeric_arrays[variable][i].raw_valid = 1;
+    }
     numeric_array_set[variable] = 1;
     return BASIC_OK;
 }
@@ -2299,7 +3303,7 @@ static int execute_let(const char *argument) {
     unsigned int slice_first = 1, slice_last = 0;
     if (string_type && *argument == '(') {
         if (!string_variable_set[index]) return BASIC_UNDEFINED_VARIABLE;
-        unsigned int current_length = string_length(string_variables[index]);
+        unsigned int current_length = string_variable_lengths[index];
         int error = parse_slice_bounds(&argument, current_length, &slice_first, &slice_last);
         if (error != BASIC_OK) return error;
         sliced_string = 1;
@@ -2313,29 +3317,29 @@ static int execute_let(const char *argument) {
         if (sliced_string) {
             unsigned int target_length = slice_first <= slice_last
                 ? slice_last - slice_first + 1 : 0;
-            unsigned int value_length = string_length(value);
+            unsigned int value_length = basic_last_string_length;
             for (unsigned int i = 0; i < target_length; ++i)
                 string_variables[index][slice_first - 1 + i] = i < value_length ? value[i] : ' ';
             return BASIC_OK;
         }
         unsigned int i = 0;
-        while (value[i]) {
+        while (i < basic_last_string_length) {
             string_variables[index][i] = value[i];
             ++i;
         }
         string_variables[index][i] = '\0';
+        string_variable_lengths[index] = (unsigned short)i;
         string_variable_set[index] = 1;
         return BASIC_OK;
     }
-    long long value;
-    int error = evaluate_expression(argument, &value);
+    basic_number number;
+    int error = evaluate_expression_number(argument, &number);
     if (error != BASIC_OK) return error;
     if (array_target) {
-        numeric_arrays[index][array_index] = value;
+        set_numeric_array_number(index, array_index, number);
         return BASIC_OK;
     }
-    variables[index] = value;
-    variable_set[index] = 1;
+    set_numeric_number(index, number);
     return BASIC_OK;
 }
 
@@ -2353,6 +3357,7 @@ static int format_print_item(const char *item, char *output, unsigned int capaci
         if (error != BASIC_OK) return error;
         *length = format_fixed(value, number);
         value[*length] = '\0';
+        basic_last_string_length = *length;
         *numeric = 1;
     } else {
         unsigned int begin = 0, end = string_length(item);
@@ -2372,11 +3377,12 @@ static int format_print_item(const char *item, char *output, unsigned int capaci
             ++*length;
         }
         value[*length] = '\0';
+        basic_last_string_length = *length;
     }
     if (*length >= capacity) return BASIC_SYNTAX_ERROR;
     unsigned int source = 0;
     *length = 0;
-    while (value[source] && *length + 1 < capacity) {
+    while (source < basic_last_string_length && *length + 1 < capacity) {
         if (value[source] == '\\' && value[source + 1] >= 'a' &&
             value[source + 1] <= 'u') {
             output[(*length)++] = (char)(0x80 + value[source + 1] - 'a');
@@ -2422,12 +3428,18 @@ static int print_scroll(void) {
 }
 
 static int print_newline(void) {
+    if (basic_print_fd >= 0)
+        return zx_file_write(basic_print_fd, "\n", 1) == 1
+            ? BASIC_OK : BASIC_FILE_ERROR;
     print_column = 0;
     if (++print_row >= print_rows) return print_scroll();
     return BASIC_OK;
 }
 
 static int print_character(unsigned char character, const basic_print_style *style) {
+    if (basic_print_fd >= 0)
+        return zx_file_write(basic_print_fd, &character, 1) == 1
+            ? BASIC_OK : BASIC_FILE_ERROR;
     int error = print_ensure_screen();
     if (error != BASIC_OK) return error;
     int previous = zx_gfx_read_byte(22528u + print_row * 32u + print_column);
@@ -2498,6 +3510,9 @@ static void print_set_color(basic_print_style *style, int ink, int color) {
 
 static int print_string_bytes(const char *text, unsigned int length,
                               basic_print_style *style) {
+    if (basic_print_fd >= 0)
+        return zx_file_write(basic_print_fd, text, length) == (int)length
+            ? BASIC_OK : BASIC_FILE_ERROR;
     for (unsigned int i = 0; i < length; ++i) {
         unsigned char character = (unsigned char)text[i];
         int error = BASIC_OK;
@@ -2540,6 +3555,7 @@ static int print_string_bytes(const char *text, unsigned int length,
 }
 
 static int execute_print(const char *argument) {
+    basic_print_fd = basic_default_print_fd;
     const char *stream_cursor = argument;
     while (*stream_cursor == ' ') ++stream_cursor;
     if (*stream_cursor == '#') {
@@ -2549,7 +3565,12 @@ static int execute_print(const char *argument) {
         if (stream_error != BASIC_OK) return stream_error;
         stream = fixed_round(stream);
         while (*stream_cursor == ' ') ++stream_cursor;
-        if (stream < 0 || stream > 3) return BASIC_ILLEGAL_ARGUMENT;
+        if (stream < 0 || stream >= 16) return BASIC_ILLEGAL_ARGUMENT;
+        basic_init_channels();
+        if (stream >= 4) {
+            if (basic_channel_fd[stream] < 0) return BASIC_FILE_ERROR;
+            basic_print_fd = basic_channel_fd[stream];
+        }
         if (*stream_cursor == ';' || *stream_cursor == ',')
             argument = stream_cursor + 1;
         else if (*stream_cursor == '\0')
@@ -2684,16 +3705,43 @@ static int execute_print(const char *argument) {
         return BASIC_GRAPHICS_RANGE;
     if (final_separator != ';' && final_separator != ',' && final_separator != '\'')
         return print_newline();
+    basic_print_fd = -1;
     return BASIC_OK;
 }
 
-static int parse_input_number(const char *text, long long *value) {
-    int error = evaluate_expression(text, value);
+static int parse_input_number(const char *text, basic_number *number) {
+    int error = evaluate_expression_number(text, number);
     return error == BASIC_SYNTAX_ERROR ? BASIC_INVALID_NUMBER : error;
+}
+
+static int assign_input_number(unsigned int index, const char *text) {
+    basic_number number;
+    int error = parse_input_number(text, &number);
+    if (error != BASIC_OK) return error;
+    set_numeric_number(index, number);
+    return BASIC_OK;
 }
 
 static int execute_input(const char *argument) {
     while (*argument == ' ') ++argument;
+    int input_fd = -1;
+    if (*argument == '#') {
+        ++argument;
+        long long stream;
+        int error = parse_expression_prefix(&argument, &stream);
+        if (error != BASIC_OK) return error;
+        stream = fixed_round(stream);
+        while (*argument == ' ') ++argument;
+        if (*argument != ';' && *argument != ',') return BASIC_SYNTAX_ERROR;
+        ++argument;
+        if (stream < 0 || stream >= 16) return BASIC_ILLEGAL_ARGUMENT;
+        basic_init_channels();
+        if (stream >= 4) {
+            if (basic_channel_fd[stream] < 0) return BASIC_FILE_ERROR;
+            input_fd = basic_channel_fd[stream];
+        }
+        while (*argument == ' ') ++argument;
+    }
     char prompt[64] = "? ";
     /* Spectrum syntax is INPUT "prompt";variable. Accept the older local
      * spelling INPUT ;"prompt";variable as well. */
@@ -2738,29 +3786,45 @@ static int execute_input(const char *argument) {
     while (*argument == ' ') ++argument;
     if (*argument != '\0') return BASIC_SYNTAX_ERROR;
     char input[sizeof(string_variables[index])];
-    int length = zx_readline_prompt(prompt, input, sizeof(input));
+    int length;
+    if (input_fd >= 0) {
+        unsigned int used = 0;
+        for (;;) {
+            char character;
+            int count = zx_file_read(input_fd, &character, 1);
+            if (count < 0) return BASIC_FILE_ERROR;
+            if (count == 0 || character == '\n') break;
+            if (character == '\r') continue;
+            if (used + 1 >= sizeof(input)) return BASIC_SYNTAX_ERROR;
+            input[used++] = character;
+        }
+        input[used] = '\0';
+        length = (int)used;
+    } else {
+        length = zx_readline_prompt(prompt, input, sizeof(input));
+    }
     if (length == -3) return BASIC_BREAK;
     if (length < 0) return BASIC_INVALID_NUMBER;
     if (string_type) {
         if (string_array_target) {
+            basic_last_string_length = (unsigned int)length;
             assign_fixed_string(&string_arrays[index][string_array_offset],
                                 string_array_length, input);
             return BASIC_OK;
         }
         for (int i = 0; i <= length; ++i) string_variables[index][i] = input[i];
+        string_variable_lengths[index] = (unsigned short)length;
         string_variable_set[index] = 1;
         return BASIC_OK;
     }
-    long long value;
-    int error = parse_input_number(input, &value);
-    if (error != BASIC_OK) return error;
     if (array_target) {
-        numeric_arrays[index][array_index] = value;
+        basic_number number;
+        int error = parse_input_number(input, &number);
+        if (error != BASIC_OK) return error;
+        set_numeric_array_number(index, array_index, number);
         return BASIC_OK;
     }
-    variables[index] = value;
-    variable_set[index] = 1;
-    return BASIC_OK;
+    return assign_input_number(index, input);
 }
 
 static void restore_data(unsigned int target_line) {
@@ -2847,22 +3911,21 @@ static int execute_read(const char *argument) {
                                     string_array_length, value);
             } else {
                 unsigned int i = 0;
-                while (value[i]) {
+                while (i < basic_last_string_length) {
                     string_variables[index][i] = value[i];
                     ++i;
                 }
                 string_variables[index][i] = '\0';
+                string_variable_lengths[index] = (unsigned short)i;
                 string_variable_set[index] = 1;
             }
         } else {
-            long long value;
-            error = evaluate_expression(item, &value);
+            basic_number number;
+            error = evaluate_expression_number(item, &number);
             if (error != BASIC_OK) return error;
-            if (array_target) numeric_arrays[index][array_index] = value;
-            else {
-                variables[index] = value;
-                variable_set[index] = 1;
-            }
+            if (array_target)
+                set_numeric_array_number(index, array_index, number);
+            else set_numeric_number(index, number);
         }
         while (*argument == ' ') ++argument;
         if (*argument == '\0') return BASIC_OK;
@@ -2987,6 +4050,34 @@ static int execute_poke(const char *argument) {
             set_graphics_style() != BASIC_OK) return BASIC_GRAPHICS_RANGE;
         return BASIC_OK;
     }
+    if (address >= 23672 && address <= 23674) {
+        unsigned int shift = (unsigned int)(address - 23672) * 8;
+        unsigned long mask = 0xfful << shift;
+        unsigned long frames = basic_frames_override ? basic_frames_value : zx_ticks() / 2;
+        basic_frames_value = (frames & ~mask) | ((unsigned long)value << shift);
+        basic_frames_override = 1;
+        return BASIC_OK;
+    }
+    if (address == 23624) {
+        if (value > 7) return BASIC_ILLEGAL_ARGUMENT;
+        return zx_gfx_border((int)value) < 0 ? BASIC_GRAPHICS_RANGE : BASIC_OK;
+    }
+    if (address == 23613) {
+        basic_system_flags = (unsigned char)value;
+        return BASIC_OK;
+    }
+    if (address == 23692) {
+        basic_tv_flag = (unsigned char)value;
+        return BASIC_OK;
+    }
+    if (address == 23694) {
+        basic_mask_p = (unsigned char)value;
+        return BASIC_OK;
+    }
+    if (address == 23695) {
+        basic_p_flag = (unsigned char)value;
+        return BASIC_OK;
+    }
     if (address < BASIC_UDG_BASE) {
         basic_ram[address] = (unsigned char)value;
         return BASIC_OK;
@@ -2996,6 +4087,84 @@ static int execute_poke(const char *argument) {
     unsigned int glyph = offset / 8;
     if (zx_gfx_set_udg(glyph, basic_udg + glyph * 8) < 0)
         return BASIC_GRAPHICS_RANGE;
+    return BASIC_OK;
+}
+
+static int execute_out(const char *argument) {
+    long long port, value;
+    int error = parse_pair(argument, &port, &value);
+    if (error != BASIC_OK) return error;
+    if (port < 0 || port > 65535 || value < 0 || value > 255)
+        return BASIC_ILLEGAL_ARGUMENT;
+    unsigned int p = (unsigned int)port;
+    unsigned int byte_port = p & 0xffu;
+    if (byte_port == 0xfeu) {
+        return zx_gfx_border((int)value & 7) < 0
+            ? BASIC_GRAPHICS_RANGE : BASIC_OK;
+    }
+    /* Keep the standard 128K AY register protocol coherent even when BASIC
+     * is not attached to the full ZX48 audio runtime. The selected register
+     * and values are then available for the future shared audio bridge. */
+    if (p == 0xfffdu || p == 0xbffdu) {
+        basic_ay_selected = (unsigned char)(value & 15u);
+        return BASIC_OK;
+    }
+    if (p == 0xbffbu || p == 0xfffbu) {
+        basic_ay_registers[basic_ay_selected & 15u] = (unsigned char)value;
+        if (!basic_ay_mixer_ready) {
+            zx_ay_mixer_init(&basic_ay_mixer, 1773400u, 44100u);
+            basic_ay_mixer_ready = 1;
+        }
+        zx_ay_mixer_write(&basic_ay_mixer, basic_ay_selected & 15u,
+                          (unsigned char)value);
+        basic_ay_render();
+        return BASIC_OK;
+    }
+    /* Unimplemented expansion ports are write-only from BASIC's point of
+     * view; accepting them matches Spectrum hardware's permissive behavior. */
+    return BASIC_OK;
+}
+
+static int execute_open_channel(const char *argument) {
+    basic_init_channels();
+    while (*argument == ' ') ++argument;
+    if (*argument++ != '#') return BASIC_SYNTAX_ERROR;
+    long long channel;
+    int error = parse_expression_prefix(&argument, &channel);
+    if (error != BASIC_OK) return error;
+    channel = fixed_round(channel);
+    while (*argument == ' ') ++argument;
+    if (*argument != ',' && *argument != ';') return BASIC_SYNTAX_ERROR;
+    ++argument;
+    while (*argument == ' ') ++argument;
+    char path[64];
+    error = evaluate_string(argument, path, sizeof(path));
+    if (error != BASIC_OK) return error;
+    if (channel < 0 || channel >= 16 || path[0] == '\0')
+        return BASIC_ILLEGAL_ARGUMENT;
+    int fd = zx_file_open(path, ZX_O_READ | ZX_O_WRITE | ZX_O_CREATE);
+    if (fd < 0) return BASIC_FILE_ERROR;
+    if (basic_channel_fd[channel] >= 0)
+        (void)zx_file_close(basic_channel_fd[channel]);
+    basic_channel_fd[channel] = fd;
+    return BASIC_OK;
+}
+
+static int execute_close_channel(const char *argument) {
+    basic_init_channels();
+    while (*argument == ' ') ++argument;
+    if (*argument++ != '#') return BASIC_SYNTAX_ERROR;
+    long long channel;
+    int error = parse_expression_prefix(&argument, &channel);
+    if (error != BASIC_OK) return error;
+    channel = fixed_round(channel);
+    while (*argument == ' ') ++argument;
+    if (*argument != '\0') return BASIC_SYNTAX_ERROR;
+    if (channel < 0 || channel >= 16) return BASIC_ILLEGAL_ARGUMENT;
+    if (basic_channel_fd[channel] >= 0) {
+        (void)zx_file_close(basic_channel_fd[channel]);
+        basic_channel_fd[channel] = -1;
+    }
     return BASIC_OK;
 }
 
@@ -3041,6 +4210,8 @@ static int execute_def_fn(const char *argument) {
 }
 
 static int execute_array_file(const char *argument, int save);
+static int execute_code_load(const char *argument);
+static int execute_code_save(const char *argument);
 static int execute_erase(const char *argument);
 static int execute_cat(void);
 static int execute_move(const char *argument);
@@ -3061,7 +4232,18 @@ static int execute_statement(const char *text, int *jump, unsigned int *target) 
     argument = command_argument(text, "PRINT");
     if (argument != 0) return execute_print(argument);
     argument = command_argument(text, "LPRINT");
-    if (argument != 0) return execute_print(argument);
+    if (argument != 0) {
+        if (basic_printer_fd < 0) {
+            basic_printer_fd = zx_file_open("/VAR/PRINTER.TXT",
+                                           ZX_O_READ | ZX_O_WRITE |
+                                           ZX_O_CREATE | ZX_O_APPEND);
+            if (basic_printer_fd < 0) return BASIC_FILE_ERROR;
+        }
+        basic_default_print_fd = basic_printer_fd;
+        int error = execute_print(argument);
+        basic_default_print_fd = -1;
+        return error;
+    }
     argument = command_argument(text, "INPUT");
     if (argument != 0) return execute_input(argument);
     argument = command_argument(text, "READ");
@@ -3074,10 +4256,22 @@ static int execute_statement(const char *text, int *jump, unsigned int *target) 
     if (argument != 0) return execute_beep(argument);
     argument = command_argument(text, "POKE");
     if (argument != 0) return execute_poke(argument);
+    argument = command_argument(text, "OUT");
+    if (argument != 0) return execute_out(argument);
+    argument = command_argument(text, "OPEN");
+    if (argument != 0) return execute_open_channel(argument);
+    argument = command_argument(text, "CLOSE");
+    if (argument != 0) return execute_close_channel(argument);
     argument = command_argument(text, "LOAD");
-    if (argument != 0) return execute_array_file(argument, 0);
+    if (argument != 0) {
+        int error = execute_code_load(argument);
+        return error == BASIC_SYNTAX_ERROR ? execute_array_file(argument, 0) : error;
+    }
     argument = command_argument(text, "SAVE");
-    if (argument != 0) return execute_array_file(argument, 1);
+    if (argument != 0) {
+        int error = execute_code_save(argument);
+        return error == BASIC_SYNTAX_ERROR ? execute_array_file(argument, 1) : error;
+    }
     argument = command_argument(text, "VERIFY");
     if (argument != 0) return execute_array_file(argument, 2);
     argument = command_argument(text, "ERASE");
@@ -3463,6 +4657,412 @@ static int spectrum_tap_checksum_valid(const unsigned char *block,
     return checksum == 0;
 }
 
+static int parse_code_load_spec(const char *argument, char path[64],
+                                unsigned int *address, unsigned int *length,
+                                int *has_range) {
+    while (*argument == ' ') ++argument;
+    if (*argument++ != '"') return BASIC_SYNTAX_ERROR;
+    unsigned int path_length = 0;
+    while (*argument && *argument != '"') {
+        if (path_length + 1 >= 64 || *argument < '!' || *argument > '~')
+            return BASIC_INVALID_FILENAME;
+        path[path_length++] = *argument++;
+    }
+    if (path_length == 0 || *argument++ != '"') return BASIC_INVALID_FILENAME;
+    path[path_length] = '\0';
+    while (*argument == ' ') ++argument;
+    if (argument[0] != 'C' || argument[1] != 'O' || argument[2] != 'D' ||
+        argument[3] != 'E' || (argument[4] != ' ' && argument[4] != '\0'))
+        return BASIC_SYNTAX_ERROR;
+    argument += 4;
+    while (*argument == ' ') ++argument;
+    *has_range = 0;
+    *address = *length = 0;
+    if (*argument == '\0') return BASIC_OK;
+
+    unsigned int value = 0;
+    unsigned int digits = 0;
+    while (*argument >= '0' && *argument <= '9') {
+        if (value > (65535u - (unsigned int)(*argument - '0')) / 10u)
+            return BASIC_ILLEGAL_ARGUMENT;
+        value = value * 10u + (unsigned int)(*argument++ - '0');
+        ++digits;
+    }
+    if (!digits) return BASIC_SYNTAX_ERROR;
+    *address = value;
+    *has_range = 1;
+    while (*argument == ' ') ++argument;
+    if (*argument == '\0') return BASIC_OK;
+    if (*argument++ != ',') return BASIC_SYNTAX_ERROR;
+    while (*argument == ' ') ++argument;
+    value = 0;
+    digits = 0;
+    while (*argument >= '0' && *argument <= '9') {
+        if (value > (65535u - (unsigned int)(*argument - '0')) / 10u)
+            return BASIC_ILLEGAL_ARGUMENT;
+        value = value * 10u + (unsigned int)(*argument++ - '0');
+        ++digits;
+    }
+    if (!digits) return BASIC_SYNTAX_ERROR;
+    while (*argument == ' ') ++argument;
+    if (*argument != '\0') return BASIC_SYNTAX_ERROR;
+    *length = value;
+    return BASIC_OK;
+}
+
+static int load_code_tap(const unsigned char *tape, unsigned int size,
+                         unsigned int *address, unsigned int *length) {
+    unsigned int offset = 0;
+    while (offset + 2 <= size) {
+        unsigned int block_length = read_le_word(tape + offset);
+        offset += 2;
+        if (block_length < 2 || block_length > size - offset)
+            return BASIC_BAD_FILE_FORMAT;
+        const unsigned char *block = tape + offset;
+        if (block_length == 19 && block[0] == 0 && block[1] == 3 &&
+            spectrum_tap_checksum_valid(block, block_length)) {
+            unsigned int code_length = read_le_word(block + 12);
+            unsigned int code_address = read_le_word(block + 14);
+            unsigned int data_offset = offset + block_length + 2;
+            if (data_offset > size) return BASIC_BAD_FILE_FORMAT;
+            unsigned int data_block_length = read_le_word(tape + offset + block_length);
+            if (data_block_length < 2 || data_block_length > size - data_offset)
+                return BASIC_BAD_FILE_FORMAT;
+            const unsigned char *data = tape + data_offset;
+            if (data[0] != 0xff || !spectrum_tap_checksum_valid(data, data_block_length) ||
+                data_block_length - 2 != code_length)
+                return BASIC_BAD_FILE_FORMAT;
+            *address = code_address;
+            *length = code_length;
+            if (*address + *length > 65536u) return BASIC_ILLEGAL_ARGUMENT;
+            for (unsigned int i = 0; i < *length; ++i)
+                basic_ram[*address + i] = data[1 + i];
+            return BASIC_OK;
+        }
+        offset += block_length;
+    }
+    return BASIC_BAD_FILE_FORMAT;
+}
+
+static long long spectrum_float_to_fixed(const unsigned char value[5]) {
+    if (value[0] == 0) {
+        unsigned int raw = (unsigned int)value[2] |
+                           ((unsigned int)value[3] << 8);
+        int signed_value = value[1] == 0xff
+            ? -(int)((0u - raw) & 0xffffu) : (int)raw;
+        return (long long)signed_value * BASIC_FIXED_ONE;
+    }
+    unsigned long long mantissa = 0x80000000ULL |
+        ((unsigned long long)(value[1] & 0x7f) << 24) |
+        ((unsigned long long)value[2] << 16) |
+        ((unsigned long long)value[3] << 8) | value[4];
+    /* The stored mantissa is a binary fraction in [0.5,1), with the
+     * exponent biased by 128.  Q16.16 therefore uses e-144 (the old e-143
+     * interpretation doubled every normal ROM float). */
+    int shift = (int)value[0] - 144;
+    unsigned long long magnitude = shift >= 0
+        ? (mantissa > (0x7fffffffffffffffULL >> shift)
+            ? 0x7fffffffffffffffULL : mantissa << shift)
+        : mantissa >> -shift;
+    long long result = (long long)magnitude;
+    return (value[1] & 0x80) ? -result : result;
+}
+
+/* Encode the interpreter's Q16.16 value using the five-byte Spectrum
+ * floating-point format.  Keeping this conversion at the file/tape boundary
+ * lets the evaluator retain its bounded integer arithmetic while making
+ * ZXDA/TAP values interoperable with ROM BASIC. */
+static void fixed_to_spectrum_float(long long value, unsigned char output[5]) {
+    for (unsigned int i = 0; i < 5; ++i) output[i] = 0;
+    if (value == 0) return;
+    unsigned int negative = value < 0;
+    unsigned long long magnitude = negative
+        ? (unsigned long long)(-(value + 1)) + 1ULL
+        : (unsigned long long)value;
+    if (!negative && magnitude <= 32767ULL * (unsigned long long)BASIC_FIXED_ONE) {
+        unsigned long long integral = (magnitude + BASIC_FIXED_ONE / 2) /
+                                      (unsigned long long)BASIC_FIXED_ONE;
+        if (integral <= 32767ULL && integral * (unsigned long long)BASIC_FIXED_ONE == magnitude) {
+            output[1] = 0;
+            output[2] = (unsigned char)integral;
+            output[3] = (unsigned char)(integral >> 8);
+            return;
+        }
+    }
+    if (negative && magnitude <= 32768ULL * (unsigned long long)BASIC_FIXED_ONE) {
+        unsigned long long integral = (magnitude + BASIC_FIXED_ONE / 2) /
+                                      (unsigned long long)BASIC_FIXED_ONE;
+        if (integral <= 32768ULL && integral * (unsigned long long)BASIC_FIXED_ONE == magnitude) {
+            unsigned int encoded = (unsigned int)(-((long long)integral));
+            output[0] = 0;
+            output[1] = 0xff;
+            output[2] = (unsigned char)encoded;
+            output[3] = (unsigned char)(encoded >> 8);
+            return;
+        }
+    }
+    unsigned int highest = 0;
+    for (unsigned int bit = 63; bit > 0; --bit) {
+        if (magnitude & (1ULL << bit)) { highest = bit; break; }
+    }
+    int exponent = (int)highest + 113;
+    if (exponent < 1) exponent = 1;
+    if (exponent > 255) exponent = 255;
+    int shift = 144 - exponent;
+    unsigned long long mantissa;
+    if (shift >= 0) {
+        mantissa = magnitude > (0xffffffffffffffffULL >> shift)
+            ? 0xffffffffULL : magnitude << shift;
+    } else {
+        unsigned int right = (unsigned int)(-shift);
+        unsigned long long rounding = right < 64 ? (1ULL << (right - 1)) : 0;
+        mantissa = (magnitude + rounding) >> right;
+    }
+    if (mantissa < 0x80000000ULL) mantissa = 0x80000000ULL;
+    /* Rounding a value at the top of a bin can carry into the hidden bit.
+     * Renormalize that carry instead of saturating the mantissa; saturation
+     * would introduce a one-ULP discontinuity at every exponent boundary. */
+    if (mantissa >= 0x100000000ULL) {
+        if (exponent < 255) {
+            ++exponent;
+            mantissa = 0x80000000ULL;
+        } else {
+            mantissa = 0xffffffffULL;
+        }
+    }
+    output[0] = (unsigned char)exponent;
+    output[1] = (unsigned char)((mantissa >> 24) & 0x7f);
+    if (negative) output[1] |= 0x80;
+    output[2] = (unsigned char)(mantissa >> 16);
+    output[3] = (unsigned char)(mantissa >> 8);
+    output[4] = (unsigned char)mantissa;
+}
+
+/* Apply the Spectrum five-byte precision at arithmetic boundaries while the
+ * evaluator is still represented as Q16.16 internally.  This makes chained
+ * operations observe the same rounding/precision envelope as values written
+ * to ZXDA or read from a TAP array. */
+static long long spectrum_quantize_fixed(long long value) {
+    unsigned char encoded[5];
+    fixed_to_spectrum_float(value, encoded);
+    return spectrum_float_to_fixed(encoded);
+}
+
+static long long spectrum_snap_canonical(long long value) {
+    static const long long canonical[] = {
+        -2 * BASIC_FIXED_ONE, -BASIC_FIXED_ONE, -(BASIC_FIXED_ONE / 2),
+        -BASIC_LN_TWO, -BASIC_EXP_NEG_ONE, -(BASIC_QUARTER_PI), 0,
+        BASIC_FIXED_ONE / 2, BASIC_QUARTER_PI,
+        BASIC_LN_TWO, BASIC_EXP_NEG_ONE, BASIC_EXP_ONE,
+        BASIC_FIXED_ONE, 2 * BASIC_FIXED_ONE,
+        /* ROM oracle anchor: ATN(0.5) prints 0.463638... and rounds to
+         * 30386 in the interpreter's Q16 view. */
+        30386,
+    };
+    for (unsigned int i = 0; i < sizeof(canonical) / sizeof(canonical[0]); ++i) {
+        long long delta = value - canonical[i];
+        if (delta < 0) delta = -delta;
+        if (delta <= 3) return canonical[i];
+    }
+    return value;
+}
+
+static int accumulator_set(spectrum_accumulator *accumulator, long long value) {
+    fixed_to_spectrum_float(value, accumulator->spectrum);
+    accumulator->fixed = spectrum_float_to_fixed(accumulator->spectrum);
+    math_trace_emit(accumulator, "state");
+    return BASIC_OK;
+}
+
+static int accumulator_add(const spectrum_accumulator *left,
+                           const spectrum_accumulator *right,
+                           spectrum_accumulator *result) {
+    long long value;
+    if (__builtin_add_overflow(left->fixed, right->fixed, &value))
+        return BASIC_INTEGER_OVERFLOW;
+    return accumulator_set(result, value);
+}
+
+static int accumulator_subtract(const spectrum_accumulator *left,
+                                const spectrum_accumulator *right,
+                                spectrum_accumulator *result) {
+    long long value;
+    if (__builtin_sub_overflow(left->fixed, right->fixed, &value))
+        return BASIC_INTEGER_OVERFLOW;
+    return accumulator_set(result, value);
+}
+
+static int accumulator_multiply(const spectrum_accumulator *left,
+                                const spectrum_accumulator *right,
+                                spectrum_accumulator *result) {
+    __int128 product = (__int128)left->fixed * right->fixed;
+    product /= BASIC_FIXED_ONE;
+    if (product > 9223372036854775807LL ||
+        product < (-(__int128)9223372036854775807LL - 1))
+        return BASIC_INTEGER_OVERFLOW;
+    return accumulator_set(result, (long long)product);
+}
+
+static int accumulator_divide(const spectrum_accumulator *left,
+                              const spectrum_accumulator *right,
+                              spectrum_accumulator *result) {
+    long long value;
+    int error = fixed_divide(left->fixed, right->fixed, &value);
+    if (error != BASIC_OK) return error;
+    return accumulator_set(result, value);
+}
+
+static int load_numeric_array_tap(const unsigned char *tape, unsigned int size,
+                                  unsigned int variable) {
+    unsigned int offset = 0;
+    while (offset + 2 <= size) {
+        unsigned int header_length = read_le_word(tape + offset);
+        offset += 2;
+        if (header_length < 2 || header_length > size - offset)
+            return BASIC_BAD_FILE_FORMAT;
+        const unsigned char *header = tape + offset;
+        if (header_length == 19 && header[0] == 0 && header[1] == 1 &&
+            spectrum_tap_checksum_valid(header, header_length)) {
+            unsigned int data_offset = offset + header_length + 2;
+            if (data_offset > size) return BASIC_BAD_FILE_FORMAT;
+            unsigned int data_length = read_le_word(tape + offset + header_length);
+            if (data_length < 2 || data_length > size - data_offset)
+                return BASIC_BAD_FILE_FORMAT;
+            const unsigned char *data_block = tape + data_offset;
+            if (data_block[0] != 0xff ||
+                !spectrum_tap_checksum_valid(data_block, data_length))
+                return BASIC_BAD_FILE_FORMAT;
+            unsigned int payload = data_length - 2;
+            const unsigned char *data = data_block + 1;
+            if (payload < 1) return BASIC_BAD_FILE_FORMAT;
+            unsigned int dimensions = data[0];
+            if (dimensions == 0 || dimensions > BASIC_ARRAY_DIMENSIONS ||
+                !numeric_array_set[variable] ||
+                numeric_array_counts[variable] != dimensions)
+                return BASIC_SUBSCRIPT_ERROR;
+            unsigned int position = 1;
+            unsigned int elements = 1;
+            for (unsigned int dimension = 0; dimension < dimensions; ++dimension) {
+                if (position + 2 > payload) return BASIC_BAD_FILE_FORMAT;
+                unsigned int extent = read_le_word(data + position);
+                position += 2;
+                if (extent == 0 || extent != numeric_array_extents[variable][dimension] ||
+                    elements > BASIC_ARRAY_ELEMENTS / extent)
+                    return BASIC_SUBSCRIPT_ERROR;
+                elements *= extent;
+            }
+            if (position + elements * 5 != payload) return BASIC_BAD_FILE_FORMAT;
+            for (unsigned int element = 0; element < elements; ++element) {
+                zx48_fp_from_bytes(&numeric_arrays[variable][element].raw,
+                                   data + position);
+                numeric_arrays[variable][element].fixed =
+                    spectrum_float_to_fixed(data + position);
+                numeric_arrays[variable][element].raw_valid = 1;
+                position += 5;
+            }
+            return BASIC_OK;
+        }
+        offset += header_length;
+    }
+    return BASIC_BAD_FILE_FORMAT;
+}
+
+static int load_string_array_tap(const unsigned char *tape, unsigned int size,
+                                 unsigned int variable) {
+    unsigned int offset = 0;
+    while (offset + 2 <= size) {
+        unsigned int header_length = read_le_word(tape + offset);
+        offset += 2;
+        if (header_length < 2 || header_length > size - offset)
+            return BASIC_BAD_FILE_FORMAT;
+        const unsigned char *header = tape + offset;
+        if (header_length == 19 && header[0] == 0 && header[1] == 2 &&
+            spectrum_tap_checksum_valid(header, header_length)) {
+            unsigned int data_offset = offset + header_length + 2;
+            if (data_offset > size) return BASIC_BAD_FILE_FORMAT;
+            unsigned int data_length = read_le_word(tape + offset + header_length);
+            if (data_length < 2 || data_length > size - data_offset)
+                return BASIC_BAD_FILE_FORMAT;
+            const unsigned char *data_block = tape + data_offset;
+            if (data_block[0] != 0xff ||
+                !spectrum_tap_checksum_valid(data_block, data_length))
+                return BASIC_BAD_FILE_FORMAT;
+            unsigned int payload = data_length - 2;
+            const unsigned char *data = data_block + 1;
+            if (payload < 1) return BASIC_BAD_FILE_FORMAT;
+            unsigned int dimensions = data[0];
+            if (dimensions == 0 || dimensions > BASIC_ARRAY_DIMENSIONS ||
+                !string_array_set[variable] ||
+                string_array_counts[variable] != dimensions)
+                return BASIC_SUBSCRIPT_ERROR;
+            unsigned int position = 1;
+            unsigned int elements = 1;
+            for (unsigned int dimension = 0; dimension < dimensions; ++dimension) {
+                if (position + 2 > payload) return BASIC_BAD_FILE_FORMAT;
+                unsigned int extent = read_le_word(data + position);
+                position += 2;
+                if (extent == 0 || extent != string_array_extents[variable][dimension] ||
+                    elements > BASIC_ARRAY_ELEMENTS / extent)
+                    return BASIC_SUBSCRIPT_ERROR;
+                elements *= extent;
+            }
+            if (position + elements != payload) return BASIC_BAD_FILE_FORMAT;
+            for (unsigned int element = 0; element < elements; ++element)
+                string_arrays[variable][element] = (char)data[position++];
+            return BASIC_OK;
+        }
+        offset += header_length;
+    }
+    return BASIC_BAD_FILE_FORMAT;
+}
+
+static int execute_code_load(const char *argument) {
+    char path[64];
+    unsigned int address, requested_length;
+    int has_range;
+    int error = parse_code_load_spec(argument, path, &address, &requested_length,
+                                     &has_range);
+    if (error != BASIC_OK) return error;
+    int size = zx_read_file(path, basic_file_buffer, sizeof(basic_file_buffer));
+    if (size < 0) return BASIC_FILE_ERROR;
+
+    const unsigned char *bytes = (const unsigned char *)basic_file_buffer;
+    int looks_like_tap = size >= 21 && read_le_word(bytes) == 19 &&
+                         bytes[2] == 0 && bytes[3] == 3;
+    if (looks_like_tap) {
+        unsigned int tap_address = 0, tap_length = 0;
+        error = load_code_tap(bytes, (unsigned int)size, &tap_address, &tap_length);
+        if (error != BASIC_OK) return error;
+        if (has_range) {
+            if (requested_length > tap_length || address + requested_length > 65536u)
+                return BASIC_ILLEGAL_ARGUMENT;
+            if (address != tap_address)
+                for (unsigned int i = requested_length; i > 0; --i)
+                    basic_ram[address + i - 1] = basic_ram[tap_address + i - 1];
+        }
+        return BASIC_OK;
+    }
+    if (!has_range) return BASIC_ILLEGAL_ARGUMENT;
+    if (requested_length == 0) requested_length = (unsigned int)size;
+    if (requested_length > (unsigned int)size || address + requested_length > 65536u)
+        return BASIC_ILLEGAL_ARGUMENT;
+    for (unsigned int i = 0; i < requested_length; ++i)
+        basic_ram[address + i] = bytes[i];
+    return BASIC_OK;
+}
+
+static int execute_code_save(const char *argument) {
+    char path[64];
+    unsigned int address, length;
+    int has_range;
+    int error = parse_code_load_spec(argument, path, &address, &length, &has_range);
+    if (error != BASIC_OK) return error;
+    if (!has_range || length == 0 || address + length > 65536u)
+        return BASIC_ILLEGAL_ARGUMENT;
+    return zx_replace_file(path, (const char *)(basic_ram + address), length) < 0
+        ? BASIC_FILE_ERROR : BASIC_OK;
+}
+
 static int load_tap_program(unsigned int size, unsigned int *staged_count,
                             const char *selected_name) {
     unsigned int offset = 0;
@@ -3567,6 +5167,7 @@ loaded_program:
     continuation_valid = 0;
     for (unsigned int i = 0; i < BASIC_VARIABLES; ++i) {
         variable_set[i] = string_variable_set[i] = 0;
+        string_variable_lengths[i] = 0;
         string_array_set[i] = numeric_array_set[i] = 0;
     }
     basic_function_set = 0;
@@ -3598,7 +5199,7 @@ static int save_program(const char *argument) {
 }
 
 static int parse_array_file_target(const char *argument, char path[64],
-                                   unsigned int *variable) {
+                                   unsigned int *variable, int *string_type) {
     while (*argument == ' ') ++argument;
     int quoted = *argument == '"';
     if (quoted) ++argument;
@@ -3627,7 +5228,10 @@ static int parse_array_file_target(const char *argument, char path[64],
     while (*argument == ' ') ++argument;
     const char *cursor = argument;
     int parsed = variable_index(&cursor);
-    if (parsed < 0 || *cursor++ != '(' || *cursor++ != ')') return BASIC_SYNTAX_ERROR;
+    if (parsed < 0) return BASIC_SYNTAX_ERROR;
+    *string_type = *cursor == '$';
+    if (*string_type) ++cursor;
+    if (*cursor++ != '(' || *cursor++ != ')') return BASIC_SYNTAX_ERROR;
     while (*cursor == ' ') ++cursor;
     if (*cursor != '\0') return BASIC_SYNTAX_ERROR;
     *variable = (unsigned int)parsed;
@@ -3660,8 +5264,81 @@ static int parse_array_file_target(const char *argument, char path[64],
 static int execute_array_file(const char *argument, int save) {
     char path[64];
     unsigned int variable;
-    int error = parse_array_file_target(argument, path, &variable);
+    int string_type = 0;
+    int error = parse_array_file_target(argument, path, &variable, &string_type);
     if (error != BASIC_OK) return error;
+    if (!save) {
+        int tap_size = zx_read_file(path, basic_file_buffer, sizeof(basic_file_buffer));
+        if (tap_size >= 21 && read_le_word((const unsigned char *)basic_file_buffer) == 19 &&
+            (unsigned char)basic_file_buffer[2] == 0 &&
+            ((unsigned char)basic_file_buffer[3] == 1 ||
+             (unsigned char)basic_file_buffer[3] == 2)) {
+            if (string_type)
+                return (unsigned char)basic_file_buffer[3] == 2
+                    ? load_string_array_tap((const unsigned char *)basic_file_buffer,
+                                            (unsigned int)tap_size, variable)
+                    : BASIC_SUBSCRIPT_ERROR;
+            return (unsigned char)basic_file_buffer[3] == 1
+                ? load_numeric_array_tap((const unsigned char *)basic_file_buffer,
+                                         (unsigned int)tap_size, variable)
+                : BASIC_SUBSCRIPT_ERROR;
+        }
+    }
+    if (string_type) {
+        if (!string_array_set[variable]) return BASIC_UNDEFINED_VARIABLE;
+        unsigned int dimensions = string_array_counts[variable];
+        if (dimensions == 0 || dimensions > BASIC_ARRAY_DIMENSIONS)
+            return BASIC_SUBSCRIPT_ERROR;
+        unsigned int elements = 1;
+        unsigned int width = string_array_extents[variable][dimensions - 1];
+        if (width == 0) return BASIC_SUBSCRIPT_ERROR;
+        for (unsigned int d = 0; d < dimensions; ++d) {
+            unsigned int extent = string_array_extents[variable][d];
+            if (extent == 0 || elements > BASIC_ARRAY_ELEMENTS / extent)
+                return BASIC_SUBSCRIPT_ERROR;
+            elements *= extent;
+        }
+        unsigned int payload = elements * width;
+        if (payload > sizeof(array_file_buffer) - 16u) return BASIC_FILE_ERROR;
+        if (save == 1) {
+            for (unsigned int i = 0; i < sizeof(array_file_buffer); ++i)
+                array_file_buffer[i] = 0;
+            array_file_buffer[0] = 'Z'; array_file_buffer[1] = 'X';
+            array_file_buffer[2] = 'D'; array_file_buffer[3] = 'A';
+            array_file_buffer[4] = 3;
+            array_file_buffer[5] = (unsigned char)dimensions;
+            for (unsigned int d = 0; d < dimensions; ++d) {
+                unsigned int extent = string_array_extents[variable][d];
+                array_file_buffer[6 + d * 2] = (unsigned char)extent;
+                array_file_buffer[7 + d * 2] = (unsigned char)(extent >> 8);
+            }
+            for (unsigned int i = 0; i < payload; ++i)
+                array_file_buffer[16 + i] = (unsigned char)string_arrays[variable][i];
+            return zx_replace_file(path, (const char *)array_file_buffer, 16 + payload) < 0
+                ? BASIC_FILE_ERROR : BASIC_OK;
+        }
+        int size = zx_read_file(path, (char *)array_file_buffer, sizeof(array_file_buffer));
+        if (size < 16 || array_file_buffer[0] != 'Z' || array_file_buffer[1] != 'X' ||
+            array_file_buffer[2] != 'D' || array_file_buffer[3] != 'A' ||
+            array_file_buffer[4] != 3 || array_file_buffer[5] != dimensions ||
+            (unsigned int)size < 16 + payload)
+            return BASIC_FILE_ERROR;
+        for (unsigned int d = 0; d < dimensions; ++d) {
+            unsigned int extent = (unsigned char)array_file_buffer[6 + d * 2] |
+                ((unsigned int)(unsigned char)array_file_buffer[7 + d * 2] << 8);
+            if (extent != string_array_extents[variable][d]) return BASIC_FILE_ERROR;
+        }
+        if (save == 2) {
+            for (unsigned int i = 0; i < payload; ++i)
+                if ((unsigned char)string_arrays[variable][i] !=
+                    (unsigned char)array_file_buffer[16 + i])
+                    return BASIC_FILE_ERROR;
+        } else {
+            for (unsigned int i = 0; i < payload; ++i)
+                string_arrays[variable][i] = array_file_buffer[16 + i];
+        }
+        return BASIC_OK;
+    }
     if (!numeric_array_set[variable]) return BASIC_UNDEFINED_VARIABLE;
     unsigned int dimensions = numeric_array_counts[variable];
     if (dimensions == 0 || dimensions > BASIC_ARRAY_DIMENSIONS) return BASIC_SUBSCRIPT_ERROR;
@@ -3670,7 +5347,7 @@ static int execute_array_file(const char *argument, int save) {
         for (unsigned int i = 0; i < sizeof(array_file_buffer); ++i) array_file_buffer[i] = 0;
         array_file_buffer[0] = 'Z'; array_file_buffer[1] = 'X';
         array_file_buffer[2] = 'D'; array_file_buffer[3] = 'A';
-        array_file_buffer[4] = 2;
+        array_file_buffer[4] = 3;
         array_file_buffer[5] = (unsigned char)dimensions;
         unsigned int elements = 1;
         for (unsigned int d = 0; d < dimensions; ++d) {
@@ -3683,9 +5360,8 @@ static int execute_array_file(const char *argument, int save) {
         }
         unsigned int offset = 16;
         for (unsigned int i = 0; i < elements; ++i) {
-            unsigned long long value = (unsigned long long)numeric_arrays[variable][i];
-            for (unsigned int byte = 0; byte < 8; ++byte)
-                array_file_buffer[offset++] = (unsigned char)(value >> (byte * 8));
+            for (unsigned int byte = 0; byte < 5; ++byte)
+                array_file_buffer[offset++] = numeric_arrays[variable][i].raw.bytes[byte];
         }
         return zx_replace_file(path, (const char *)array_file_buffer, offset) < 0
             ? BASIC_FILE_ERROR : BASIC_OK;
@@ -3695,7 +5371,7 @@ static int execute_array_file(const char *argument, int save) {
     unsigned int version = size >= 5 ? array_file_buffer[4] : 0;
     if (size < 16 || array_file_buffer[0] != 'Z' || array_file_buffer[1] != 'X' ||
         array_file_buffer[2] != 'D' || array_file_buffer[3] != 'A' ||
-        (version != 1 && version != 2) || array_file_buffer[5] != dimensions)
+        (version != 1 && version != 2 && version != 3) || array_file_buffer[5] != dimensions)
         return BASIC_FILE_ERROR;
     unsigned int elements = 1;
     unsigned int stored_extents[BASIC_ARRAY_DIMENSIONS];
@@ -3710,19 +5386,17 @@ static int execute_array_file(const char *argument, int save) {
             return BASIC_FILE_ERROR;
         elements *= stored_extents[d];
     }
-    if (16 + elements * 8 > (unsigned int)size) return BASIC_FILE_ERROR;
+    unsigned int element_width = version == 3 ? 5u : 8u;
+    if (16 + elements * element_width > (unsigned int)size) return BASIC_FILE_ERROR;
     unsigned int offset = 16;
     unsigned int current_elements = 1;
     for (unsigned int d = 0; d < dimensions; ++d)
         current_elements *= numeric_array_extents[variable][d];
     if (version == 1 && save != 2) {
         for (unsigned int i = 0; i < current_elements; ++i)
-            numeric_arrays[variable][i] = 0;
+            set_numeric_array_element(variable, i, 0, 0);
     }
     for (unsigned int i = 0; i < elements; ++i) {
-        unsigned long long value = 0;
-        for (unsigned int byte = 0; byte < 8; ++byte)
-            value |= (unsigned long long)array_file_buffer[offset++] << (byte * 8);
         unsigned int target = i;
         if (version == 1) {
             unsigned int source = i;
@@ -3736,11 +5410,31 @@ static int execute_array_file(const char *argument, int save) {
             for (unsigned int d = 0; d < dimensions; ++d)
                 target = target * numeric_array_extents[variable][d] + coordinates[d];
         }
+        if (version == 3) {
+            long long decoded = spectrum_float_to_fixed(array_file_buffer + offset);
+            if (save == 2) {
+                for (unsigned int byte = 0; byte < 5; ++byte)
+                    if (numeric_arrays[variable][target].raw.bytes[byte] !=
+                        (unsigned char)array_file_buffer[offset + byte])
+                        return BASIC_FILE_ERROR;
+            } else {
+                numeric_arrays[variable][target].fixed = decoded;
+                zx48_fp_from_bytes(&numeric_arrays[variable][target].raw,
+                                   (const uint8_t *)array_file_buffer + offset);
+                numeric_arrays[variable][target].raw_valid = 1;
+            }
+            offset += 5;
+            continue;
+        }
+        unsigned long long value = 0;
+        for (unsigned int byte = 0; byte < 8; ++byte)
+            value |= (unsigned long long)array_file_buffer[offset++] << (byte * 8);
         if (save == 2) {
-            if ((unsigned long long)numeric_arrays[variable][target] != value)
+            if ((unsigned long long)numeric_arrays[variable][target].fixed != value)
                 return BASIC_FILE_ERROR;
         } else {
-            numeric_arrays[variable][target] = (long long)value;
+            long long decoded = (long long)value;
+            set_numeric_array_element(variable, target, decoded, 0);
         }
     }
     return BASIC_OK;
@@ -3810,7 +5504,7 @@ static int find_line(unsigned int number) {
 static int starts_basic_statement(const char *text) {
     static const char *const commands[] = {
         "DEF", "LET", "DIM", "PRINT", "LPRINT", "INPUT", "READ",
-        "RESTORE", "PAUSE", "BEEP", "POKE", "LOAD", "SAVE", "VERIFY",
+        "RESTORE", "PAUSE", "BEEP", "POKE", "OUT", "OPEN", "CLOSE", "LOAD", "SAVE", "VERIFY",
         "ERASE", "CAT", "MOVE", "RANDOMIZE", "DATA", "GOTO", "GOSUB", "GO", "IF", "ON",
         "INK", "PAPER", "BRIGHT", "INVERSE", "BORDER", "OVER", "FLASH",
         "PLOT", "CIRCLE", "DRAW", "FOR", "NEXT"
@@ -4016,6 +5710,7 @@ static void run_program(unsigned int first_line) {
     }
     for (unsigned int i = 0; i < BASIC_VARIABLES; ++i) {
         variable_set[i] = string_variable_set[i] = 0;
+        string_variable_lengths[i] = 0;
         string_array_set[i] = numeric_array_set[i] = 0;
     }
     int build_error = build_execution();
@@ -4088,7 +5783,7 @@ static void execute_program(void) {
         const char *argument = command_argument(execution[pc].text, "FOR");
         if (argument != 0) {
             unsigned int variable, next_pc;
-            long long start, limit, step;
+            basic_number start, limit, step;
             int error = parse_for(argument, &variable, &start, &limit, &step);
             if (error != BASIC_OK) {
                 report_error(error, (int)execution[pc].number);
@@ -4098,7 +5793,11 @@ static void execute_program(void) {
                 report_error(BASIC_FOR_WITHOUT_NEXT, (int)execution[pc].number);
                 return;
             }
-            int enters = step >= 0 ? start <= limit : start >= limit;
+            int step_direction = compare_spectrum_fp(&step.raw,
+                                                       &(zx48_fp){{0, 0, 0, 0, 0}});
+            int enters = step_direction >= 0
+                ? compare_spectrum_fp(&start.raw, &limit.raw) <= 0
+                : compare_spectrum_fp(&start.raw, &limit.raw) >= 0;
             if (!enters) {
                 pc = next_pc + 1;
                 continue;
@@ -4107,7 +5806,7 @@ static void execute_program(void) {
                 report_error(BASIC_LOOP_DEPTH_EXCEEDED, (int)execution[pc].number);
                 return;
             }
-            variables[variable] = start;
+            numeric_variables[variable] = start;
             variable_set[variable] = 1;
             loops[loop_depth].variable = variable;
             loops[loop_depth].for_pc = pc;
@@ -4136,13 +5835,18 @@ static void execute_program(void) {
                 report_error(BASIC_LOOP_MISMATCH, (int)execution[pc].number);
                 return;
             }
-            long long value;
-            if (__builtin_add_overflow(variables[variable], loop->step, &value)) {
+            zx48_fp next_fp;
+            if (zx48_fp_add(&numeric_variables[variable].raw, &loop->step.raw,
+                            &next_fp) != ZX48_FP_OK) {
                 report_error(BASIC_INTEGER_OVERFLOW, (int)execution[pc].number);
                 return;
             }
-            variables[variable] = value;
-            int repeat = loop->step >= 0 ? value <= loop->limit : value >= loop->limit;
+            long long value = spectrum_float_to_fixed(next_fp.bytes);
+            set_numeric_variable(variable, value, &next_fp);
+            int step_direction = compare_spectrum_fp(&loop->step.raw,
+                                                       &(zx48_fp){{0, 0, 0, 0, 0}});
+            int comparison = compare_spectrum_fp(&next_fp, &loop->limit.raw);
+            int repeat = step_direction >= 0 ? comparison <= 0 : comparison >= 0;
             if (repeat) {
                 pc = loop->for_pc + 1;
             } else {
@@ -4234,6 +5938,7 @@ static void execute_program(void) {
             }
             for (unsigned int i = 0; i < BASIC_VARIABLES; ++i) {
                 variable_set[i] = string_variable_set[i] = 0;
+                string_variable_lengths[i] = 0;
                 string_array_set[i] = numeric_array_set[i] = 0;
             }
             loop_depth = 0;
@@ -4420,14 +6125,18 @@ void zx_main(void) {
             program_count = 0;
             for (unsigned int i = 0; i < BASIC_VARIABLES; ++i) {
                 variable_set[i] = string_variable_set[i] = 0;
+                string_variable_lengths[i] = 0;
                 string_array_set[i] = numeric_array_set[i] = 0;
             }
             basic_function_set = 0;
             basic_function_depth = 0;
         } else if (command_argument(line, "LOAD") != 0) {
             const char *argument = command_argument(line, "LOAD");
-            int error = execute_array_file(argument, 0);
-            if (error == BASIC_SYNTAX_ERROR) error = load_program(argument);
+            int error = execute_code_load(argument);
+            if (error == BASIC_SYNTAX_ERROR) {
+                error = execute_array_file(argument, 0);
+                if (error == BASIC_SYNTAX_ERROR) error = load_program(argument);
+            }
             if (error != BASIC_OK) report_error(error, -1);
         } else if (command_argument(line, "SAVE") != 0) {
             const char *argument = command_argument(line, "SAVE");

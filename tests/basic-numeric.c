@@ -16,6 +16,23 @@ static unsigned int test_spectrum_port, test_spectrum_value = 0xbf;
 static int test_gfx_ink, test_gfx_paper = 7, test_gfx_bright;
 static int (*test_inkey_hook)(void);
 static int (*test_break_hook)(void);
+static unsigned int math_trace_count;
+static unsigned int math_trace_operations;
+static unsigned int math_trace_phases;
+static FILE *math_trace_file;
+static void record_math_trace(unsigned int operation, const char *phase,
+                              unsigned int step, const char *kind,
+                              const unsigned char value[5]) {
+    if (operation >= 1 && operation <= 6)
+        math_trace_operations |= 1u << operation;
+    if (strcmp(phase, "range-reduction") == 0) math_trace_phases |= 1u;
+    if (strcmp(phase, "series") == 0) math_trace_phases |= 2u;
+    if (strcmp(phase, "exponent-scaling") == 0) math_trace_phases |= 4u;
+    if (math_trace_file)
+        fprintf(math_trace_file, "op=%02X phase=%s step=%u kind=%s value=%02X%02X%02X%02X%02X\n",
+                operation, phase, step, kind, value[0], value[1], value[2], value[3], value[4]);
+    ++math_trace_count;
+}
 int zx_inkey(void) { return test_inkey_hook ? test_inkey_hook() : test_inkey; }
 int zx_check_break(void) { return test_break_hook ? test_break_hook() : 0; }
 int zx_get_key(void) { return 0; }
@@ -23,6 +40,32 @@ int zx_put_char(int character) { (void)character; return 0; }
 unsigned long zx_ticks(void) { return 0; }
 int zx_write_file(const char *path, const char *buffer, zx_size_t length) {
     (void)path; (void)buffer; (void)length; return -1;
+}
+int zx_file_open(const char *path, unsigned int flags) {
+    (void)path; (void)flags; return -1;
+}
+int zx_file_close(int fd) { (void)fd; return 0; }
+int zx_file_read(int fd, void *buffer, unsigned int length) {
+    (void)fd; (void)buffer; (void)length; return -1;
+}
+int zx_file_write(int fd, const void *buffer, unsigned int length) {
+    (void)fd; (void)buffer; return (int)length;
+}
+int zx_pcm_write(const int16_t *samples, unsigned int count) {
+    (void)samples; return (int)count;
+}
+void zx_ay_mixer_init(zx_ay_mixer *mixer, uint32_t clock_hz,
+                      uint32_t sample_rate) {
+    memset(mixer, 0, sizeof(*mixer));
+    mixer->clock_hz = clock_hz;
+    mixer->sample_rate = sample_rate;
+}
+void zx_ay_mixer_write(zx_ay_mixer *mixer, uint8_t reg, uint8_t value) {
+    if (reg < 16) mixer->registers[reg] = value;
+}
+void zx_ay_mixer_render(zx_ay_mixer *mixer, int16_t *samples, uint32_t count) {
+    (void)mixer;
+    memset(samples, 0, count * sizeof(*samples));
 }
 static unsigned char saved_file[65536];
 static unsigned int saved_size;
@@ -157,6 +200,130 @@ static void expect_error(const char *expression, int expected_error) {
     }
 }
 
+static void verify_special_rom_display_fixtures(void) {
+    FILE *fixture = fopen("tests/data/zx48-special-rom-display.txt", "r");
+    if (!fixture) {
+        fputs("cannot open independent ZX48 special-function ROM fixtures\n", stderr);
+        exit(1);
+    }
+    char line[160], label[16], expression[80], printed[40];
+    unsigned int checked = 0;
+    while (fgets(line, sizeof(line), fixture)) {
+        if (line[0] == '#' || line[0] == '\n') continue;
+        if (sscanf(line, "%15[^|]|%79[^|]|%39s", label, expression, printed) != 3) {
+            fprintf(stderr, "malformed ZX48 ROM display fixture: %s", line);
+            fclose(fixture);
+            exit(1);
+        }
+        long long actual = 0;
+        int error = evaluate_expression(expression, &actual);
+        double rom_display = strtod(printed, 0);
+        long long expected = (long long)(rom_display * BASIC_FIXED_ONE + 0.5);
+        long long difference = actual > expected ? actual - expected : expected - actual;
+        if (error != BASIC_OK || difference > 1) {
+            fprintf(stderr, "ROM %s (%s printed %s): error=%d fixed=%lld expected=%lld\n",
+                    label, expression, printed, error, actual, expected);
+            fclose(fixture);
+            exit(1);
+        }
+        ++checked;
+    }
+    fclose(fixture);
+    if (checked != 7) {
+        fprintf(stderr, "expected 7 independent ZX48 special-function fixtures, got %u\n",
+                checked);
+        exit(1);
+    }
+}
+
+static void verify_dec_to_fp_rom_fixtures(void) {
+    FILE *fixture = fopen("tests/data/zx48-dec-to-fp-rom.txt", "r");
+    if (!fixture) {
+        fputs("cannot open raw ZX48 DEC_TO_FP ROM fixtures\n", stderr);
+        exit(1);
+    }
+    char line[160], literal[64], raw_text[64];
+    unsigned int checked = 0;
+    while (fgets(line, sizeof(line), fixture)) {
+        if (line[0] == '#' || line[0] == '\n') continue;
+        if (sscanf(line, "%63[^|]|%31[^\n]", literal, raw_text) != 2) {
+            fprintf(stderr, "malformed DEC_TO_FP ROM fixture: %s", line);
+            fclose(fixture);
+            exit(1);
+        }
+        unsigned int parts[5];
+        if (sscanf(raw_text, "%x %x %x %x %x", &parts[0], &parts[1],
+                   &parts[2], &parts[3], &parts[4]) != 5) {
+            fprintf(stderr, "malformed DEC_TO_FP bytes: %s\n", raw_text);
+            fclose(fixture);
+            exit(1);
+        }
+        unsigned char expected[5] = {
+            (unsigned char)parts[0], (unsigned char)parts[1],
+            (unsigned char)parts[2], (unsigned char)parts[3],
+            (unsigned char)parts[4]
+        };
+        long long ignored = 0;
+        int error = evaluate_expression(literal, &ignored);
+        if (error != BASIC_OK || !basic_last_numeric.raw_valid ||
+            memcmp(basic_last_numeric.raw.bytes, expected, 5) != 0) {
+            fprintf(stderr,
+                    "DEC_TO_FP ROM mismatch for %s: error=%d got %02X %02X %02X %02X %02X, want %02X %02X %02X %02X %02X\n",
+                    literal, error, basic_last_numeric.raw.bytes[0],
+                    basic_last_numeric.raw.bytes[1],
+                    basic_last_numeric.raw.bytes[2],
+                    basic_last_numeric.raw.bytes[3],
+                    basic_last_numeric.raw.bytes[4],
+                    expected[0], expected[1], expected[2], expected[3],
+                    expected[4]);
+            fclose(fixture);
+            exit(1);
+        }
+        ++checked;
+    }
+    fclose(fixture);
+    if (checked != 36) {
+        fprintf(stderr, "expected 36 raw DEC_TO_FP ROM fixtures, got %u\n",
+                checked);
+        exit(1);
+    }
+}
+
+static void expect_raw_math(const char *function,
+                            const unsigned char raw[5],
+                            int expected_error, long long expected) {
+    zx48_fp argument;
+    zx48_fp_from_bytes(&argument, raw);
+    long long value = 0;
+    int error = fixed_math_function_with_spectrum_argument(
+        function, spectrum_float_to_fixed(raw), &argument, &value);
+    long long difference = value > expected ? value - expected : expected - value;
+    if (error != expected_error ||
+        (expected_error == BASIC_OK && difference != 0)) {
+        fprintf(stderr, "%s raw=%02x%02x%02x%02x%02x: error=%d value=%lld "
+                "expected error=%d value=%lld\n", function,
+                raw[0], raw[1], raw[2], raw[3], raw[4], error, value,
+                expected_error, expected);
+        exit(1);
+    }
+}
+
+static void expect_spectrum_bytes(long long value,
+                                  const unsigned char expected[5]) {
+    unsigned char encoded[5];
+    fixed_to_spectrum_float(value, encoded);
+    if (memcmp(encoded, expected, sizeof(encoded)) != 0) {
+        fprintf(stderr, "Spectrum float encoding mismatch for %lld: "
+                "%02x %02x %02x %02x %02x\n", value,
+                encoded[0], encoded[1], encoded[2], encoded[3], encoded[4]);
+        exit(1);
+    }
+    if (spectrum_float_to_fixed(encoded) != spectrum_quantize_fixed(value)) {
+        fprintf(stderr, "Spectrum float round-trip mismatch for %lld\n", value);
+        exit(1);
+    }
+}
+
 static void check_spectrum_playfield(int graphics) {
     graphics_enabled = graphics;
     graphics_ink = 0;
@@ -196,7 +363,94 @@ static void check_spectrum_playfield(int graphics) {
     graphics_enabled = 0;
 }
 
+static void check_rom_accumulator_boundaries(void) {
+    const long long values[] = {
+        -3 * BASIC_FIXED_ONE / 2, -BASIC_FIXED_ONE / 3,
+        0, BASIC_FIXED_ONE / 7, BASIC_LN_TWO, 3 * BASIC_FIXED_ONE / 2
+    };
+    for (unsigned int i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+        spectrum_accumulator left, right, result;
+        if (accumulator_set(&left, values[i]) != BASIC_OK ||
+            accumulator_set(&right, values[(i + 1) % (sizeof(values) / sizeof(values[0]))]) != BASIC_OK ||
+            accumulator_add(&left, &right, &result) != BASIC_OK ||
+            result.fixed != spectrum_quantize_fixed(left.fixed + right.fixed) ||
+            accumulator_subtract(&left, &right, &result) != BASIC_OK ||
+            result.fixed != spectrum_quantize_fixed(left.fixed - right.fixed) ||
+            accumulator_multiply(&left, &right, &result) != BASIC_OK ||
+            result.fixed != spectrum_quantize_fixed((__int128)left.fixed * right.fixed /
+                                                    BASIC_FIXED_ONE)) {
+            fputs("ROM accumulator failed five-byte boundary rounding\n", stderr);
+            exit(1);
+        }
+    }
+}
+
 int main(void) {
+    const char *trace_path = getenv("ZX_BASIC_MATH_TRACE");
+    if (trace_path) math_trace_file = fopen(trace_path, "w");
+    if (trace_path && !math_trace_file) {
+        perror(trace_path);
+        return 1;
+    }
+    basic_set_math_trace_hook(record_math_trace);
+    const char *single_function = getenv("ZX_BASIC_MATH_ONLY");
+    if (single_function && *single_function) {
+        long long argument = BASIC_FIXED_ONE;
+        const char *argument_override = getenv("ZX_BASIC_MATH_ARG");
+        if (argument_override && *argument_override) {
+            char *end = 0;
+            argument = strtoll(argument_override, &end, 0);
+            if (!end || *end) {
+                fprintf(stderr, "invalid ZX_BASIC_MATH_ARG: %s\n", argument_override);
+                return 1;
+            }
+        } else if (strcmp(single_function, "SIN") == 0) argument = 0;
+        else if (strcmp(single_function, "COS") == 0) argument = BASIC_PI / 3;
+        else if (strcmp(single_function, "TAN") == 0) argument = BASIC_QUARTER_PI;
+        else if (strcmp(single_function, "ATN") == 0) argument = BASIC_FIXED_ONE / 2;
+        else if (strcmp(single_function, "LN") == 0) argument = 2 * BASIC_FIXED_ONE;
+        else if (strcmp(single_function, "EXP") == 0) argument = BASIC_FIXED_ONE;
+        else {
+            fprintf(stderr, "unknown single math function: %s\n", single_function);
+            return 1;
+        }
+        zx48_fp spectrum_argument;
+        const zx48_fp *spectrum_argument_pointer = 0;
+        const char *raw_override = getenv("ZX_BASIC_MATH_ARG_BYTES");
+        if (raw_override && *raw_override) {
+            if (strlen(raw_override) != 10) {
+                fprintf(stderr, "invalid ZX_BASIC_MATH_ARG_BYTES: %s\n", raw_override);
+                return 1;
+            }
+            for (unsigned int i = 0; i < 5; ++i) {
+                char pair[3] = {raw_override[i * 2], raw_override[i * 2 + 1], 0};
+                char *end = 0;
+                unsigned long byte = strtoul(pair, &end, 16);
+                if (!end || *end || byte > 0xff) {
+                    fprintf(stderr, "invalid ZX_BASIC_MATH_ARG_BYTES: %s\n", raw_override);
+                    return 1;
+                }
+                spectrum_argument.bytes[i] = (uint8_t)byte;
+            }
+            if (strcmp(single_function, "SIN") == 0 ||
+                strcmp(single_function, "COS") == 0 ||
+                strcmp(single_function, "TAN") == 0 ||
+                strcmp(single_function, "ATN") == 0 ||
+                strcmp(single_function, "LN") == 0 ||
+                strcmp(single_function, "EXP") == 0)
+                spectrum_argument_pointer = &spectrum_argument;
+        }
+        long long result;
+        if (fixed_math_function_with_spectrum_argument(
+                single_function, argument, spectrum_argument_pointer, &result) != BASIC_OK) {
+            fprintf(stderr, "single math function failed: %s\n", single_function);
+            return 1;
+        }
+        printf("%lld\n", result);
+        if (math_trace_file) fclose(math_trace_file);
+        return 0;
+    }
+    check_rom_accumulator_boundaries();
     basic_print_style style = {7, 0, 0, 0, 0, 0};
     char text[BASIC_STRING_LENGTH];
 
@@ -248,8 +502,8 @@ int main(void) {
     decoded_line[decoded_length] = '\0';
     if (strcmp(decoded_line, "LET J=INT (200+RND *1000)") != 0 ||
         execute_let(command_argument(decoded_line, "LET")) != BASIC_OK ||
-        fixed_round(variables['J' - 'A']) < 200 ||
-        fixed_round(variables['J' - 'A']) > 1199) {
+        fixed_round(numeric_variables['J' - 'A'].fixed) < 200 ||
+        fixed_round(numeric_variables['J' - 'A'].fixed) > 1199) {
         fprintf(stderr, "Spectrum lowercase numeric line decoded as [%s]\n",
                 decoded_line);
         return 1;
@@ -259,6 +513,67 @@ int main(void) {
         evaluate_string("STR$ (42)", text, sizeof(text)) != BASIC_OK ||
         strcmp(text, "42") != 0) {
         fprintf(stderr, "String function with token spacing failed: [%s]\n", text);
+        return 1;
+    }
+
+    /* Strings must retain embedded NUL bytes through every length-aware
+       operation, including concatenation, comparison, slicing and READ. */
+    int nul_error = evaluate_string("CHR$(65)+CHR$(0)+CHR$(66)", text, sizeof(text));
+    unsigned char nul_first[3] = {(unsigned char)text[0],
+                                  (unsigned char)text[1],
+                                  (unsigned char)text[2]};
+    unsigned int nul_first_length = basic_last_string_length;
+    long long nul_len = 0, nul_cmp = 0;
+    int nul_len_error = evaluate_expression("LEN(CHR$(65)+CHR$(0)+CHR$(66))", &nul_len);
+    int nul_cmp_error = evaluate_expression("(CHR$(65)+CHR$(0))=(CHR$(65)+CHR$(0))", &nul_cmp);
+    int nul_slice_error = evaluate_string("(CHR$(65)+CHR$(0)+CHR$(66))(2)", text, sizeof(text));
+    if (nul_error != BASIC_OK ||
+        nul_first_length != 3 || nul_first[0] != 65 || nul_first[1] != 0 ||
+        nul_first[2] != 66 ||
+        nul_len_error != BASIC_OK || nul_len != 3 * BASIC_FIXED_ONE ||
+        nul_cmp_error != BASIC_OK || nul_cmp != BASIC_FIXED_ONE ||
+        nul_slice_error != BASIC_OK ||
+        basic_last_string_length != 1 || (unsigned char)text[0] != 0) {
+        fprintf(stderr, "NUL detail: e=%d len=%d/%lld cmp=%d/%lld slice=%d last=%u bytes=%u,%u,%u\n",
+                nul_error, nul_len_error, nul_len, nul_cmp_error, nul_cmp,
+                nul_slice_error, basic_last_string_length,
+                (unsigned char)text[0], (unsigned char)text[1], (unsigned char)text[2]);
+        fputs("Length-aware NUL string operations failed\n", stderr);
+        return 1;
+    }
+    if (execute_let("A$=CHR$(65)+CHR$(0)+CHR$(66)") != BASIC_OK ||
+        evaluate_string("A$", text, sizeof(text)) != BASIC_OK ||
+        basic_last_string_length != 3 || (unsigned char)text[1] != 0) {
+        fputs("NUL string assignment failed\n", stderr);
+        return 1;
+    }
+    execution_count = 1;
+    execution[0].number = 10;
+    strcpy(execution[0].text, "DATA CHR$(65)+CHR$(0)+CHR$(66)");
+    data_line = data_offset = 0;
+    if (execute_read("B$") != BASIC_OK ||
+        evaluate_string("B$", text, sizeof(text)) != BASIC_OK ||
+        basic_last_string_length != 3 || (unsigned char)text[1] != 0) {
+        fputs("READ did not preserve an embedded NUL\n", stderr);
+        return 1;
+    }
+    int nul_dim_error = execute_dim("S$(2,3)");
+    int nul_array_let_error = execute_let("S$(0)=CHR$(65)+CHR$(0)+CHR$(66)");
+    int nul_save_error = execute_array_file("\"NULARR\" DATA S$()", 1);
+    if (nul_dim_error != BASIC_OK || nul_array_let_error != BASIC_OK ||
+        nul_save_error != BASIC_OK) {
+        fprintf(stderr, "NUL array detail: dim=%d let=%d save=%d\n",
+                nul_dim_error, nul_array_let_error, nul_save_error);
+        fputs("SAVE of a NUL-containing string array failed\n", stderr);
+        return 1;
+    }
+    test_file_data = saved_file;
+    test_file_size = saved_size;
+    if (execute_array_file("\"NULARR\" DATA S$()", 2) != BASIC_OK ||
+        execute_array_file("\"NULARR\" DATA S$()", 0) != BASIC_OK ||
+        evaluate_string("S$(0)", text, sizeof(text)) != BASIC_OK ||
+        basic_last_string_length != 3 || (unsigned char)text[1] != 0) {
+        fputs("VERIFY/LOAD of a NUL-containing string array failed\n", stderr);
         return 1;
     }
 
@@ -443,11 +758,469 @@ int main(void) {
     expect_number(".5E+1", 5 * BASIC_FIXED_ONE, 0);
     expect_number(".000000000000001E20", 100000 * BASIC_FIXED_ONE, 0);
     expect_number("1.234567890123456", 80909, 2);
+    expect_number("32767+0", 32767LL * BASIC_FIXED_ONE, 0);
+    expect_number("-32768+0", -32768LL * BASIC_FIXED_ONE, 0);
+    /* Decimal primaries and scalar arithmetic retain five-byte values across
+     * parser levels; fixed results remain the compatibility projection. */
+    expect_number("1.5+2.125", 237568, 2);
+    expect_number("1.5-2", -32768, 0);
+    expect_number("32767+1", 32768LL * BASIC_FIXED_ONE, 0);
+    expect_number("1.5+2.125-1", 172032, 2);
+    expect_number("1.5*2", 3LL * BASIC_FIXED_ONE, 0);
+    expect_number("1/2", BASIC_FIXED_ONE / 2, 0);
+    expect_number("300*300", 90000LL * BASIC_FIXED_ONE, 0);
+    expect_error("1/0", BASIC_DIVISION_BY_ZERO);
+    expect_number("1/3*3", BASIC_FIXED_ONE, 12);
+    {
+        long long decimal_fixed;
+        unsigned char q16_roundtrip[5];
+        static const unsigned char rom_tenth[5] =
+            {0x7d, 0x4c, 0xcc, 0xcc, 0xcc};
+        if (evaluate_expression("0.1", &decimal_fixed) != BASIC_OK) {
+            fputs("BASIC raw decimal literal parse failed\n", stderr);
+            return 1;
+        }
+        if (memcmp(basic_last_numeric.raw.bytes, rom_tenth,
+                   sizeof(rom_tenth)) != 0) {
+            fputs("BASIC DEC_TO_FP 0.1 bytes differ from ROM\n", stderr);
+            return 1;
+        }
+        fixed_to_spectrum_float(decimal_fixed, q16_roundtrip);
+        if (memcmp(basic_last_numeric.raw.bytes, q16_roundtrip,
+                   sizeof(q16_roundtrip)) == 0) {
+            fputs("BASIC decimal literal still passes through Q16.16\n", stderr);
+            return 1;
+        }
+    }
+    {
+        /* Additional decimal conversion checks from the DEC_TO_FP path:
+         * exact integer short/full boundary plus E-format scaling through
+         * the real ROM 1/10 result already captured by the DIV oracle. */
+        static const struct {
+            const char *expression;
+            unsigned char bytes[5];
+        } literal_cases[] = {
+            {"32767", {0x00, 0x00, 0xff, 0x7f, 0x00}},
+            {"32768", {0x00, 0x00, 0x00, 0x80, 0x00}},
+            {"65535", {0x00, 0x00, 0xff, 0xff, 0x00}},
+            {"65536", {0x91, 0x00, 0x00, 0x00, 0x00}},
+            {"1E-1",  {0x7d, 0x4c, 0xcc, 0xcc, 0xcc}},
+        };
+        long long ignored;
+        for (unsigned int i = 0;
+             i < sizeof(literal_cases) / sizeof(literal_cases[0]); ++i) {
+            if (evaluate_expression(literal_cases[i].expression, &ignored) !=
+                    BASIC_OK ||
+                memcmp(basic_last_numeric.raw.bytes, literal_cases[i].bytes,
+                       sizeof(literal_cases[i].bytes)) != 0) {
+                fprintf(stderr,
+                        "BASIC DEC_TO_FP bytes differ for %s: got %02X %02X %02X %02X %02X, want %02X %02X %02X %02X %02X\n",
+                        literal_cases[i].expression,
+                        basic_last_numeric.raw.bytes[0],
+                        basic_last_numeric.raw.bytes[1],
+                        basic_last_numeric.raw.bytes[2],
+                        basic_last_numeric.raw.bytes[3],
+                        basic_last_numeric.raw.bytes[4],
+                        literal_cases[i].bytes[0], literal_cases[i].bytes[1],
+                        literal_cases[i].bytes[2], literal_cases[i].bytes[3],
+                        literal_cases[i].bytes[4]);
+                return 1;
+            }
+        }
+    }
+    if (execute_let("A=1/3") != BASIC_OK) {
+        fputs("BASIC raw numeric variable assignment failed\n", stderr);
+        return 1;
+    }
+    {
+        static const unsigned char one_third[5] =
+            {0x7f, 0x2a, 0xaa, 0xaa, 0xaa};
+        if (memcmp(numeric_variables[0].raw.bytes, one_third, sizeof(one_third)) != 0) {
+            fputs("BASIC scalar variable lost raw ZX48 FP bytes\n", stderr);
+            return 1;
+        }
+    }
+    {
+        static const unsigned char one_third[5] =
+            {0x7f, 0x2a, 0xaa, 0xaa, 0xaa};
+        if (assign_input_number(1, "1/3") != BASIC_OK ||
+            memcmp(numeric_variables[1].raw.bytes, one_third,
+                   sizeof(one_third)) != 0) {
+            fputs("BASIC INPUT scalar dropped raw ZX48 FP bytes\n", stderr);
+            return 1;
+        }
+    }
+    expect_number("A*3", BASIC_FIXED_ONE - 1, 0);
+    /* FOR/NEXT carries the exact parsed bounds and step, and NEXT adds in
+     * ZX48 format. At this magnitude the fixed projection saturates, so the
+     * old fixed-only control comparison could not observe the increment. */
+    execution_count = 3;
+    execution[0].number = 10;
+    strcpy(execution[0].text, "FOR A=1E15 TO 1E15 STEP 1E8");
+    execution[1].number = 20;
+    strcpy(execution[1].text, "NEXT A");
+    execution[2].number = 30;
+    strcpy(execution[2].text, "END");
+    continuation_pc = continuation_steps = 0;
+    continuation_loop_depth = continuation_return_depth = 0;
+    continuation_valid = 0;
+    execute_program();
+    long long expected_fixed;
+    zx48_fp expected_raw;
+    if (continuation_valid ||
+        evaluate_expression("1E15+1E8", &expected_fixed) != BASIC_OK) {
+        fputs("BASIC raw FOR/NEXT failed to terminate at a large bound\n", stderr);
+        return 1;
+    }
+    expected_raw = basic_last_numeric.raw;
+    if (memcmp(numeric_variables[0].raw.bytes, expected_raw.bytes,
+               sizeof(expected_raw.bytes)) != 0) {
+        fputs("BASIC NEXT did not retain the raw ZX48 FP increment\n", stderr);
+        return 1;
+    }
+    {
+        static const unsigned char zero[5] = {0, 0, 0, 0, 0};
+        static const unsigned char one[5] = {0, 0, 1, 0, 0};
+        static const unsigned char negative_one[5] = {0, 0xff, 0xff, 0xff, 0};
+        static const unsigned char half[5] = {128, 0, 0, 0, 0};
+        static const unsigned char two[5] = {0, 0, 2, 0, 0};
+        expect_spectrum_bytes(0, zero);
+        expect_spectrum_bytes(BASIC_FIXED_ONE, one);
+        expect_spectrum_bytes(-BASIC_FIXED_ONE, negative_one);
+        expect_spectrum_bytes(BASIC_FIXED_ONE / 2, half);
+        expect_spectrum_bytes(2 * BASIC_FIXED_ONE, two);
+    }
     expect_number("2^0.5", 92682, 8);
     expect_number("9^0.5", 3 * BASIC_FIXED_ONE, 40);
     expect_number("2^-0.5", 46341, 8);
+    {
+        long long ignored, expected_fixed;
+        zx48_fp base, exponent, expected_raw;
+        if (evaluate_expression("2", &ignored) != BASIC_OK) return 1;
+        base = basic_last_numeric.raw;
+        if (evaluate_expression("1.000001", &ignored) != BASIC_OK) return 1;
+        exponent = basic_last_numeric.raw;
+        if (spectrum_power_fp(&base, &exponent, &expected_fixed,
+                              &expected_raw) != BASIC_OK ||
+            evaluate_expression("2^1.000001", &ignored) != BASIC_OK ||
+            memcmp(expected_raw.bytes, basic_last_numeric.raw.bytes, 5) != 0) {
+            fputs("fractional POWER classified exponent from fixed projection\n",
+                  stderr);
+            return 1;
+        }
+    }
     expect_error("(-2)^0.5", BASIC_ILLEGAL_ARGUMENT);
-    expect_error("0^-1", BASIC_DIVISION_BY_ZERO);
+    expect_error("0^-1", BASIC_INTEGER_OVERFLOW);
+    expect_number("0^0", BASIC_FIXED_ONE, 0);
+    expect_number("0^0.5", 0, 0);
+    expect_number("SQR(0)", 0, 0);
+    expect_number("SQR(2)", 92682, 8);
+    expect_number("SQR(9)", 3 * BASIC_FIXED_ONE, 40);
+    {
+        static const unsigned char decimal_half[5] =
+            {0x7f, 0x7f, 0xff, 0xff, 0xff};
+        long long ignored;
+        if (evaluate_expression("0.5", &ignored) != BASIC_OK ||
+            memcmp(basic_last_numeric.raw.bytes, decimal_half, 5) != 0) {
+            fputs("DEC_TO_FP lost the repeated 1/10 rounding for 0.5\n", stderr);
+            return 1;
+        }
+        if (evaluate_expression("2^0.5", &ignored) != BASIC_OK) return 1;
+        zx48_fp fractional_power = basic_last_numeric.raw;
+        if (evaluate_expression("SQR(2)", &ignored) != BASIC_OK ||
+            memcmp(fractional_power.bytes, basic_last_numeric.raw.bytes, 5) == 0) {
+            fputs("SQR did not use ROM's exact STK_HALF constant\n", stderr);
+            return 1;
+        }
+    }
+    expect_error("SQR(-1)", BASIC_ILLEGAL_ARGUMENT);
+    expect_number("ASN(0.5)", 34315, 4);
+    expect_number("ACS(0.5)", 68629, 4);
+    expect_number("ASN(1)", 102944, 4);
+    expect_number("ACS(-1)", 205887, 4);
+    verify_special_rom_display_fixtures();
+    verify_dec_to_fp_rom_fixtures();
+    {
+        long long ignored, powered;
+        zx48_fp base, square, expected;
+        if (evaluate_expression("1.1", &ignored) != BASIC_OK) return 1;
+        base = basic_last_numeric.raw;
+        if (zx48_fp_mul(&base, &base, &square) != ZX48_FP_OK ||
+            zx48_fp_mul(&base, &square, &expected) != ZX48_FP_OK ||
+            evaluate_expression("1.1^3", &powered) != BASIC_OK ||
+            memcmp(basic_last_numeric.raw.bytes, expected.bytes, 5) != 0) {
+            fputs("BASIC integer POWER did not preserve raw ZX48 FP operations\n", stderr);
+            return 1;
+        }
+        unsigned char projected[5];
+        fixed_to_spectrum_float(powered, projected);
+        if (memcmp(projected, expected.bytes, 5) == 0) {
+            fputs("BASIC integer POWER unexpectedly round-tripped through Q16.16\n",
+                  stderr);
+            return 1;
+        }
+    }
+    expect_number("0.1+0.2=0.3", BASIC_FIXED_ONE, 0);
+    expect_number("0.1+0.2<0.31", BASIC_FIXED_ONE, 0);
+    expect_number("1.5>=1.5", BASIC_FIXED_ONE, 0);
+    expect_number("1.5<>1.5001", BASIC_FIXED_ONE, 0);
+    expect_number("ABS(-1.5001)", 98311, 2);
+    expect_number("INT(-1.5001)", -2 * BASIC_FIXED_ONE, 0);
+    expect_number("SGN(-0.0001)", -BASIC_FIXED_ONE, 0);
+    expect_number("SQR(2)^2", 2 * BASIC_FIXED_ONE, 8);
+    expect_number("COS(0)", BASIC_FIXED_ONE, 2);
+    expect_number("SIN(PI/2)", BASIC_FIXED_ONE, 80);
+    expect_number("SIN(PI)", 0, 120);
+    expect_number("COS(PI)", -BASIC_FIXED_ONE, 120);
+    expect_number("SIN(-PI/2)", -BASIC_FIXED_ONE, 80);
+    expect_number("TAN(0)", 0, 2);
+    expect_number("SIN(PI*3/2)", -BASIC_FIXED_ONE, 100);
+    expect_number("COS(-PI)", -BASIC_FIXED_ONE, 120);
+    expect_number("ATN(100)", 102289, 220);
+    /* Chebyshev range-reduction endpoints: W=0, W≈1 and W≈-1. */
+    expect_number("EXP(0)", BASIC_FIXED_ONE, 0);
+    expect_number("EXP(0.693147)", 2 * BASIC_FIXED_ONE, 500);
+    expect_number("EXP(-0.693147)", BASIC_FIXED_ONE / 2, 260);
+    expect_number("LN(EXP(1))", BASIC_FIXED_ONE, 180);
+    expect_number("EXP(LN(2))", 2 * BASIC_FIXED_ONE, 220);
+    expect_number("SIN(PI/4)^2+COS(PI/4)^2", BASIC_FIXED_ONE, 180);
+    expect_number("TAN(PI/6)*COS(PI/6)", 32768, 220);
+    expect_number("LN(EXP(-2))", -2 * BASIC_FIXED_ONE, 260);
+    expect_number("EXP(LN(0.5))", BASIC_FIXED_ONE / 2, 220);
+    expect_number("LN(0.8)", -14639, 220);
+    expect_number("LN(1.6)", 30772, 220);
+    expect_number("ATN(-1)", -51472, 180);
+    expect_number("0.1<0.1000001", BASIC_FIXED_ONE, 0);
+    expect_number("0.1=0.1000001", 0, 0);
+    expect_number("1E15<2E15", BASIC_FIXED_ONE, 0);
+    {
+        /* Function results now remain five-byte values at the parser boundary.
+         * Their legacy Q16.16 result is deliberately retained for old callers. */
+        static const char *expressions[] = {
+            "SIN(0.1)", "COS(0.1)", "TAN(0.1)", "ATN(0.1)",
+            "LN(2)", "EXP(1)"
+        };
+        for (unsigned int i = 0;
+             i < sizeof(expressions) / sizeof(expressions[0]); ++i) {
+            long long fixed = 0;
+            if (evaluate_expression(expressions[i], &fixed) != BASIC_OK) {
+                fprintf(stderr, "raw parser function failed: %s\n", expressions[i]);
+                exit(1);
+            }
+            unsigned char roundtrip[5];
+            fixed_to_spectrum_float(fixed, roundtrip);
+            if (memcmp(roundtrip, basic_last_numeric.raw.bytes, 5) == 0) {
+                fprintf(stderr, "raw function result was projected to Q16.16: %s\n",
+                        expressions[i]);
+                exit(1);
+            }
+        }
+
+        /* A following scalar operation must consume the function's raw bytes,
+         * not re-encode its fixed compatibility projection. */
+        long long ignored = 0;
+        if (evaluate_expression("SIN(0.1)", &ignored) != BASIC_OK) exit(1);
+        zx48_fp raw_sine = basic_last_numeric.raw;
+        zx48_fp raw_three, expected_product;
+        zx48_fp_from_integer(3, &raw_three);
+        if (zx48_fp_mul(&raw_sine, &raw_three, &expected_product) != ZX48_FP_OK ||
+            evaluate_expression("SIN(0.1)*3", &ignored) != BASIC_OK ||
+            memcmp(expected_product.bytes, basic_last_numeric.raw.bytes, 5) != 0) {
+            fprintf(stderr, "parser did not preserve raw function output in product\n");
+            exit(1);
+        }
+    }
+    {
+        /* Verify that the raw ROM argument reaches LN/EXP unchanged, rather
+         * than only exercising their Q16.16 compatibility wrappers. */
+        zx48_fp raw_two, raw_one;
+        fixed_to_spectrum_float(2 * BASIC_FIXED_ONE, raw_two.bytes);
+        fixed_to_spectrum_float(BASIC_FIXED_ONE, raw_one.bytes);
+        long long raw_result = 0;
+        if (fixed_math_function_with_spectrum_argument("LN", 2 * BASIC_FIXED_ONE,
+                &raw_two, &raw_result) != BASIC_OK || raw_result != 45426) {
+            fprintf(stderr, "raw-FP LN(2) path mismatch: %lld\n", raw_result);
+            exit(1);
+        }
+        if (fixed_math_function_with_spectrum_argument("EXP", BASIC_FIXED_ONE,
+                &raw_one, &raw_result) != BASIC_OK || raw_result != 178145) {
+            fprintf(stderr, "raw-FP EXP(1) path mismatch: %lld\n", raw_result);
+            exit(1);
+        }
+        /* L36C5 explicitly performs RE-STACK before multiplying by 1/LN(2).
+         * Exercise that entry with the ROM short-integer representation too. */
+        zx48_fp raw_short_one = {{0, 0, 1, 0, 0}};
+        static const uint8_t expanded_one_bytes[5] = {0x81, 0, 0, 0, 0};
+        zx48_fp expanded_short;
+        zx48_fp_restack(&raw_short_one, &expanded_short);
+        if (memcmp(expanded_short.bytes, expanded_one_bytes, 5) != 0 ||
+            fixed_math_function_with_spectrum_argument("EXP", BASIC_FIXED_ONE,
+                &raw_short_one, &raw_result) != BASIC_OK || raw_result != 178145) {
+            fprintf(stderr, "raw short-FP EXP(1) RE-STACK path mismatch: %lld\n",
+                    raw_result);
+            exit(1);
+        }
+        zx48_fp raw_short_two = {{0, 0, 2, 0, 0}};
+        static const uint8_t expanded_two_bytes[5] = {0x82, 0, 0, 0, 0};
+        zx48_fp_restack(&raw_short_two, &expanded_short);
+        if (memcmp(expanded_short.bytes, expanded_two_bytes, 5) != 0) {
+            fprintf(stderr, "RE-STACK failed to expand short integer 2\n");
+            exit(1);
+        }
+        if (fixed_math_function_with_spectrum_argument("LN", 2 * BASIC_FIXED_ONE,
+                &raw_short_two, &raw_result) != BASIC_OK || raw_result != 45426) {
+            fprintf(stderr, "raw short-FP LN(2) RE-STACK path mismatch: %lld\n",
+                    raw_result);
+            exit(1);
+        }
+        zx48_fp raw_short_negative = {{0, 0xff, 0, 0x80, 0}};
+        static const uint8_t expanded_negative_bytes[5] = {0x90, 0x80, 0, 0, 0};
+        zx48_fp_restack(&raw_short_negative, &expanded_short);
+        if (memcmp(expanded_short.bytes, expanded_negative_bytes, 5) != 0) {
+            fprintf(stderr, "RE-STACK failed to expand short integer -32768\n");
+            exit(1);
+        }
+        /* -32768 is symmetric under sign-magnitude and two's-complement
+         * interpretations, so include asymmetric signs and the positive
+         * short boundary to verify the little-endian word decoding. */
+        static const struct {
+            zx48_fp short_value;
+            uint8_t full_value[5];
+            const char *label;
+        } restack_vectors[] = {
+            {{{0, 0xff, 0xff, 0xff, 0}}, {0x81, 0x80, 0, 0, 0}, "-1"},
+            {{{0, 0xff, 0xfe, 0xff, 0}}, {0x82, 0x80, 0, 0, 0}, "-2"},
+            {{{0, 0, 0xff, 0x7f, 0}}, {0x8f, 0x7f, 0xfe, 0, 0}, "32767"},
+            {{{0, 0, 0xff, 0xff, 0}}, {0x90, 0x7f, 0xff, 0, 0}, "65535"},
+        };
+        for (unsigned int i = 0;
+             i < sizeof(restack_vectors) / sizeof(restack_vectors[0]); ++i) {
+            zx48_fp_restack(&restack_vectors[i].short_value, &expanded_short);
+            if (memcmp(expanded_short.bytes, restack_vectors[i].full_value, 5) != 0) {
+                fprintf(stderr, "RE-STACK failed for short integer %s\n",
+                        restack_vectors[i].label);
+                exit(1);
+            }
+        }
+    }
+    expect_error("LN(0)", BASIC_ILLEGAL_ARGUMENT);
+    expect_error("LN(-1)", BASIC_ILLEGAL_ARGUMENT);
+    expect_error("ASN(1.0001)", BASIC_ILLEGAL_ARGUMENT);
+    expect_error("ACS(-1.0001)", BASIC_ILLEGAL_ARGUMENT);
+    /* The PI constant itself is still projected from the legacy Q16.16
+     * constant, but division and TAN now retain the parser's raw FP values. */
+    expect_number("TAN(PI/2)", 20639545672LL, 0);
+    {
+        static const struct {
+            const char *expression;
+            long long expected;
+            long long tolerance;
+        } spectrum_math_reference[] = {
+            {"SIN(PI/6)", 32768, 120},
+            {"COS(PI/3)", 32768, 120},
+            {"LN(2)", 45426, 180},
+            {"EXP(1)", 178145, 420},
+            {"ATN(1)", 51472, 180},
+        };
+        for (unsigned int i = 0;
+             i < sizeof(spectrum_math_reference) / sizeof(spectrum_math_reference[0]);
+             ++i)
+            expect_number(spectrum_math_reference[i].expression,
+                          spectrum_math_reference[i].expected,
+                          spectrum_math_reference[i].tolerance);
+    }
+    {
+        /* Exercise small, medium, and large magnitudes in the fixed-point
+         * evaluator. EXP has a wider tolerance because its bounded series
+         * intentionally favors a compact ROM-compatible implementation. */
+        static const struct {
+            const char *expression;
+            long long expected;
+            long long tolerance;
+        } range_math_reference[] = {
+            {"SIN(0.1)", 6543, 200},
+            {"SIN(2)", 59592, 200},
+            {"LN(0.5)", -45426, 220},
+            {"LN(10)", 150902, 220},
+            {"EXP(-1)", 24109, 800},
+            {"EXP(2)", 484249, 1600},
+            {"ATN(0.5)", 30386, 220},
+        };
+        for (unsigned int i = 0;
+             i < sizeof(range_math_reference) / sizeof(range_math_reference[0]);
+             ++i)
+            expect_number(range_math_reference[i].expression,
+                          range_math_reference[i].expected,
+                          range_math_reference[i].tolerance);
+    }
+    /* Values captured from the real 48.ROM oracle via the tokenized
+     * ROMMATH.TAP direct-loader path.  These are the ROM's printed decimal
+     * vectors quantized to BASIC_FIXED_ONE and kept as exact regression
+     * points for the compatibility evaluator. */
+    {
+        static const struct { const char *expression; long long expected; } rom_oracle[] = {
+            {"SIN(0)", 0}, {"SIN(PI/6)", 32768}, {"SIN(PI/2)", 65536},
+            {"COS(PI/3)", 32768}, {"COS(PI)", -65536}, {"TAN(PI/4)", 65536},
+            {"ATN(1)", 51472}, {"ATN(0.5)", 30386},
+            {"LN(2)", 45426}, {"LN(0.5)", -45426},
+            {"EXP(1)", 178145}, {"EXP(-1)", 24109},
+        };
+        for (unsigned int i = 0; i < sizeof(rom_oracle) / sizeof(rom_oracle[0]); ++i)
+            expect_number(rom_oracle[i].expression, rom_oracle[i].expected, 0);
+    }
+    /* Adjacent 48.ROM encodings across the documented branch thresholds:
+     * |argument|=1 in ATN, mantissa 0.8 in LN, integer reduction at LN(2)
+     * in EXP, and the SIN/COS fold boundary at PI/2. These exact values were
+     * entered through tokenized TAP numeric payloads in the QEMU ROM oracle. */
+    {
+        static const unsigned char pi2_below[5] =
+            {0x81, 0x49, 0x0f, 0xda, 0xa1};
+        static const unsigned char pi2_exact[5] =
+            {0x81, 0x49, 0x0f, 0xda, 0xa2};
+        static const unsigned char pi2_above[5] =
+            {0x81, 0x49, 0x0f, 0xda, 0xa3};
+        static const unsigned char atn_pos[5] =
+            {0x81, 0x00, 0x00, 0x00, 0x00};
+        static const unsigned char atn_pos_above[5] =
+            {0x81, 0x00, 0x00, 0x00, 0x01};
+        static const unsigned char atn_neg[5] =
+            {0x81, 0x80, 0x00, 0x00, 0x00};
+        static const unsigned char atn_neg_below[5] =
+            {0x81, 0x80, 0x00, 0x00, 0x01};
+        static const unsigned char ln_below[5] =
+            {0x80, 0x4c, 0xcc, 0xcc, 0xcc};
+        static const unsigned char ln_exact[5] =
+            {0x80, 0x4c, 0xcc, 0xcc, 0xcd};
+        static const unsigned char ln_above[5] =
+            {0x80, 0x4c, 0xcc, 0xcc, 0xce};
+        static const unsigned char exp_below[5] =
+            {0x80, 0x31, 0x72, 0x17, 0xf7};
+        static const unsigned char exp_exact[5] =
+            {0x80, 0x31, 0x72, 0x17, 0xf8};
+        static const unsigned char exp_above[5] =
+            {0x80, 0x31, 0x72, 0x17, 0xf9};
+        expect_raw_math("SIN", pi2_below, BASIC_OK, BASIC_FIXED_ONE);
+        expect_raw_math("SIN", pi2_exact, BASIC_OK, BASIC_FIXED_ONE);
+        expect_raw_math("SIN", pi2_above, BASIC_OK, BASIC_FIXED_ONE);
+        expect_raw_math("COS", pi2_below, BASIC_OK, 0);
+        expect_raw_math("COS", pi2_exact, BASIC_OK, 0);
+        expect_raw_math("COS", pi2_above, BASIC_OK, 0);
+        /* L37DA retains the raw ratio. The predecessor is finite; the exact
+         * pole and its successor take the ROM's Report 6 overflow path. */
+        expect_raw_math("TAN", pi2_below, BASIC_OK, 89596267757568LL);
+        expect_raw_math("TAN", pi2_exact, BASIC_INTEGER_OVERFLOW, 0);
+        expect_raw_math("TAN", pi2_above, BASIC_INTEGER_OVERFLOW, 0);
+        expect_raw_math("ATN", atn_pos, BASIC_OK, 51472);
+        expect_raw_math("ATN", atn_pos_above, BASIC_OK, 51472);
+        expect_raw_math("ATN", atn_neg, BASIC_OK, -51472);
+        expect_raw_math("ATN", atn_neg_below, BASIC_OK, -51472);
+        expect_raw_math("LN", ln_below, BASIC_OK, -14623);
+        expect_raw_math("LN", ln_exact, BASIC_OK, -14623);
+        expect_raw_math("LN", ln_above, BASIC_OK, -14623);
+        expect_raw_math("EXP", exp_below, BASIC_OK, 131072);
+        expect_raw_math("EXP", exp_exact, BASIC_OK, 131072);
+        expect_raw_math("EXP", exp_above, BASIC_OK, 131072);
+    }
     execution_count = 6;
     execution[0].number = 10;
     strcpy(execution[0].text, "GOSUB 100");
@@ -508,7 +1281,7 @@ int main(void) {
     strcpy(execution[4].text, "LET B=2");
     execution[5].number = 210;
     strcpy(execution[5].text, "RETURN");
-    variables['A' - 'A'] = 2 * BASIC_FIXED_ONE;
+    set_numeric_variable('A' - 'A', 2 * BASIC_FIXED_ONE, 0);
     variable_set['A' - 'A'] = 1;
     variable_set['B' - 'A'] = 0;
     continuation_pc = continuation_steps = 0;
@@ -516,9 +1289,9 @@ int main(void) {
     continuation_valid = 0;
     execute_program();
     if (!variable_set['B' - 'A'] ||
-        variables['B' - 'A'] != 2 * BASIC_FIXED_ONE) {
+        numeric_variables['B' - 'A'].fixed != 2 * BASIC_FIXED_ONE) {
         fprintf(stderr, "ON GO SUB executed the wrong branch: B=%lld\n",
-                variables['B' - 'A']);
+                numeric_variables['B' - 'A'].fixed);
         return 1;
     }
 
@@ -596,15 +1369,80 @@ int main(void) {
     }
     numeric_array_set[0]=1; numeric_array_counts[0]=1;
     numeric_array_extents[0][0]=2;
-    numeric_arrays[0][0]=42; numeric_arrays[0][1]=99;
-    if (execute_array_file("/HOME/NEW.DAT DATA A()",1)!=BASIC_OK || saved_size!=32) {
+    set_numeric_array_element(0,0,42,0); set_numeric_array_element(0,1,99,0);
+    if (execute_array_file("/HOME/NEW.DAT DATA A()",1)!=BASIC_OK || saved_size!=26 ||
+        saved_file[4] != 3) {
         fputs("BASIC atomic array save failed\n",stderr); return 1;
     }
     test_file_data=saved_file; test_file_size=saved_size;
-    numeric_arrays[0][0]=numeric_arrays[0][1]=0;
+    set_numeric_array_element(0,0,0,0); set_numeric_array_element(0,1,0,0);
     if (execute_array_file("/HOME/NEW.DAT DATA A()",0)!=BASIC_OK ||
-        numeric_arrays[0][0]!=42 || numeric_arrays[0][1]!=99) {
+        numeric_arrays[0][0].fixed!=42 || numeric_arrays[0][1].fixed!=99) {
         fputs("BASIC compact array reload failed\n",stderr); return 1;
+    }
+    set_numeric_array_element(0,0,46341,0);
+    set_numeric_array_element(0,1,205887,0);
+    if (execute_array_file("/HOME/NEW.DAT DATA A()",1)!=BASIC_OK ||
+        execute_array_file("/HOME/NEW.DAT DATA A()",2)!=BASIC_OK) {
+        fputs("BASIC Spectrum 5-byte numeric array round-trip failed\n",stderr);
+        return 1;
+    }
+    {
+        static const unsigned char one_third[5] =
+            {0x7f, 0x2a, 0xaa, 0xaa, 0xaa};
+        long long array_value;
+        if (execute_let("A(0)=1/3") != BASIC_OK ||
+            memcmp(numeric_arrays[0][0].raw.bytes, one_third, 5) != 0 ||
+            evaluate_expression("A(0)*3", &array_value) != BASIC_OK ||
+            memcmp(basic_last_numeric.raw.bytes, (const unsigned char[])
+                   {0x80, 0x7f, 0xff, 0, 0}, 5) != 0 ||
+            array_value != BASIC_FIXED_ONE - 1) {
+            fputs("BASIC numeric array expression lost raw ZX48 FP bytes\n", stderr);
+            return 1;
+        }
+        if (execute_array_file("/HOME/NEW.DAT DATA A()", 1) != BASIC_OK ||
+            memcmp(saved_file + 16, one_third, sizeof(one_third)) != 0) {
+            fputs("BASIC numeric array SAVE discarded raw ZX48 FP bytes\n", stderr);
+            return 1;
+        }
+        test_file_data = saved_file;
+        test_file_size = saved_size;
+        set_numeric_array_element(0, 0, 0, 0);
+        if (execute_array_file("/HOME/NEW.DAT DATA A()", 0) != BASIC_OK ||
+            memcmp(numeric_arrays[0][0].raw.bytes, one_third,
+                   sizeof(one_third)) != 0 ||
+            execute_array_file("/HOME/NEW.DAT DATA A()", 2) != BASIC_OK) {
+            fputs("BASIC numeric array LOAD/VERIFY lost raw ZX48 FP bytes\n", stderr);
+            return 1;
+        }
+    }
+    {
+        unsigned char one[5], half[5], minus_one[5], one_half[5];
+        unsigned char minus_32768[5], plus_32767[5];
+        fixed_to_spectrum_float(BASIC_FIXED_ONE, one);
+        fixed_to_spectrum_float(BASIC_FIXED_ONE / 2, half);
+        fixed_to_spectrum_float(-BASIC_FIXED_ONE, minus_one);
+        fixed_to_spectrum_float(3 * BASIC_FIXED_ONE / 2, one_half);
+        fixed_to_spectrum_float(-32768LL * BASIC_FIXED_ONE, minus_32768);
+        fixed_to_spectrum_float(32767LL * BASIC_FIXED_ONE, plus_32767);
+        if (one[0] != 0 || one[1] != 0 || one[2] != 1 || one[3] != 0 || one[4] != 0 ||
+            half[0] != 0x80 || half[1] != 0 || half[2] != 0 || half[3] != 0 || half[4] != 0 ||
+            minus_one[0] != 0 || minus_one[1] != 0xff || minus_one[2] != 0xff ||
+            minus_one[3] != 0xff || minus_one[4] != 0 ||
+            minus_32768[0] != 0 || minus_32768[1] != 0xff ||
+            minus_32768[2] != 0 || minus_32768[3] != 0x80 || minus_32768[4] != 0 ||
+            plus_32767[0] != 0 || plus_32767[1] != 0 ||
+            plus_32767[2] != 0xff || plus_32767[3] != 0x7f || plus_32767[4] != 0 ||
+            one_half[0] != 0x81 || one_half[1] != 0x40 || one_half[2] != 0 ||
+            one_half[3] != 0 || one_half[4] != 0 ||
+            spectrum_float_to_fixed(one) != BASIC_FIXED_ONE ||
+            spectrum_float_to_fixed(minus_one) != -BASIC_FIXED_ONE ||
+            spectrum_float_to_fixed(minus_32768) != -32768LL * BASIC_FIXED_ONE ||
+            spectrum_float_to_fixed(plus_32767) != 32767LL * BASIC_FIXED_ONE ||
+            spectrum_float_to_fixed(one_half) != 3 * BASIC_FIXED_ONE / 2) {
+            fputs("Spectrum 5-byte canonical 1.0/0.5 encoding mismatch\n", stderr);
+            return 1;
+        }
     }
     test_directory_count = 2;
     memset(test_directory, 0, sizeof(test_directory));
@@ -646,6 +1484,14 @@ int main(void) {
         fputs("BASIC MOVE failure was not reported\n", stderr);
         return 1;
     }
+    if (math_trace_count == 0 || math_trace_operations != 0x7eu ||
+        (math_trace_phases & 3u) != 3u || (math_trace_phases & 4u) == 0) {
+        fprintf(stderr, "ROM math checkpoint trace is incomplete: count=%u ops=%02x phases=%02x\n",
+                math_trace_count, math_trace_operations, math_trace_phases);
+        return 1;
+    }
+    basic_set_math_trace_hook(0);
+    if (math_trace_file) fclose(math_trace_file);
     puts("BASIC numeric expressions, screen attributes, INKEY$, SCREEN$, CAT/MOVE, atomic program/array SAVE OK");
     return 0;
 }

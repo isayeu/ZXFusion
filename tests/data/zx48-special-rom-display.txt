@@ -1,0 +1,9 @@
+# Independent display outputs captured from the shipped ZX48 48.ROM in QEMU.
+# Format: label|BASIC expression|ROM printed decimal
+Q1|SQR(2)|1.4142136
+N1|ASN(.5)|0.52359878
+C3|ACS(.5)|1.0471976
+P0|0^0|1
+P1|0^1|0
+P2|2^.5|1.4142136
+P3|1.1^3|1.331
