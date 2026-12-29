@@ -20,7 +20,7 @@
 #define MC_DISK_STATE_VERSION 1u
 
 typedef struct {
-    char path[64];
+    char path[256];
     zx_dir_entry entries[MC_MAX_ENTRIES];
     int count;
     int selected;
@@ -637,7 +637,7 @@ static int delete_directory_tree(const char *path, unsigned int depth) {
         int count = zx_list_directory(path, directory_entries, MC_MAX_ENTRIES);
         if (count < 0) return 0;
         if (count == 0) break;
-        char child[64];
+        char child[256];
         if (!make_child_path(child, path, directory_entries[0].name)) return 0;
         if (directory_entries[0].is_directory) {
             if (!delete_directory_tree(child, depth + 1u)) return 0;
@@ -672,7 +672,7 @@ static int directory_tree_size(const char *path, unsigned int depth,
         zx_dir_entry *entry = &directory_entries[index];
         copy_text(last, entry->name, sizeof(last));
         if (entry->is_directory) {
-            char child[64];
+            char child[256];
             if (!make_child_path(child, path, entry->name)) return 0;
             if (!directory_tree_size(child, depth + 1u, total)) return 0;
         } else {
@@ -700,7 +700,7 @@ static void show_item_information(const mc_panel *panel) {
     unsigned int value = entry->size;
     int size_known = 1;
     if (entry->is_directory) {
-        char path[64];
+        char path[256];
         value = 0;
         if (!make_child_path(path, panel->path, entry->name) ||
             !directory_tree_size(path, 0, &value)) size_known = 0;
@@ -796,7 +796,7 @@ static void show_file(const mc_panel *panel) {
     if (panel->count <= 0 || panel->selected >= panel->count) return;
     const zx_dir_entry *entry = &panel->entries[panel->selected];
     if (entry->is_directory) return;
-    char path[64];
+    char path[256];
     if (!make_child_path(path, panel->path, entry->name)) {
         set_status("PATH TOO LONG");
         return;
@@ -896,7 +896,7 @@ static void activate_selection(mc_panel *panel) {
         show_file(panel);
         return;
     }
-    char child[64];
+    char child[256];
     if (!make_child_path(child, panel->path, entry->name)) {
         set_status("PATH TOO LONG");
         return;
@@ -918,7 +918,7 @@ static int selected_path(char result[64], const mc_panel *panel) {
 }
 
 static void run_elf(const mc_panel *panel) {
-    char path[64];
+    char path[256];
     if (!selected_path(path, panel)) {
         set_status("PATH TOO LONG");
         return;
@@ -1065,7 +1065,7 @@ static int is_loadable_basic_file(const zx_dir_entry *entry) {
 }
 
 static void open_basic(const mc_panel *panel) {
-    char path[64];
+    char path[256];
     if (panel->selected < 0 || panel->selected >= panel->count ||
         panel->entries[panel->selected].is_directory ||
         !is_loadable_basic_file(&panel->entries[panel->selected]) ||
@@ -1085,7 +1085,7 @@ static void open_basic(const mc_panel *panel) {
 }
 
 static void open_spectrum_file(const mc_panel *panel) {
-    char path[64];
+    char path[256];
     if (!selected_path(path, panel) ||
         (!is_snapshot_file(&panel->entries[panel->selected]) &&
          !is_screen_file(&panel->entries[panel->selected]) &&
@@ -1124,7 +1124,7 @@ static void open_spectrum_file(const mc_panel *panel) {
 }
 
 static void open_playwav(const mc_panel *panel) {
-    char path[64];
+    char path[256];
     if (panel->selected < 0 || panel->selected >= panel->count ||
         panel->entries[panel->selected].is_directory ||
         (!is_wav_file(&panel->entries[panel->selected]) &&
@@ -1157,7 +1157,7 @@ static void copy_or_move(int move) {
     if (marked_total != 0) {
         for (int i = 0; i < source_panel->count; ++i) {
             if (!marked[active_panel][i]) continue;
-            char source[64], destination[64];
+            char source[256], destination[64];
             if (source_panel->entries[i].is_directory ||
                 !make_child_path(source, source_panel->path, source_panel->entries[i].name) ||
                 !make_child_path(destination, target_panel->path, source_panel->entries[i].name)) {
@@ -1168,7 +1168,7 @@ static void copy_or_move(int move) {
                          target_panel, &completed, &failed, &skipped);
         }
     } else {
-        char source[64], destination[64];
+        char source[256], destination[64];
         if (!selected_path(source, source_panel) ||
             !make_child_path(destination, target_panel->path,
                              source_panel->entries[source_panel->selected].name)) {
@@ -1243,7 +1243,7 @@ static void rename_selection(mc_panel *panel) {
         return;
     }
     const zx_dir_entry *entry = &panel->entries[panel->selected];
-    char source[64], destination[64], name[13];
+    char source[256], destination[64], name[13];
     if (!make_child_path(source, panel->path, entry->name)) {
         set_status("PATH TOO LONG");
         return;
@@ -1277,7 +1277,7 @@ static void delete_selection(mc_panel *panel) {
     }
     const zx_dir_entry *entry = &panel->entries[panel->selected];
     int was_directory = entry->is_directory;
-    char path[64];
+    char path[256];
     if (!make_child_path(path, panel->path, entry->name)) {
         set_status("PATH TOO LONG");
         return;
@@ -1310,7 +1310,7 @@ static void delete_selection(mc_panel *panel) {
 #define EDIT_TAB_WIDTH 8
 
 typedef struct {
-    char path[64];
+    char path[256];
     char message[EDIT_WIDTH + 1];
     char search[64];
     unsigned int length;
@@ -1374,11 +1374,11 @@ static int edit_path_is_basic(const char *path) {
     return 1;
 }
 
-static int edit_parent_directory(const char *path, char result[64]) {
+static int edit_parent_directory(const char *path, char result[256]) {
     unsigned int length = text_length(path);
     while (length > 1 && path[length - 1] != '/') --length;
     if (length > 1) --length;
-    if (length >= 64) return 0;
+    if (length >= 256) return 0;
     for (unsigned int i = 0; i < length; ++i) result[i] = path[i];
     result[length] = '\0';
     return 1;
@@ -2013,7 +2013,7 @@ static int edit_save_as(void) {
         edit_message("SAVE AS CANCELLED");
         return 0;
     }
-    char parent[64], path[64];
+    char parent[256], path[64];
     if (!edit_parent_directory(editor.path, parent) ||
         !make_child_path(path, parent, name)) {
         edit_message("PATH TOO LONG");
@@ -2553,7 +2553,7 @@ static int edit_selected_file(mc_panel *panel) {
         set_status("BINARY FILE - USE F3 OR ENTER");
         return -1;
     }
-    char path[64];
+    char path[256];
     if (!selected_path(path, panel)) {
         set_status("PATH TOO LONG");
         return -1;

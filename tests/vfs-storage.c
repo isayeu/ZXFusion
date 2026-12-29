@@ -25,6 +25,17 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 3; ++i) { disks[i] = fopen(argv[i+1], "r+b"); assert(disks[i]); }
     assert(vfs_init() && vfs_home_available() && vfs_vdisk_available());
     assert(vfs_create_directory("/HOME/VFSCHECK"));
+    /* Long UTF-8 name regression: create, folded lookup, rename, copy, delete. */
+    const char *long_name = "/HOME/VFSCHECK/Отчёт-архив-2026-Очень-Длинное-Имя.bin";
+    int lfd = vfs_open(21, long_name, ZX_O_READ | ZX_O_WRITE | ZX_O_CREATE | ZX_O_TRUNC);
+    assert(lfd >= 3);
+    assert(vfs_write(21, lfd, "lfn", 3) == 3 && vfs_close(21, lfd) == 0);
+    assert(vfs_file_size("/HOME/VFSCHECK/Отчёт-архив-2026-Очень-Длинное-Имя.BIN", &(zx_u32){0}));
+    const char *renamed = "/HOME/VFSCHECK/Переименованный-файл-с-длинным-именем.dat";
+    assert(vfs_rename_path(long_name, renamed));
+    const char *copied = "/HOME/VFSCHECK/Копия-длинного-файла-2026.dat";
+    assert(vfs_copy_file(renamed, copied));
+    assert(vfs_delete_path(renamed) && vfs_delete_path(copied));
     const char *path = "/HOME/VFSCHECK/LARGE.BIN";
     unsigned char data[4096], out[4096];
     int fd = vfs_open(11, path, ZX_O_READ | ZX_O_WRITE | ZX_O_CREATE);

@@ -1,7 +1,7 @@
 #include "zxos.h"
 
 #define USHELL_LINE_MAX 96
-#define USHELL_PATH_MAX 64
+#define USHELL_PATH_MAX 256
 #define USHELL_DIR_MAX 512
 #define USHELL_TRANSCRIPT_MAX 4096
 

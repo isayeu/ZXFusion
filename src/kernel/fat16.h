@@ -3,6 +3,9 @@
 
 #include "../boot/bootinfo.h"
 
+#define ZX_PATH_MAX 256u
+#define ZX_NAME_MAX 256u
+
 int fat16_init(void);
 int fat16_select_volume(unsigned int disk);
 int fat16_file_size(const char *path, zx_u32 *size);

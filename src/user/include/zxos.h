@@ -5,6 +5,8 @@
 
 #include "../../abi/syscall.h"
 
+#define ZX_PATH_MAX 256u
+
 #define ZX_CONSOLE_PRINT_OVER 0x0100u
 #define ZX_CONSOLE_PRINT_FLASH 0x0200u
 

@@ -57,7 +57,7 @@ silently switching to a different HOME. Mount roots cannot be removed or renamed
 is its first driver, accessed through an operation table. Ordinary native apps
 may open writable handles under `/HOME`; SSHD retains its existing system-file
 policy. Host-key and password files remain unavailable through generic handles.
-Paths currently fit in 64 bytes including the terminator.
+Paths accept up to 256 bytes including the terminator across VFS, shell, ZXFM and SSH. FAT16 mutation operations create the complete UTF-16 LFN chain (with checksum and generated 8.3 alias), and lookup preserves Unicode normalization and case-folding. Long-name create, lookup, rename, copy and delete are covered by `make test-vfs-storage`.
 File handles are closed when the owning process is reaped. Concurrent readers
 are supported; a writer exclusively opens a path. Replacement, deletion and
 renaming of open paths (or their parent directories) are rejected.

@@ -106,10 +106,10 @@ static unsigned char scp_target_is_directory[CHANNEL_LIMIT];
 static unsigned char scp_write_failed[CHANNEL_LIMIT];
 static unsigned char scp_recursive[CHANNEL_LIMIT];
 static unsigned int scp_dir_depth[CHANNEL_LIMIT];
-static char scp_dir_stack[CHANNEL_LIMIT][SCP_MAX_DEPTH][64];
+static char scp_dir_stack[CHANNEL_LIMIT][SCP_MAX_DEPTH][256];
 static unsigned int scp_dir_pos[CHANNEL_LIMIT][SCP_MAX_DEPTH];
-static char scp_path[CHANNEL_LIMIT][64];
-static char scp_name[CHANNEL_LIMIT][64];
+static char scp_path[CHANNEL_LIMIT][256];
+static char scp_name[CHANNEL_LIMIT][256];
 static int scp_fd[CHANNEL_LIMIT];
 static unsigned long long scp_size[CHANNEL_LIMIT];
 static unsigned long long scp_remaining[CHANNEL_LIMIT];
@@ -134,7 +134,7 @@ static unsigned char sftp_file_append[CHANNEL_LIMIT];
 static int sftp_file_fd[CHANNEL_LIMIT];
 static unsigned int sftp_file_flags[CHANNEL_LIMIT];
 static unsigned char sftp_file_metadata_flags[CHANNEL_LIMIT];
-static char sftp_file_path[CHANNEL_LIMIT][64];
+static char sftp_file_path[CHANNEL_LIMIT][256];
 static unsigned int sftp_file_size[CHANNEL_LIMIT], sftp_file_mode[CHANNEL_LIMIT];
 static unsigned int sftp_file_atime[CHANNEL_LIMIT], sftp_file_mtime[CHANNEL_LIMIT];
 static unsigned int sftp_dir_count[CHANNEL_LIMIT];
@@ -171,7 +171,7 @@ static unsigned char auth_public_keys[SSH_AUTHORIZED_KEY_LIMIT][32];
 static unsigned int auth_public_key_count;
 static unsigned char command_line[CHANNEL_LIMIT][256];
 static unsigned int command_length[CHANNEL_LIMIT];
-static char session_cwd[CHANNEL_LIMIT][64];
+static char session_cwd[CHANNEL_LIMIT][256];
 static unsigned char session_file[CHANNEL_LIMIT][SSH_SESSION_TEXT_MAX];
 static unsigned char session_env_count[CHANNEL_LIMIT];
 static char session_env_name[CHANNEL_LIMIT][SSH_SESSION_ENV_LIMIT][SSH_SESSION_ENV_NAME_MAX + 1];
@@ -195,7 +195,7 @@ static int launch_session_program(unsigned int slot, const char *path,
     unsigned int output_length[CLIENT_LIMIT], zx_hmac_drbg_ctx random[CLIENT_LIMIT],
     int interactive);
 static int resolve_session_program(const unsigned char *command, unsigned int length,
-                                   char path[64]);
+                                   char path[256]);
 
 static unsigned int bounded_length(const char *text, unsigned int capacity)
 {
@@ -479,16 +479,16 @@ static int copy_path_part(char *output, unsigned int *length,
                           const char *input, unsigned int input_length)
 {
     for (unsigned int i = 0; i < input_length; ++i) {
-        if (*length >= 127) return 0;
+        if (*length >= 255) return 0;
         output[(*length)++] = input[i];
     }
     return 1;
 }
 
 static int session_path(unsigned int slot, const char *argument,
-                        unsigned int argument_length, char result[64])
+                        unsigned int argument_length, char result[256])
 {
-    char combined[128];
+    char combined[256];
     unsigned int length = 0;
     while (argument_length && *argument == ' ') { ++argument; --argument_length; }
     if (argument_length >= 2 && argument[0] == '"' &&
@@ -499,10 +499,13 @@ static int session_path(unsigned int slot, const char *argument,
     if (argument_length && argument[0] == '/') {
         if (!copy_path_part(combined, &length, argument, argument_length)) return 0;
     } else {
-        unsigned int cwd_length = bounded_length(session_cwd[channel_index(slot)], 64);
+        unsigned int cwd_length = bounded_length(session_cwd[channel_index(slot)], 256);
         if (!cwd_length || !copy_path_part(combined, &length,
                 session_cwd[channel_index(slot)], cwd_length)) return 0;
-        if (length > 1 && combined[length - 1] != '/') combined[length++] = '/';
+        if (length > 1 && combined[length - 1] != '/') {
+            if (length >= sizeof(combined) - 1) return 0;
+            combined[length++] = '/';
+        }
         if (!copy_path_part(combined, &length, argument, argument_length)) return 0;
     }
     combined[length] = 0;
@@ -525,10 +528,10 @@ static int session_path(unsigned int slot, const char *argument,
             continue;
         }
         if (output_length > 1) {
-            if (output_length >= 63) return 0;
+            if (output_length >= 255) return 0;
             result[output_length++] = '/';
         }
-        if (part_length > 63 - output_length) return 0;
+        if (part_length > 255 - output_length) return 0;
         for (unsigned int j = 0; j < part_length; ++j)
             result[output_length++] = combined[start + j];
     }
@@ -537,7 +540,7 @@ static int session_path(unsigned int slot, const char *argument,
 }
 
 static int shell_parse_command(const unsigned char *command, unsigned int length,
-                               const char *name, char arguments[3][64],
+                               const char *name, char arguments[3][256],
                                unsigned int *argument_count)
 {
     unsigned int offset = 0, name_length = text_length(name), count = 0;
@@ -561,7 +564,7 @@ static int shell_parse_command(const unsigned char *command, unsigned int length
         while (offset < length &&
                (quote ? command[offset] != quote : command[offset] != ' ')) {
             unsigned char ch = command[offset++];
-            if (ch < 32 || ch == 127 || ch == 0 || out + 1 >= 64) return -1;
+            if (ch < 32 || ch == 127 || ch == 0 || out + 1 >= 256) return -1;
             arguments[count][out++] = (char)ch;
         }
         if (quote) {
@@ -574,6 +577,15 @@ static int shell_parse_command(const unsigned char *command, unsigned int length
     }
     *argument_count = count;
     return 1;
+}
+
+static int shell_command_present(const unsigned char *command,
+                                 unsigned int length, const char *name)
+{
+    char arguments[3][256];
+    unsigned int argument_count = 0;
+    return shell_parse_command(command, length, name, arguments,
+                               &argument_count) != 0;
 }
 
 static unsigned int append_u32(char *buffer, unsigned int offset, unsigned int value)
@@ -1218,7 +1230,7 @@ static int sftp_send_name(unsigned int slot, unsigned int id, const char *name,
 }
 
 static int sftp_resolve_path(unsigned int slot, const unsigned char *data,
-                             unsigned int length, char path[64])
+                             unsigned int length, char path[256])
 {
     char argument[128];
     if (length >= sizeof(argument)) return 0;
@@ -1331,7 +1343,7 @@ static void sftp_handle_request(unsigned int slot, const unsigned char *packet,
     offset = 5;
     const unsigned char *value;
     unsigned int value_length;
-    char path[64] = {0};
+    char path[256] = {0};
 
     if (type == 16 || type == 17 || type == 7 || type == 11) {
         if (!take_string(packet, length, &offset, &value, &value_length) ||
@@ -1769,7 +1781,7 @@ malformed_fsetstat:
     if (type == 18) { /* SSH_FXP_RENAME */
         const unsigned char *destination;
         unsigned int destination_length;
-        char destination_path[64];
+        char destination_path[256];
         if (!take_string(packet, length, &offset, &value, &value_length) ||
             !sftp_resolve_path(slot, value, value_length, path) ||
             !take_string(packet, length, &offset, &destination,
@@ -1863,7 +1875,7 @@ static void scp_finish(unsigned int channel, unsigned int status)
 }
 
 static int scp_next_token(const unsigned char *command, unsigned int length,
-                          unsigned int *offset, char token[64])
+                          unsigned int *offset, char token[256])
 {
     while (*offset < length && command[*offset] == ' ') ++*offset;
     if (*offset >= length) return 0;
@@ -1874,7 +1886,7 @@ static int scp_next_token(const unsigned char *command, unsigned int length,
     while (*offset < length) {
         unsigned char ch = command[*offset];
         if (quote ? ch == quote : ch == ' ') break;
-        if (ch < 32 || ch == 127 || ch == 0 || used + 1 >= 64) return -1;
+        if (ch < 32 || ch == 127 || ch == 0 || used + 1 >= 256) return -1;
         token[used++] = (char)ch;
         ++*offset;
     }
@@ -1888,7 +1900,7 @@ static int scp_next_token(const unsigned char *command, unsigned int length,
 
 static int scp_parse_record_header(const unsigned char *line, unsigned int length,
                                    unsigned char kind,
-                                   unsigned long long *size, char name[64])
+                                   unsigned long long *size, char name[256])
 {
     if (length < 7 || line[0] != kind) return 0;
     for (unsigned int i = 1; i <= 4; ++i)
@@ -1912,7 +1924,7 @@ static int scp_parse_record_header(const unsigned char *line, unsigned int lengt
         --name_length;
         if (!name_length) return 0;
     }
-    if (name_length >= 64) return 0;
+    if (name_length >= 256) return 0;
     for (unsigned int i = 0; i < name_length; ++i) {
         unsigned char ch = line[offset + i];
         if (ch == '/' || ch == '\\' || ch < 32 || ch == 127) return 0;
@@ -1927,12 +1939,12 @@ static int scp_parse_record_header(const unsigned char *line, unsigned int lengt
     return 1;
 }
 
-static int scp_join_path(char result[64], const char *base, const char *name)
+static int scp_join_path(char result[256], const char *base, const char *name)
 {
-    unsigned int base_length = bounded_length(base, 64);
+    unsigned int base_length = bounded_length(base, 256);
     unsigned int name_length = text_length(name);
     int separator = base_length > 1 && base[base_length - 1] != '/';
-    if (base_length + (separator ? 1u : 0u) + name_length + 1u > 64u)
+    if (base_length + (separator ? 1u : 0u) + name_length + 1u > 256u)
         return 0;
     unsigned int used = 0;
     for (unsigned int i = 0; i < base_length; ++i) result[used++] = base[i];
@@ -1948,14 +1960,14 @@ static int scp_start(unsigned int slot, const unsigned char *command,
     unsigned int output_length[CLIENT_LIMIT], zx_hmac_drbg_ctx random[CLIENT_LIMIT])
 {
     unsigned int offset = 0;
-    char token[64];
+    char token[256];
     int status = scp_next_token(command, length, &offset, token);
     if (status <= 0) return 0;
     if (!same_string_ci((const unsigned char *)token, text_length(token), "scp"))
         return 0;
     int to_sink = 0, from_source = 0, target_should_be_directory = 0;
     int recursive = 0;
-    char raw_path[64];
+    char raw_path[256];
     int have_path = 0;
     for (;;) {
         status = scp_next_token(command, length, &offset, token);
@@ -1980,7 +1992,7 @@ static int scp_start(unsigned int slot, const unsigned char *command,
         }
     }
     if (!have_path || to_sink == from_source) return 0;
-    char path[64];
+    char path[256];
     if (!session_path(slot, raw_path, text_length(raw_path), path)) {
         scp_send_error(slot, "invalid path", output, output_length, random);
         return 1;
@@ -2017,7 +2029,7 @@ static int scp_start(unsigned int slot, const unsigned char *command,
         scp_size[channel] = scp_remaining[channel] = 0;
         scp_header_length[channel] = 0;
         scp_name[channel][0] = 0;
-        unsigned int path_length = bounded_length(path, 64);
+        unsigned int path_length = bounded_length(path, 256);
         for (unsigned int i = 0; i <= path_length; ++i)
             scp_path[channel][i] = path[i];
         unsigned char zero = 0;
@@ -2029,7 +2041,7 @@ static int scp_start(unsigned int slot, const unsigned char *command,
     for (unsigned int i = 0; i < path_length; ++i)
         if (path[i] == '/') name_start = i + 1;
     unsigned int name_length = path_length - name_start;
-    if (!name_length || name_length >= 64) {
+    if (!name_length || name_length >= 256) {
         scp_send_error(slot, "source name is too long",
                        output, output_length, random);
         return 1;
@@ -2141,7 +2153,7 @@ static void scp_upload_input(unsigned int slot, unsigned int channel,
                         continue;
                     }
                     unsigned long long directory_size = 0;
-                    char directory_name[64];
+                    char directory_name[256];
                     if (!scp_parse_record_header(scp_header[channel], header_length,
                                                  'D', &directory_size,
                                                  directory_name)) {
@@ -2156,7 +2168,7 @@ static void scp_upload_input(unsigned int slot, unsigned int channel,
                         scp_finish(channel, 1);
                         return;
                     }
-                    char final_path[64];
+                    char final_path[256];
                     if (scp_dir_depth[channel]) {
                         if (!scp_join_path(final_path,
                                 scp_dir_stack[channel][scp_dir_depth[channel] - 1],
@@ -2175,7 +2187,7 @@ static void scp_upload_input(unsigned int slot, unsigned int channel,
                             return;
                         }
                     } else {
-                        unsigned int path_length = bounded_length(scp_path[channel], 64);
+                        unsigned int path_length = bounded_length(scp_path[channel], 256);
                         for (unsigned int i = 0; i <= path_length; ++i)
                             final_path[i] = scp_path[channel][i];
                     }
@@ -2187,7 +2199,7 @@ static void scp_upload_input(unsigned int slot, unsigned int channel,
                         scp_finish(channel, 1);
                         return;
                     }
-                    unsigned int directory_length = bounded_length(final_path, 64);
+                    unsigned int directory_length = bounded_length(final_path, 256);
                     for (unsigned int i = 0; i <= directory_length; ++i)
                         scp_dir_stack[channel][scp_dir_depth[channel]][i] = final_path[i];
                     scp_dir_pos[channel][scp_dir_depth[channel]] = 0;
@@ -2203,7 +2215,7 @@ static void scp_upload_input(unsigned int slot, unsigned int channel,
                     return;
                 }
                 unsigned long long file_size = 0;
-                char name[64];
+                char name[256];
                 if (!scp_parse_record_header(scp_header[channel], header_length,
                                              'C', &file_size, name)) {
                     scp_send_error(slot, "invalid C control record",
@@ -2211,7 +2223,7 @@ static void scp_upload_input(unsigned int slot, unsigned int channel,
                     scp_finish(channel, 1);
                     return;
                 }
-                char final_path[64];
+                char final_path[256];
                 if (scp_dir_depth[channel]) {
                     if (!scp_join_path(final_path,
                             scp_dir_stack[channel][scp_dir_depth[channel] - 1],
@@ -2229,7 +2241,7 @@ static void scp_upload_input(unsigned int slot, unsigned int channel,
                         return;
                     }
                 } else {
-                    unsigned int path_length = bounded_length(scp_path[channel], 64);
+                    unsigned int path_length = bounded_length(scp_path[channel], 256);
                     for (unsigned int i = 0; i <= path_length; ++i)
                         final_path[i] = scp_path[channel][i];
                 }
@@ -2411,7 +2423,7 @@ static void service_scp_streams(unsigned int slot,
         if (output_length[slot] > RESPONSE_BUFFER_SIZE - 1024u) continue;
         active_channel[slot] = channel;
         if (scp_state[channel] == SCP_STATE_DOWNLOAD_FILE_HEADER) {
-            char header[128];
+            char header[300];
             unsigned int used = 0;
             header[used++] = 'C';
             header[used++] = '0';
@@ -2421,7 +2433,7 @@ static void service_scp_streams(unsigned int slot,
             header[used++] = ' ';
             used = append_u32(header, used, (unsigned int)scp_size[channel]);
             header[used++] = ' ';
-            unsigned int name_length = bounded_length(scp_name[channel], 64);
+            unsigned int name_length = bounded_length(scp_name[channel], 256);
             for (unsigned int i = 0; i < name_length; ++i)
                 header[used++] = (unsigned char)scp_name[channel][i];
             header[used++] = '\n';
@@ -2471,7 +2483,7 @@ static void service_scp_streams(unsigned int slot,
             continue;
         }
         if (scp_state[channel] == SCP_STATE_DOWNLOAD_DIR_HEADER) {
-            char header[128];
+            char header[300];
             unsigned int used = 0;
             header[used++] = 'D';
             header[used++] = '0';
@@ -2481,7 +2493,7 @@ static void service_scp_streams(unsigned int slot,
             header[used++] = ' ';
             header[used++] = '0';
             header[used++] = ' ';
-            unsigned int name_length = bounded_length(scp_name[channel], 64);
+            unsigned int name_length = bounded_length(scp_name[channel], 256);
             for (unsigned int i = 0; i < name_length; ++i)
                 header[used++] = (unsigned char)scp_name[channel][i];
             header[used++] = '\n';
@@ -2540,11 +2552,11 @@ static void service_scp_streams(unsigned int slot,
             if (entry_name_length && entry->name[entry_name_length - 1] == '/')
                 --entry_name_length;
             if (!entry_name_length) continue;
-            char entry_name[64];
+            char entry_name[256];
             for (unsigned int i = 0; i < entry_name_length; ++i)
                 entry_name[i] = entry->name[i];
             entry_name[entry_name_length] = 0;
-            char child_path[64];
+            char child_path[256];
             if (!scp_join_path(child_path,
                     scp_dir_stack[channel][scp_dir_depth[channel] - 1],
                     entry_name)) {
@@ -2562,7 +2574,7 @@ static void service_scp_streams(unsigned int slot,
                 }
                 for (unsigned int i = 0; i <= entry_name_length; ++i)
                     scp_name[channel][i] = entry_name[i];
-                unsigned int child_length = bounded_length(child_path, 64);
+                unsigned int child_length = bounded_length(child_path, 256);
                 for (unsigned int i = 0; i <= child_length; ++i)
                     scp_dir_stack[channel][scp_dir_depth[channel]][i] = child_path[i];
                 scp_dir_pos[channel][scp_dir_depth[channel]] = 0;
@@ -2635,8 +2647,8 @@ static int execute_command(unsigned int slot, const unsigned char *command,
     else if (same_string(command, length, "pwd") ||
              (length > 4 && command[0] == 'p' && command[1] == 'w' &&
               command[2] == 'd' && command[3] == ' ')) {
-        unsigned char line[66];
-        unsigned int cwd_length = bounded_length(session_cwd[channel_index(slot)], 64);
+        unsigned char line[258];
+        unsigned int cwd_length = bounded_length(session_cwd[channel_index(slot)], 256);
         for (unsigned int i = 0; i < cwd_length; ++i) line[i] = session_cwd[channel_index(slot)][i];
         line[cwd_length] = '\r'; line[cwd_length + 1] = '\n';
         send_bytes(slot, line, cwd_length + 2, output, output_length, random);
@@ -2644,7 +2656,7 @@ static int execute_command(unsigned int slot, const unsigned char *command,
     else if (same_string(command, length, "ls") ||
              (length > 3 && command[0] == 'l' && command[1] == 's' && command[2] == ' ')) {
         unsigned int argument_start = length > 2 ? 3 : 2;
-        char path[64];
+        char path[256];
         zx_dir_entry entries[SSH_SESSION_DIR_ENTRIES];
         if (!session_path(slot, (const char *)command + argument_start,
                           length - argument_start, path)) {
@@ -2683,7 +2695,7 @@ static int execute_command(unsigned int slot, const unsigned char *command,
              (length > 3 && command[0] == 'c' && command[1] == 'd' && command[2] == ' ')) {
         const char *argument = length > 2 ? (const char *)command + 3 : "/HOME";
         unsigned int argument_length = length > 2 ? length - 3 : 5;
-        char path[64];
+        char path[256];
         zx_dir_entry first_entry[1];
         if (!session_path(slot, argument, argument_length, path) ||
             zx_list_directory(path, first_entry, 1) < 0) {
@@ -2697,7 +2709,7 @@ static int execute_command(unsigned int slot, const unsigned char *command,
     }
     else if (length > 4 && command[0] == 'c' && command[1] == 'a' &&
              command[2] == 't' && command[3] == ' ') {
-        char path[64];
+        char path[256];
         unsigned int argument_start = 4;
         if (!session_path(slot, (const char *)command + argument_start,
                           length - argument_start, path)) {
@@ -2787,15 +2799,11 @@ static int execute_command(unsigned int slot, const unsigned char *command,
             }
         }
     }
-    else if (shell_parse_command(command, length, "mkdir", (char[3][64]){{0}},
-                                 &(unsigned int){0}) != 0 ||
-             shell_parse_command(command, length, "rm", (char[3][64]){{0}},
-                                 &(unsigned int){0}) != 0 ||
-             shell_parse_command(command, length, "cp", (char[3][64]){{0}},
-                                 &(unsigned int){0}) != 0 ||
-             shell_parse_command(command, length, "mv", (char[3][64]){{0}},
-                                 &(unsigned int){0}) != 0) {
-        char arguments[3][64];
+    else if (shell_command_present(command, length, "mkdir") ||
+             shell_command_present(command, length, "rm") ||
+             shell_command_present(command, length, "cp") ||
+             shell_command_present(command, length, "mv")) {
+        char arguments[3][256];
         unsigned int argument_count = 0;
         int is_mkdir = shell_parse_command(command, length, "mkdir", arguments,
                                            &argument_count);
@@ -2814,12 +2822,12 @@ static int execute_command(unsigned int slot, const unsigned char *command,
                        output_length, random);
             exit_status = 2;
         } else {
-            char source[64], destination[64];
+            char source[256], destination[256];
             int valid = session_path(slot, arguments[0],
-                                     bounded_length(arguments[0], 64), source);
+                                     bounded_length(arguments[0], 256), source);
             if (valid && expected == 2)
                 valid = session_path(slot, arguments[1],
-                                     bounded_length(arguments[1], 64), destination);
+                                     bounded_length(arguments[1], 256), destination);
             int success = 0;
             if (valid) success = is_mkdir ? zx_make_directory(source) == 0 :
                 is_rm ? zx_delete_path(source) == 0 :
@@ -2837,19 +2845,18 @@ static int execute_command(unsigned int slot, const unsigned char *command,
             }
         }
     }
-    else if (shell_parse_command(command, length, "df", (char[3][64]){{0}},
-                                 &(unsigned int){0}) != 0) {
-        char arguments[3][64];
+    else if (shell_command_present(command, length, "df")) {
+        char arguments[3][256];
         unsigned int argument_count = 0;
         int parsed = shell_parse_command(command, length, "df", arguments,
                                          &argument_count);
-        char path[64];
+        char path[256];
         zx_disk_space space;
         int valid = parsed > 0 && argument_count <= 1 &&
             (argument_count == 0 ?
                 session_path(slot, ".", 1, path) :
                 session_path(slot, arguments[0],
-                             bounded_length(arguments[0], 64), path));
+                             bounded_length(arguments[0], 256), path));
         if (!valid || zx_get_disk_space(path, &space) != 0) {
             static const unsigned char failed[] = "df: cannot read volume\r\n";
             send_bytes(slot, failed, sizeof(failed) - 1, output,
@@ -2867,16 +2874,14 @@ static int execute_command(unsigned int slot, const unsigned char *command,
                        output, output_length, random);
         }
     }
-    else if (shell_parse_command(command, length, "uptime", (char[3][64]){{0}},
-                                 &(unsigned int){0}) != 0) {
+    else if (shell_command_present(command, length, "uptime")) {
         char line[48] = "uptime seconds: ";
         unsigned int used = append_u32(line, 16, (unsigned int)(zx_ticks() / 100));
         line[used++] = '\r'; line[used++] = '\n';
         send_bytes(slot, (const unsigned char *)line, used,
                    output, output_length, random);
     }
-    else if (shell_parse_command(command, length, "hostname", (char[3][64]){{0}},
-                                 &(unsigned int){0}) != 0) {
+    else if (shell_command_present(command, length, "hostname")) {
         int size = zx_read_file("/ETC/HOSTNAME",
             (char *)session_file[channel_index(slot)], SSH_SESSION_TEXT_MAX);
         if (size < 0) {
@@ -2893,31 +2898,28 @@ static int execute_command(unsigned int slot, const unsigned char *command,
                        (unsigned int)size, output, output_length, random);
         }
     }
-    else if (shell_parse_command(command, length, "clear", (char[3][64]){{0}},
-                                 &(unsigned int){0}) != 0) {
+    else if (shell_command_present(command, length, "clear")) {
         static const unsigned char clear_sequence[] = "\033[2J\033[H";
         send_bytes(slot, clear_sequence, sizeof(clear_sequence) - 1,
                    output, output_length, random);
     }
-    else if (shell_parse_command(command, length, "basic", (char[3][64]){{0}},
-                                 &(unsigned int){0}) != 0 ||
-             shell_parse_command(command, length, "run", (char[3][64]){{0}},
-                                 &(unsigned int){0}) != 0) {
-        char arguments[3][64];
+    else if (shell_command_present(command, length, "basic") ||
+             shell_command_present(command, length, "run")) {
+        char arguments[3][256];
         unsigned int argument_count = 0;
         int is_basic = shell_parse_command(command, length, "basic", arguments,
                                            &argument_count);
         int is_run = shell_parse_command(command, length, "run", arguments,
                                          &argument_count);
         int parsed = is_basic ? is_basic : is_run;
-        char path[64];
+        char path[256];
         int valid = parsed > 0 &&
             (is_basic ? argument_count == 0 : argument_count >= 1);
         if (valid && is_basic) {
             valid = session_path(slot, "/USR/BIN/BASIC.ELF", 18, path);
         } else if (valid) {
             valid = session_path(slot, arguments[0],
-                                 bounded_length(arguments[0], 64), path);
+                                 bounded_length(arguments[0], 256), path);
             unsigned int has_slash = 0;
             for (unsigned int i = 0; arguments[0][i]; ++i)
                 if (arguments[0][i] == '/') has_slash = 1;
@@ -2999,9 +3001,8 @@ static int execute_command(unsigned int slot, const unsigned char *command,
     }
     else if (same_string(command, length, "status"))
         send_bytes(slot, status, sizeof(status) - 1, output, output_length, random);
-    else if (shell_parse_command(command, length, "ip", (char[3][64]){{0}},
-                                 &(unsigned int){0}) != 0) {
-        char arguments[3][64];
+    else if (shell_command_present(command, length, "ip")) {
+        char arguments[3][256];
         unsigned int argument_count = 0;
         int parsed = shell_parse_command(command, length, "ip", arguments,
                                          &argument_count);
@@ -3111,9 +3112,8 @@ static int execute_command(unsigned int slot, const unsigned char *command,
             }
         }
     }
-    else if (shell_parse_command(command, length, "ping", (char[3][64]){{0}},
-                                 &(unsigned int){0}) != 0) {
-        char arguments[3][64];
+    else if (shell_command_present(command, length, "ping")) {
+        char arguments[3][256];
         unsigned int argument_count = 0;
         int parsed = shell_parse_command(command, length, "ping", arguments,
                                          &argument_count);
@@ -3171,7 +3171,7 @@ static int execute_command(unsigned int slot, const unsigned char *command,
         session_ready[channel_index(slot)] = 0;
         return 1;
     } else if (length) {
-        char path[64];
+        char path[256];
         unsigned int token_length = 0;
         while (token_length < length && command[token_length] != ' ') ++token_length;
         int resolved = resolve_session_program(command, length, path);
@@ -3246,7 +3246,7 @@ static int launch_session_program(unsigned int slot, const char *path,
    the ZX shell's small PATH lookup; the run command forwards argv and the
    interactive stdio is a real SSH PTY. */
 static int resolve_session_program(const unsigned char *command, unsigned int length,
-                                   char path[64])
+                                   char path[256])
 {
     unsigned int end = 0;
     while (end < length && command[end] != ' ') ++end;

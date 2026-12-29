@@ -1,5 +1,6 @@
 #include "vfs.h"
 #include "fat16.h"
+#include "fat16.h"
 #include "ahci.h"
 #include "../abi/syscall.h"
 static const zx_vfs_driver fat_driver = {
@@ -32,15 +33,15 @@ static mount mounts[] = {
 };
 static int home_present;
 enum { HANDLE_COUNT = 32, OWNER_LIMIT = 8 };
-typedef struct { zx_u32 owner, position; unsigned int flags; char path[64]; } handle;
+typedef struct { zx_u32 owner, position; unsigned int flags; char path[ZX_PATH_MAX]; } handle;
 static handle handles[HANDLE_COUNT];
 static int same(const char *a, const char *b) {
     while (*a && *a == *b) { ++a; ++b; } return *a == *b;
 }
-static int canonical(const char *path, char out[64]) {
+static int canonical(const char *path, char out[ZX_PATH_MAX]) {
     if (!path || *path != '/') return 0;
     unsigned int n = 0;
-    while (*path && n < 63) {
+    while (*path && n < ZX_PATH_MAX - 1) {
         char c = *path++;
         if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
         if (c == '/' && n && out[n-1] == '/') continue;
@@ -55,8 +56,8 @@ static int canonical(const char *path, char out[64]) {
              (out[i+1] == '.' && (!out[i+2] || out[i+2] == '/')))) return 0;
     return 1;
 }
-static mount *resolve(const char *path, char local[64]) {
-    char name[64];
+static mount *resolve(const char *path, char local[ZX_PATH_MAX]) {
+    char name[ZX_PATH_MAX];
     if (!canonical(path, name)) return 0;
     for (unsigned int i = 0; i < sizeof(mounts)/sizeof(mounts[0]); ++i) {
         mount *m = &mounts[i];
@@ -73,7 +74,7 @@ static mount *resolve(const char *path, char local[64]) {
     return 0;
 }
 static int busy(const char *path) {
-    char name[64];
+    char name[ZX_PATH_MAX];
     if (!canonical(path, name)) return 1;
     for (unsigned int h = 0; h < HANDLE_COUNT; ++h) {
         if (!handles[h].owner) continue;
@@ -92,37 +93,37 @@ int vfs_init(void) {
 int vfs_vdisk_available(void) { return fat16_select_volume(1); }
 int vfs_home_available(void) { return home_present; }
 int vfs_read_app(const char *path, void *buffer, zx_u32 capacity, zx_u32 *size) {
- char local[64]; mount *m = resolve(path, local);
+ char local[ZX_PATH_MAX]; mount *m = resolve(path, local);
  if (!m) return 0;
  return m->ops->read_app(local, buffer, capacity, size);
 }
 int vfs_read_file(const char *path, void *buffer, zx_u32 capacity, zx_u32 *size) {
- char local[64]; mount *m = resolve(path, local);
+ char local[ZX_PATH_MAX]; mount *m = resolve(path, local);
  if (!m) return 0;
  return m->ops->read_file(local, buffer, capacity, size);
 }
 int vfs_read_fixed_file(const char *path, void *buffer, zx_u32 capacity, zx_u32 *size) {
- char local[64]; mount *m = resolve(path, local);
+ char local[ZX_PATH_MAX]; mount *m = resolve(path, local);
  if (!m) return 0;
  return m->ops->read_fixed_file(local, buffer, capacity, size);
 }
 int vfs_write_fixed_file(const char *path, const void *buffer, zx_u32 size) {
- char local[64]; mount *m = resolve(path, local);
+ char local[ZX_PATH_MAX]; mount *m = resolve(path, local);
  if (!m || m->readonly || local[1] == 0 || busy(path)) return 0;
  return m->ops->write_fixed_file(local, buffer, size);
 }
 int vfs_replace_file(const char *path, const void *buffer, zx_u32 size) {
- char local[64]; mount *m = resolve(path, local);
+ char local[ZX_PATH_MAX]; mount *m = resolve(path, local);
  if (!m || m->readonly || local[1] == 0 || busy(path)) return 0;
  return m->ops->replace_file(local, buffer, size);
 }
 int vfs_set_file_metadata(const char *path, unsigned int flags, unsigned int mode, unsigned int access_time, unsigned int modification_time) {
- char local[64]; mount *m = resolve(path, local);
+ char local[ZX_PATH_MAX]; mount *m = resolve(path, local);
  if (!m || m->readonly || local[1] == 0 || busy(path)) return 0;
  return m->ops->set_file_metadata(local, flags, mode, access_time, modification_time);
 }
 int vfs_list_directory(const char *path, char *names, unsigned char *is_directory, zx_u32 *file_sizes, zx_u32 max_entries) {
- char local[64]; mount *m = resolve(path, local);
+ char local[ZX_PATH_MAX]; mount *m = resolve(path, local);
  if (!m) return -1;
  int count = m->ops->list_directory(local, names, is_directory, file_sizes, max_entries);
  if (count < 0 || m->disk != 0 || !same(local, "/MNT") ||
@@ -136,44 +137,44 @@ int vfs_list_directory(const char *path, char *names, unsigned char *is_director
  return count;
 }
 int vfs_directory_exists(const char *path) {
- char local[64]; mount *m = resolve(path, local);
+ char local[ZX_PATH_MAX]; mount *m = resolve(path, local);
  if (!m) return 0;
  return m->ops->directory_exists(local);
 }
 int vfs_get_space(const char *path, zx_u32 *free_bytes, zx_u32 *total_bytes) {
- char local[64]; mount *m = resolve(path, local);
+ char local[ZX_PATH_MAX]; mount *m = resolve(path, local);
  if (!m) return 0;
  return m->ops->get_space(local, free_bytes, total_bytes);
 }
 int vfs_create_directory(const char *path) {
- char local[64]; mount *m = resolve(path, local);
+ char local[ZX_PATH_MAX]; mount *m = resolve(path, local);
  if (!m || m->readonly || local[1] == 0 || busy(path)) return 0;
  return m->ops->create_directory(local);
 }
 int vfs_delete_path(const char *path) {
- char local[64]; mount *m = resolve(path, local);
+ char local[ZX_PATH_MAX]; mount *m = resolve(path, local);
  if (!m || m->readonly || local[1] == 0 || busy(path)) return 0;
  return m->ops->delete_path(local);
 }
 int vfs_file_size(const char *path, zx_u32 *size) {
- char local[64]; mount *m = resolve(path, local);
+ char local[ZX_PATH_MAX]; mount *m = resolve(path, local);
  if (!m) return 0;
  return m->ops->file_size(local, size);
 }
 int vfs_read_at(const char *path, zx_u32 offset, void *buffer, zx_u32 size) {
- char local[64]; mount *m = resolve(path, local);
+ char local[ZX_PATH_MAX]; mount *m = resolve(path, local);
  if (!m) return -1;
  return m->ops->read_at(local, offset, buffer, size);
 }
 int vfs_write_at(const char *path, zx_u32 offset, const void *buffer, zx_u32 size) {
- char local[64]; mount *m = resolve(path, local);
+ char local[ZX_PATH_MAX]; mount *m = resolve(path, local);
  if (!m || m->readonly || local[1] == 0 || busy(path)) return -1;
  return m->ops->write_at(local, offset, buffer, size);
 }
 
 static int copy_file_impl(const char *source, const char *destination, int overwrite) {
     static unsigned char buffer[4096];
-    char a[64], b[64];
+    char a[ZX_PATH_MAX], b[ZX_PATH_MAX];
     mount *src = resolve(source, a), *dst = resolve(destination, b);
     zx_u32 size, exists;
     if (!src || !dst || !a[1] || !b[1] || !vfs_file_size(source, &size)) return 0;
@@ -209,7 +210,7 @@ int vfs_copy_file_overwrite(const char *source, const char *destination) {
 }
 
 static int move_file_impl(const char *source, const char *destination, int overwrite) {
-    char a[64], b[64];
+    char a[ZX_PATH_MAX], b[ZX_PATH_MAX];
     mount *src = resolve(source, a), *dst = resolve(destination, b);
     if (!src || !dst || src->readonly || dst->readonly || !a[1] || !b[1] ||
         busy(source) || busy(destination)) return 0;
@@ -237,7 +238,7 @@ int vfs_move_file_overwrite(const char *source, const char *destination) {
 }
 
 int vfs_rename_path(const char *source, const char *destination) {
-    char a[64], b[64];
+    char a[ZX_PATH_MAX], b[ZX_PATH_MAX];
     mount *src = resolve(source, a), *dst = resolve(destination, b);
     if (!src || !dst || src->readonly || dst->readonly || !a[1] || !b[1] ||
         busy(source) || busy(destination) || src->disk != dst->disk || src->ops != dst->ops)
@@ -249,7 +250,7 @@ static handle *get_handle(zx_u32 owner, int fd) {
     return &handles[fd-3];
 }
 int vfs_open(zx_u32 owner, const char *path, unsigned int flags) {
-    char name[64], local[64];
+    char name[ZX_PATH_MAX], local[ZX_PATH_MAX];
     if (!owner || !canonical(path, name) || flags & ~31u || !(flags & 3u) ||
         ((flags & (ZX_O_CREATE | ZX_O_TRUNC | ZX_O_APPEND)) && !(flags & ZX_O_WRITE))) return -1;
     mount *m = resolve(name, local);
@@ -288,7 +289,7 @@ int vfs_read(zx_u32 owner, int fd, void *buffer, zx_u32 size) {
 }
 int vfs_write(zx_u32 owner, int fd, const void *buffer, zx_u32 size) {
     handle *h = get_handle(owner, fd);
-    char local[64];
+    char local[ZX_PATH_MAX];
     if (!h || !(h->flags & ZX_O_WRITE) || size > ZX_FILE_IO_MAX) return -1;
     mount *m = resolve(h->path, local);
     if (!m || m->readonly) return -1;
@@ -299,7 +300,7 @@ int vfs_write(zx_u32 owner, int fd, const void *buffer, zx_u32 size) {
 }
 int vfs_resize(zx_u32 owner, int fd, zx_u32 size) {
     handle *h = get_handle(owner, fd);
-    char local[64];
+    char local[ZX_PATH_MAX];
     if (!h || !(h->flags & ZX_O_WRITE)) return 0;
     mount *m = resolve(h->path, local);
     if (!m || m->readonly) return 0;

@@ -386,6 +386,8 @@ static u8 lfn_checksum(const u8 short_name[11]) {
     return sum;
 }
 
+static int byte_name_equal(const char *left, const char *right) { u32 i=0; while(left[i]&&right[i]&&left[i]==right[i]) ++i; return left[i]==right[i]; }
+
 static int fold_name_equal(const char *left, const char *right) {
     /* A FAT LFN contains at most 255 UTF-16 code units. NFKD compatibility
      * folds can expand a scalar to several codepoints, so keep a generous
@@ -501,7 +503,7 @@ static int find_in_directory(directory_ref dir, const char *component,
                     }
                     if (lfn_valid) {
                         lfn_slot_copy(entry, long_name_utf16);
-                        lfn_expected = ordinal - 1u;
+                        lfn_expected = ordinal;
                     }
                     continue;
                 }
@@ -518,9 +520,9 @@ static int find_in_directory(directory_ref dir, const char *component,
                     equal = 1;
                     for (u32 b = 0; b < 11; ++b) if (entry[b] != wanted[b]) equal = 0;
                 }
-                if (!equal && lfn_valid && lfn_expected == 0 &&
+                if (!equal && lfn_valid && lfn_expected == 1 &&
                     lfn_checksum(entry) == lfn_sum && lfn_utf8_copy(long_name_utf16, long_name))
-                    equal = fold_name_equal(long_name, component);
+                    equal = byte_name_equal(long_name, component) || fold_name_equal(long_name, component);
                 if (!equal) {
                     for (u32 i = 0; i < 260u; ++i) long_name_utf16[i] = 0xffffu;
                     long_name_utf16[259] = 0;
@@ -551,7 +553,7 @@ static int resolve_directory(const char *path, directory_ref *result) {
     result->cluster = 0;
     u32 i = path[0] == '/' ? 1 : 0;
     while (path[i]) {
-        char component[64];
+        char component[ZX_NAME_MAX];
         u32 length = 0;
         while (path[i] && path[i] != '/') {
             if (length >= sizeof(component) - 1) return 0;
@@ -694,7 +696,7 @@ int fat16_read_app(const char *path, void *buffer, zx_u32 capacity, zx_u32 *size
     const char *relative;
     if (!path || !select_path_volume(path, &relative) || !ready || relative[0] != '/' || !buffer || !size) return 0;
     path = relative;
-    char parent_path[64], component[64], lookup_component[64];
+    char parent_path[ZX_PATH_MAX], component[64], lookup_component[64];
     u32 path_length = 0, last_slash = 0;
     while (path[path_length] && path_length < sizeof(parent_path) - 1) {
         if (path[path_length] == '/') last_slash = path_length;
@@ -785,12 +787,12 @@ static int find_file_path(const char *path, u16 *cluster, zx_u32 *file_size) {
     if (!path || !select_path_volume(path, &relative) || !ready || relative[0] != '/' || !cluster || !file_size) return 0;
     path = relative;
     u32 path_length = 0, last_slash = 0;
-    while (path_length < 64 && path[path_length]) {
+    while (path_length < ZX_PATH_MAX && path[path_length]) {
         if (path[path_length] == '/') last_slash = path_length;
         ++path_length;
     }
     if (path[path_length] || path_length == 0 || last_slash + 1 >= path_length) return 0;
-    char parent_path[64], component[64];
+    char parent_path[ZX_PATH_MAX], component[ZX_NAME_MAX];
     u32 parent_length = last_slash == 0 ? 1 : last_slash;
     for (u32 i = 0; i < parent_length; ++i) parent_path[i] = path[i];
     parent_path[parent_length] = '\0';
@@ -836,77 +838,96 @@ typedef struct { zx_u32 lba; u16 offset; } fat16_slot;
 #define FAT16_REPLACE_MAX 2097152u
 static u8 copy_buffer[FAT16_COPY_MAX] __attribute__((aligned(16)));
 
-static int split_file_path(const char *path, char parent_path[64], u8 name[11]) {
-    u32 length = 0, slash = 0;
-    while (path[length] && length < 64) {
-        if (path[length] == '/') slash = length;
-        ++length;
-    }
-    if (path[length] || length == 0 || slash + 1 >= length) return 0;
-    u32 parent_length = slash == 0 ? 1 : slash;
-    for (u32 i = 0; i < parent_length; ++i) parent_path[i] = path[i];
-    parent_path[parent_length] = '\0';
-    char component[13];
-    u32 component_length = length - slash - 1;
-    if (component_length >= sizeof(component)) return 0;
-    for (u32 i = 0; i < component_length; ++i) component[i] = path[slash + 1 + i];
-    component[component_length] = '\0';
-    return make_short_name(component, name);
+static char split_component[ZX_NAME_MAX];
+static u32 split_component_length;
+
+static void make_generated_short(const char *component, u8 wanted[11]) {
+    for (u32 i=0;i<11;++i) wanted[i]=' ';
+    u32 hash=2166136261u; u32 dot=0xffffffffu;
+    for (u32 i=0; component[i]; ++i) { hash ^= (u8)component[i]; hash *= 16777619u; if (component[i]=='.') dot=i; }
+    const char *ext = dot != 0xffffffffu ? component + dot + 1 : 0;
+    wanted[0]='Z'; wanted[1]='X';
+    static const char hex[]="0123456789ABCDEF";
+    for (u32 i=0;i<6;++i) wanted[2+i]=(u8)hex[(hash >> (20-i*4)) & 15u];
+    if (ext) for (u32 i=0;i<3 && ext[i];++i) { char c=ext[i]; if(c>='a'&&c<='z') c-=32; if(c>='!'&&c<='~') wanted[8+i]=(u8)c; }
+}
+
+static int split_file_path(const char *path, char parent_path[ZX_PATH_MAX], u8 name[11]) {
+    u32 length=0, slash=0;
+    while (path[length] && length < ZX_PATH_MAX-1u) { if(path[length]=='/') slash=length; ++length; }
+    if (path[length] || length==0 || slash+1>=length) return 0;
+    u32 parent_length=slash==0?1:slash;
+    for(u32 i=0;i<parent_length;++i) parent_path[i]=path[i];
+    parent_path[parent_length]='\0';
+    split_component_length=length-slash-1u;
+    if(split_component_length>=ZX_NAME_MAX) return 0;
+    for(u32 i=0;i<split_component_length;++i) split_component[i]=path[slash+1+i];
+    split_component[split_component_length]='\0';
+    if(make_short_name(split_component,name)) return 1;
+    make_generated_short(split_component,name); return 1;
 }
 
 static int find_entry_slot(directory_ref dir, const u8 wanted[11],
                            fat16_slot *slot, u8 entry_copy[32]) {
-    zx_u32 sectors = dir.root ? root_sectors : sectors_per_cluster;
-    u16 current = dir.cluster;
-    for (zx_u32 chain = 0; chain < (dir.root ? 1u : 65518u); ++chain) {
-        zx_u32 first = dir.root ? root_lba :
-            data_lba + (zx_u32)(current - 2) * sectors_per_cluster;
-        for (zx_u32 s = 0; s < sectors; ++s) {
-            if (!read_relative(first + s, sector)) return -1;
-            for (u16 offset = 0; offset < 512; offset += 32) {
-                u8 *entry = sector + offset;
-                if (entry[0] == 0) return 0;
-                if (entry[0] == 0xe5 || entry[11] == 0x0f || (entry[11] & 0x08)) continue;
-                u32 equal = 1;
-                for (u32 b = 0; b < 11; ++b) if (entry[b] != wanted[b]) equal = 0;
-                if (!equal) continue;
-                if (slot) { slot->lba = first + s; slot->offset = offset; }
-                if (entry_copy) for (u32 b = 0; b < 32; ++b) entry_copy[b] = entry[b];
-                return 1;
+    zx_u32 sectors=dir.root?root_sectors:sectors_per_cluster; u16 current=dir.cluster;
+    u16 utf16[260]; char lname[1024]; u32 expected=0; u8 sum=0; int valid=0;
+    for (zx_u32 chain=0; chain<(dir.root?1u:65518u); ++chain) {
+        zx_u32 first=dir.root?root_lba:data_lba+(zx_u32)(current-2)*sectors_per_cluster;
+        for (zx_u32 sn=0; sn<sectors; ++sn) {
+            if(!read_relative(first+sn,sector)) return -1;
+            for(u16 offset=0;offset<512;offset+=32) {
+                u8 *entry=sector+offset;
+                if(entry[0]==0) return 0;
+                if(entry[11]==0x0f) {
+                    u32 ord=entry[0]&0x1fu;
+                    if(entry[0]&0x40u){ for(u32 i=0;i<260;++i) utf16[i]=0xffffu; utf16[259]=0; expected=ord; sum=entry[13]; valid=ord&&ord<=20; }
+                    else if(!valid||ord==0||ord!=expected-1u||entry[13]!=sum) valid=0;
+                    if(valid){ lfn_slot_copy(entry,utf16); expected=ord; }
+                    continue;
+                }
+                if(entry[0]==0xe5||(entry[11]&0x08)){valid=0;expected=0;continue;}
+                int equal=1; for(u32 k=0;k<11;++k) if(entry[k]!=wanted[k]) equal=0;
+                if(!equal && valid && expected==1 && lfn_checksum(entry)==sum && lfn_utf8_copy(utf16,lname)) equal=byte_name_equal(lname,split_component) || fold_name_equal(lname,split_component);
+                valid=0; expected=0;
+                if(!equal) continue;
+                if(slot){slot->lba=first+sn;slot->offset=offset;} if(entry_copy)for(u32 k=0;k<32;++k)entry_copy[k]=entry[k]; return 1;
             }
         }
-        if (dir.root) return 0;
-        u16 next;
-        if (!next_cluster(current, &next)) return -1;
-        if (next >= 0xfff8) return 0;
-        if (next < 2 || next >= 0xfff0) return -1;
-        current = next;
+        if(dir.root)return 0;
+        u16 next; if(!next_cluster(current,&next))return -1; if(next>=0xfff8)return 0; if(next<2||next>=0xfff0)return -1; current=next;
     }
     return -1;
 }
 
-static int find_free_slot(directory_ref dir, fat16_slot *slot) {
-    zx_u32 sectors = dir.root ? root_sectors : sectors_per_cluster;
-    u16 current = dir.cluster;
-    for (zx_u32 chain = 0; chain < (dir.root ? 1u : 65518u); ++chain) {
-        zx_u32 first = dir.root ? root_lba :
-            data_lba + (zx_u32)(current - 2) * sectors_per_cluster;
-        for (zx_u32 s = 0; s < sectors; ++s) {
-            if (!read_relative(first + s, sector)) return 0;
-            for (u16 offset = 0; offset < 512; offset += 32) {
-                if (sector[offset] == 0 || sector[offset] == 0xe5) {
-                    slot->lba = first + s;
-                    slot->offset = offset;
-                    return 1;
-                }
-            }
-        }
-        if (dir.root) return 0;
-        u16 next;
-        if (!next_cluster(current, &next) || next >= 0xfff8 || next < 2 || next >= 0xfff0)
-            return 0;
-        current = next;
+static u32 component_utf16(const char *text, u16 out[260]) {
+    u32 pos=0, i=0, code;
+    while(text[i]) { if(!utf8_decode_one(text,&i,&code)) return 0; if(code<=0xffffu){if(pos>=255)return 0;out[pos++]=(u16)code;} else {if(pos+1>=255)return 0;code-=0x10000u;out[pos++]=(u16)(0xd800u+(code>>10));out[pos++]=(u16)(0xdc00u+(code&1023u));} }
+    out[pos]=0; return pos;
+}
+static void lfn_put(u8 *e,u32 off,u16 v){e[off]=(u8)v;e[off+1]=(u8)(v>>8);}
+static int write_entry(fat16_slot slot, const u8 entry[32]);
+static int write_long_entries(fat16_slot short_slot, const char *name, const u8 short_entry[32]) {
+    u8 short_test[11]; if (make_short_name(name, short_test)) return 1;
+    u16 units[260]; u32 n=component_utf16(name,units); if(!n)return 0; u32 count=(n+12u)/13u; if(count>20)return 0;
+    u8 sum=lfn_checksum(short_entry); fat16_slot s=short_slot;
+    for(u32 idx=1; idx<=count; ++idx){
+        if(s.offset<32) return 0;
+        s.offset-=32;
+        u8 e[32]; for(u32 i=0;i<32;++i)e[i]=0xff; e[0]=(u8)idx; if(idx==count)e[0]|=0x40; e[11]=0x0f; e[12]=0; e[13]=sum; e[26]=e[27]=0;
+        u32 base=(idx-1u)*13u; static const u8 offs[13]={1,3,5,7,9,14,16,18,20,22,24,28,30};
+        for(u32 j=0;j<13;++j){u16 v=base+j<n?units[base+j]:(base+j==n?0:0xffffu);lfn_put(e,offs[j],v);}
+        if(!write_entry(s,e))return 0;
     }
+    return 1;
+}
+
+static int find_free_slots(directory_ref dir, u32 count, fat16_slot *short_slot) {
+    if(count==0 || count>21) return 0;
+    zx_u32 sectors=dir.root?root_sectors:sectors_per_cluster; u16 current=dir.cluster;
+    for(zx_u32 chain=0;chain<(dir.root?1u:65518u);++chain){ zx_u32 first=dir.root?root_lba:data_lba+(zx_u32)(current-2)*sectors_per_cluster;
+        for(zx_u32 sn=0;sn<sectors;++sn){ if(!read_relative(first+sn,sector))return 0; for(u16 off=0;off<512;off+=32){ if(off+count*32>512)break; int ok=1; for(u32 j=0;j<count;++j) if(sector[off+j*32]!=0&&sector[off+j*32]!=0xe5){ok=0;break;} if(ok){short_slot->lba=first+sn;short_slot->offset=off+(count-1u)*32;return 1;} } }
+        if(dir.root)return 0;
+        u16 next; if(!next_cluster(current,&next)||next>=0xfff8||next<2||next>=0xfff0)return 0; current=next; }
     return 0;
 }
 
@@ -968,9 +989,15 @@ static int free_cluster_chain(u16 cluster) {
     return cluster == 0;
 }
 
+static int mark_lfn_before(fat16_slot short_slot) {
+    fat16_slot s=short_slot;
+    for(unsigned int n=0;n<20;++n){ if(s.offset<32) return 1; s.offset-=32; if(!read_relative(s.lba,sector))return 0; if(sector[s.offset+11]!=0x0f)return 1; sector[s.offset]=0xe5; if(!ahci_write_sector_on(active_disk,partition_lba+s.lba,sector))return 0; }
+    return 1;
+}
+
 int fat16_delete_path(const char *path) {
     const char *relative;
-    char parent_path[64];
+    char parent_path[ZX_PATH_MAX];
     u8 wanted[11], entry[32];
     fat16_slot slot;
     directory_ref parent;
@@ -989,7 +1016,7 @@ int fat16_delete_path(const char *path) {
     }
 
     entry[0] = 0xe5;
-    if (!write_entry(slot, entry) || !ahci_flush_cache()) return 0;
+    if (!write_entry(slot, entry) || !mark_lfn_before(slot) || !ahci_flush_cache()) return 0;
     if (first_cluster != 0 && !free_cluster_chain(first_cluster)) return 0;
     return ahci_flush_cache();
 }
@@ -1014,7 +1041,7 @@ static int allocate_directory_cluster(u16 *allocated) {
 
 int fat16_create_directory(const char *path) {
     const char *relative;
-    char parent_path[64];
+    char parent_path[ZX_PATH_MAX];
     u8 wanted[11], entry[32];
     fat16_slot target;
     directory_ref parent;
@@ -1023,7 +1050,8 @@ int fat16_create_directory(const char *path) {
         !split_file_path(relative, parent_path, wanted) ||
         !resolve_directory(parent_path, &parent)) return 0;
     int existing = find_entry_slot(parent, wanted, 0, 0);
-    if (existing != 0 || !find_free_slot(parent, &target) ||
+    u16 tmp_units[260]; u32 lfn_count=component_utf16(split_component,tmp_units); if(!lfn_count) return 0;
+    if (existing != 0 || !find_free_slots(parent, ((make_short_name(split_component,(u8[11]){0})?0u:((lfn_count+12u)/13u)))+1u, &target) ||
         !allocate_directory_cluster(&cluster)) return 0;
 
     u32 first = data_lba + (u32)(cluster - 2) * sectors_per_cluster;
@@ -1055,7 +1083,7 @@ int fat16_create_directory(const char *path) {
     entry[11] = 0x10;
     entry[26] = (u8)cluster;
     entry[27] = (u8)(cluster >> 8);
-    if (!write_entry(target, entry)) {
+    if (!write_long_entries(target, split_component, entry) || !write_entry(target, entry)) {
         (void)write_fat_entry(cluster, 0);
         return 0;
     }
@@ -1065,14 +1093,15 @@ int fat16_create_directory(const char *path) {
 static int create_copy(const char *destination, const u8 *contents, zx_u32 size,
                        const u8 source_entry[32]) {
     const char *relative;
-    char parent_path[64];
+    char parent_path[ZX_PATH_MAX];
     u8 wanted[11], entry[32];
     fat16_slot target;
     directory_ref parent;
     if (!select_path_volume(destination, &relative) || active_disk == 1 ||
         !split_file_path(relative, parent_path, wanted) ||
         !resolve_directory(parent_path, &parent)) return 0;
-    if (find_entry_slot(parent, wanted, 0, 0) != 0 || !find_free_slot(parent, &target)) return 0;
+    u16 tmp_units[260]; u32 lfn_count=component_utf16(split_component,tmp_units); if(!lfn_count) return 0;
+    if (find_entry_slot(parent, wanted, 0, 0) != 0 || !find_free_slots(parent, ((make_short_name(split_component,(u8[11]){0})?0u:((lfn_count+12u)/13u)))+1u, &target)) return 0;
     if (size > FAT16_REPLACE_MAX) return 0;
     u32 cluster_bytes = (u32)sectors_per_cluster * 512;
     u32 needed = (size + cluster_bytes - 1) / cluster_bytes;
@@ -1123,7 +1152,7 @@ static int create_copy(const char *destination, const u8 *contents, zx_u32 size,
     entry[29] = (u8)(size >> 8);
     entry[30] = (u8)(size >> 16);
     entry[31] = (u8)(size >> 24);
-    if (!write_entry(target, entry)) {
+    if (!write_long_entries(target, split_component, entry) || !write_entry(target, entry)) {
         for (u32 n = 0; n < needed; ++n) (void)write_fat_entry(chain[n], 0);
         return 0;
     }
@@ -1132,7 +1161,7 @@ static int create_copy(const char *destination, const u8 *contents, zx_u32 size,
 
 int fat16_replace_file(const char *path, const void *buffer, zx_u32 size) {
     const char *relative;
-    char parent_path[64], temporary_path[64], temporary_parent[64];
+    char parent_path[ZX_PATH_MAX], temporary_path[ZX_PATH_MAX], temporary_parent[ZX_PATH_MAX];
     u8 destination_name[11], temporary_name[11], metadata[32];
     u8 old_entry[32], new_entry[32];
     fat16_slot old_slot, temporary_slot;
@@ -1259,7 +1288,7 @@ int fat16_read_at(const char *path, zx_u32 offset, void *buffer, zx_u32 size) {
 }
 
 int fat16_write_at(const char *path, zx_u32 offset, const void *buffer, zx_u32 size) {
-    char parent_path[64];
+    char parent_path[ZX_PATH_MAX];
     u8 name[11], entry[32];
     directory_ref parent;
     fat16_slot slot;
@@ -1308,7 +1337,7 @@ allocation_failed:
 
 int fat16_resize_file(const char *path, zx_u32 new_size) {
     const char *relative;
-    char parent_path[64];
+    char parent_path[ZX_PATH_MAX];
     u8 wanted[11], entry[32];
     fat16_slot slot;
     directory_ref parent;
@@ -1408,7 +1437,7 @@ int fat16_set_file_metadata(const char *path, unsigned int flags,
                             unsigned int mode, unsigned int access_time,
                             unsigned int modification_time) {
     const char *relative;
-    char parent_path[64];
+    char parent_path[ZX_PATH_MAX];
     u8 wanted[11], entry[32];
     fat16_slot slot;
     directory_ref parent;
@@ -1441,7 +1470,7 @@ int fat16_set_file_metadata(const char *path, unsigned int flags,
  * driver, after the destination data has been written successfully. */
 int fat16_copy_metadata(unsigned int source_disk, const char *source,
                         unsigned int destination_disk, const char *destination) {
-    char parent_path[64]; u8 name[11], from[32], to[32];
+    char parent_path[ZX_PATH_MAX]; u8 name[11], from[32], to[32];
     directory_ref parent; fat16_slot slot;
     if (!mount_volume(source_disk) || !split_file_path(source, parent_path, name) ||
         !resolve_directory(parent_path, &parent) ||
@@ -1458,7 +1487,7 @@ int fat16_copy_file(const char *source, const char *destination) {
     zx_u32 size = 0;
     u8 source_entry[32];
     const char *relative;
-    char parent_path[64];
+    char parent_path[ZX_PATH_MAX];
     u8 wanted[11];
     fat16_slot source_slot;
     directory_ref parent;
@@ -1475,7 +1504,7 @@ int fat16_copy_file(const char *source, const char *destination) {
 
 int fat16_move_file(const char *source, const char *destination) {
     const char *relative;
-    char parent_path[64];
+    char parent_path[ZX_PATH_MAX];
     u8 wanted[11], source_entry[32];
     fat16_slot source_slot, target;
     directory_ref source_parent, target_parent;
@@ -1485,19 +1514,22 @@ int fat16_move_file(const char *source, const char *destination) {
         (source_entry[11] & 0x10)) return 0;
     if (!select_path_volume(destination, &relative) || active_disk == 1 ||
         !split_file_path(relative, parent_path, wanted) || !resolve_directory(parent_path, &target_parent) ||
-        find_entry_slot(target_parent, wanted, 0, 0) != 0 || !find_free_slot(target_parent, &target)) return 0;
+        find_entry_slot(target_parent, wanted, 0, 0) != 0) return 0;
+    u16 units[260]; u32 unit_count=component_utf16(split_component,units); if(!unit_count)return 0;
+    u8 short_probe[11]; u32 lfn_count=make_short_name(split_component,short_probe)?0u:(unit_count+12u)/13u;
+    if(!find_free_slots(target_parent,lfn_count+1u,&target))return 0;
     if (source_slot.lba == target.lba && source_slot.offset == target.offset) return 0;
     for (u32 i = 0; i < 11; ++i) source_entry[i] = wanted[i];
-    if (!write_entry(target, source_entry)) return 0;
+    if (!write_long_entries(target,split_component,source_entry) || !write_entry(target, source_entry)) return 0;
     if (!read_relative(source_slot.lba, sector)) return 0;
     sector[source_slot.offset] = 0xe5;
-    if (!ahci_write_sector_on(active_disk, partition_lba + source_slot.lba, sector)) return 0;
+    if (!ahci_write_sector_on(active_disk, partition_lba + source_slot.lba, sector) || !mark_lfn_before(source_slot)) return 0;
     return ahci_flush_cache();
 }
 
 int fat16_rename_path(const char *source, const char *destination) {
     const char *relative;
-    char source_parent_path[64], destination_parent_path[64];
+    char source_parent_path[ZX_PATH_MAX], destination_parent_path[ZX_PATH_MAX];
     u8 source_name[11], destination_name[11], entry[32];
     fat16_slot source_slot, destination_slot;
     directory_ref parent;
@@ -1523,5 +1555,11 @@ int fat16_rename_path(const char *source, const char *destination) {
         return 0;
     }
     for (u32 i = 0; i < 11; ++i) entry[i] = destination_name[i];
-    return write_entry(source_slot, entry) && ahci_flush_cache();
+    /* Rename in place when the existing LFN area is sufficient; otherwise
+       leave the short alias valid and create the new LFN records before it. */
+    if (!write_entry(source_slot, entry)) return 0;
+    if (!make_short_name(split_component, destination_name)) {
+        if (!write_long_entries(source_slot, split_component, entry)) return 0;
+    }
+    return ahci_flush_cache();
 }
